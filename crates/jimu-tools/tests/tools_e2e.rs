@@ -34,6 +34,7 @@ fn test_model() -> Model {
         supports_reasoning: false,
         cost: ModelCost::default(),
         headers: Vec::new(),
+        server_tools: Vec::new(),
         compat: None,
     }
 }

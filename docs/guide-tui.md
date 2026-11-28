@@ -157,3 +157,9 @@ cargo build --release -p jimu --no-default-features
 TUI 权限模式保留 3 档（`default` / `acceptEdits` / `bypassPermissions`，可用 `Shift+Tab` 或 `/permissions` 实时切换），默认开启 `!` 本地快捷 Shell 模式（绑定当前工作目录）与 `~/.jimu/history.jsonl` 跨会话输入历史持久化，同时支持 `/fast [on|off]`、`/effort`、`/model`、`/resume`、`/new`、`/rewind`（双击 `Esc`）、`/multiline`、`/edit`、`/history`、`/copy`、`/export`、`/theme`、`/reload` 等全部命令，并提供两类零阻塞定制能力：
 - **外部 `status_line` Shell 命令 & JSON 主题**：在 `~/.jimu/settings.json` 中配置 `show_header` 与 `status_line`（`{ "command", "refresh_ms", "timeout_ms" }`），子进程以独立进程组在后台异步执行（stdin 接收标准状态 JSON，stdout 解析完整 ANSI SGR 样式，超时/退出强制 `SIGKILL` 回收进程组，渲染热路径 O(1) 读缓存）；将 `<name>.json` 放入 `~/.jimu/themes/` 或 `<cwd>/.jimu/themes/`（项目级覆盖用户级）即可直接通过 `--theme` 与 `/theme` 选用。
 - **JS UI Mod 异步桥接（`UiModBridge`）**：当加载的 QuickJS 扩展注册了 `jimu.on("ui.render", (e, next) => ...)` 或 `jimu.ui.theme(...)` 时，宿主在后台任务以 Latest-Only 合并执行 `render_ui` 并将纯数据 `UiNode` 翻译为 `ratatui` `Line` / `SurfaceDecoration` / `Span` 缓存供 `ChromeSlots` 同步读取（未注册 `ui.render` 时零后台任务开销；`StatusLine` 支持对 `status_line` Shell 输出二次洋葱包裹或整块替换）。首次启动时自动将内置用户使用手册同步到 `~/.jimu/docs/`，并在默认系统提示词中按需索引，用户可直接向 Jimu 询问配置、模型、Skills 或扩展用法。
+
+## 订阅模型与服务端工具
+
+运行 `jimu login` 后打开模型选择器，即可选取当前 Codex 订阅可见的模型。已有有效 Codex 登录时，Jimu 在启动时读取同一目录。目录缓存有效期默认为一小时。刷新失败时使用上次的目录。可在 `providers.json` 的 `openai-codex` 项设置 `"discover_models": false` 仅使用手工配置。
+
+在服务商配置中填写 `server_tools`，然后启动会话。工具由提供方执行。服务商要求确认远程 MCP 调用时，TUI 展示服务名、工具名和参数，使用现有审批交互。

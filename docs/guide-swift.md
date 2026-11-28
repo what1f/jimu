@@ -133,3 +133,13 @@ let clipboardTool = JimuTool(
    - **仅模型可见的隐藏消息**：轮前排队用 `try await agent.setContext(name:text:)`（去重）、`try await agent.appendContext(_:name:)` 或无标签包装的 `try await agent.appendMeta(_:)`；无用户发言直接触发隐藏轮次用 `try await agent.prompt("...", isMeta: true)`；运行中注入隐藏纠偏用 `await agent.steer(text: "...", isMeta: true)`（不会触发 `.steered` 用户气泡事件）或 `try await agent.followUp(text: "...", isMeta: true)`；读取 `agent.entries()` 时可直接用 `entry.isMeta` 过滤 UI 展示。
    - **用户插话与停止**：回复进行中用户发新消息可调 `agent.steer(text:)` 实时插话，或调 `agent.followUp(text:)` 排入下一轮；用户点击停止调 `await agent.interrupt()`，该函数会等待在途工具取消与未读插话清理完毕后才返回，随后可立即安全发起下一轮 `prompt`。
    - 会话不用时调 `await agent.close()`（或释放引用），底层自动回收该会话启动的所有后台子进程组与 `Monitor`。
+
+## 订阅模型与服务端工具
+
+用 `try await subscription.availableModels()` 读取当前 Codex 账号的可见模型。结果按服务端优先级排序。此方法只查询目录，宿主可将结果写入自己的缓存。
+
+```swift
+model.serverTools = [["codeExecution": .object([:])]]  // Gemini
+```
+
+每个对象使用当前服务商的原生字段。模型可同时使用宿主工具和服务端工具。订阅 `JimuEvent.providerOutput(contentIndex:data:)` 可读取服务端结果和正文引用。Swift 默认拒绝服务商发回的远程 MCP 审批请求。

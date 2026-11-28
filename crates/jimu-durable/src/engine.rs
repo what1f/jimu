@@ -1160,6 +1160,18 @@ impl DurableEngine {
             },
         };
 
+        if stop_reason == StopReason::Pause && tool_calls.is_empty() {
+            let mut batch = CommitBatch::new(conversation_id, now);
+            batch.append_entries.push(assistant_entry);
+            batch.checkpoint = CheckpointMutation::Set(TaskCheckpoint::Generating {
+                submission_id: submission_id.to_owned(),
+                turn_index: turn_index + 1,
+                attempt: 0,
+            });
+            lease.commit(batch, false)?;
+            return Ok(None);
+        }
+
         // Case 1: No tool calls -> commit assistant message and complete submission atomically.
         if tool_calls.is_empty() {
             let sub = self.updated_submission(
@@ -2209,7 +2221,10 @@ impl DurableEngine {
                 event: event.clone(),
             });
             match event {
-                AssistantMessageEvent::Done { message, .. } => {
+                AssistantMessageEvent::Done { mut message, .. } => {
+                    for request in message.server_tool_approvals(model) {
+                        message.answer_server_tool_approval(model, &request, false);
+                    }
                     final_msg = Some(message);
                 }
                 AssistantMessageEvent::Error { error, .. } => {

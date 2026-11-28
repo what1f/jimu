@@ -128,3 +128,7 @@ where
     serve_io(server, reader, writer).await
 }
 ```
+
+## 服务端工具与订阅目录
+
+ACP 创建和重新打开会话时刷新 Codex 账号的可见模型。客户端可从模型选择项中读取目录。全局配置的 `server_tools` 同样适用于 ACP。通过认证配置提供服务商时，也可在该请求的 `_meta` 传入 `server_tools` 和 `discover_models`。服务商要求审批的远程 MCP 调用使用当前 ACP 权限模式和标准权限请求。

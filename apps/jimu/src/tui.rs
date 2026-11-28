@@ -177,6 +177,14 @@ impl DynamicPermissionMiddleware {
 }
 
 impl AgentMiddleware for DynamicPermissionMiddleware {
+    fn approve_server_tool<'a>(
+        &'a self,
+        request: &'a jimu_ai::ServerToolApproval,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Option<bool>> {
+        self.approval.approve_server_tool(request, cancel)
+    }
+
     fn before_tool_call<'a>(
         &'a self,
         ctx: BeforeToolCallCtx<'a>,
@@ -1313,6 +1321,9 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
     let override_provider = host.provider_override.is_some();
 
     let provider_store = Arc::new(ProviderStore::new(host.provider_store_config()));
+    provider_store
+        .refresh_catalog(&*transport, jimu_ai::CancelToken::new())
+        .await;
     startup_warnings.extend(provider_store.warnings());
     let active_model = provider_store
         .default_model()

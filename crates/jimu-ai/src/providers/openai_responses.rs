@@ -147,6 +147,11 @@ pub(crate) fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value
 
                 for block in &assistant.content {
                     match block {
+                        AssistantBlock::Provider(p) => {
+                            if p.replay {
+                                input.push(p.data.clone());
+                            }
+                        }
                         AssistantBlock::Thinking(thinking) => {
                             if let Some(sig) = thinking.thinking_signature.as_deref()
                                 && let Ok(parsed) = serde_json::from_str::<Value>(sig)
@@ -185,7 +190,7 @@ pub(crate) fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value
                                 json!([{
                                     "type": "output_text",
                                     "text": text.text,
-                                    "annotations": [],
+                                    "annotations": text.annotations,
                                 }]),
                             );
                             input.push(Value::Object(item));
@@ -304,6 +309,7 @@ pub fn build_request_body(
         body.insert(k.clone(), v.clone());
     }
 
+    super::append_server_tools(&mut body, model);
     Value::Object(body)
 }
 
@@ -312,6 +318,9 @@ enum OutputSlot {
         content_index: usize,
     },
     Text {
+        content_index: usize,
+    },
+    Native {
         content_index: usize,
     },
     ToolCall {
@@ -395,6 +404,7 @@ pub(crate) async fn consume_responses_sse_stream(
     let mut sse = SseStream::new(response_body, cancel.clone());
     let mut slots: HashMap<usize, OutputSlot> = HashMap::new();
     let mut reasoning_by_id: HashMap<String, usize> = HashMap::new();
+    let mut finished = std::collections::HashSet::new();
     let mut saw_terminal = false;
 
     while let Some(frame) = sse.next().await {
@@ -446,7 +456,7 @@ pub(crate) async fn consume_responses_sse_stream(
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as usize;
                 if let Some(item) = parsed.get("item") {
-                    create_slot_from_item(output_index, item, &mut output, &mut slots, sink);
+                    create_slot_from_item(model, output_index, item, &mut output, &mut slots, sink);
                 }
             }
             "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
@@ -549,112 +559,16 @@ pub(crate) async fn consume_responses_sse_stream(
                 let Some(item) = parsed.get("item") else {
                     continue;
                 };
-                if !slots.contains_key(&output_index) {
-                    create_slot_from_item(output_index, item, &mut output, &mut slots, sink);
-                }
-                let Some(slot) = slots.remove(&output_index) else {
-                    continue;
-                };
-
-                match slot {
-                    OutputSlot::Thinking { content_index } => {
-                        if let Some(AssistantBlock::Thinking(block)) =
-                            output.content.get_mut(content_index)
-                        {
-                            let summary = item
-                                .get("summary")
-                                .and_then(Value::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|s| s.get("text").and_then(Value::as_str))
-                                        .collect::<Vec<_>>()
-                                        .join("\n\n")
-                                })
-                                .unwrap_or_default();
-                            let content_text = item
-                                .get("content")
-                                .and_then(Value::as_array)
-                                .map(|arr| {
-                                    arr.iter()
-                                        .filter_map(|c| c.get("text").and_then(Value::as_str))
-                                        .collect::<Vec<_>>()
-                                        .join("\n\n")
-                                })
-                                .unwrap_or_default();
-                            if !summary.is_empty() {
-                                block.thinking = summary;
-                            } else if !content_text.is_empty() {
-                                block.thinking = content_text;
-                            }
-                            block.thinking_signature = Some(item.to_string());
-                            if let Some(item_id) = item.get("id").and_then(Value::as_str) {
-                                reasoning_by_id.insert(item_id.to_string(), content_index);
-                            }
-                            let final_thinking = block.thinking.clone();
-                            sink.send(AssistantMessageEvent::ThinkingEnd {
-                                content_index,
-                                thinking: final_thinking,
-                            });
-                        }
-                    }
-                    OutputSlot::Text { content_index } => {
-                        if let Some(AssistantBlock::Text(block)) =
-                            output.content.get_mut(content_index)
-                        {
-                            if let Some(parts) = item.get("content").and_then(Value::as_array) {
-                                let assembled: String = parts
-                                    .iter()
-                                    .filter_map(|p| {
-                                        p.get("text")
-                                            .and_then(Value::as_str)
-                                            .or_else(|| p.get("refusal").and_then(Value::as_str))
-                                    })
-                                    .collect();
-                                if !assembled.is_empty() || block.text.is_empty() {
-                                    block.text = assembled;
-                                }
-                            }
-                            let item_id = item.get("id").and_then(Value::as_str).unwrap_or("");
-                            let phase = item.get("phase").and_then(Value::as_str);
-                            if !item_id.is_empty() {
-                                block.text_signature = Some(encode_text_signature(item_id, phase));
-                            }
-                            if phase == Some("final_answer") {
-                                output.stop_reason = StopReason::Stop;
-                            }
-                            let final_text = block.text.clone();
-                            sink.send(AssistantMessageEvent::TextEnd {
-                                content_index,
-                                text: final_text,
-                            });
-                        }
-                    }
-                    OutputSlot::ToolCall {
-                        content_index,
-                        mut raw_args,
-                    } => {
-                        if let Some(item_args) = item.get("arguments").and_then(Value::as_str)
-                            && !item_args.is_empty()
-                            && raw_args.is_empty()
-                        {
-                            raw_args = item_args.to_string();
-                        }
-                        let (args_map, args_err) = parse_tool_call_arguments(&raw_args);
-                        if let Some(AssistantBlock::ToolCall(tc)) =
-                            output.content.get_mut(content_index)
-                        {
-                            tc.arguments = args_map;
-                            tc.arguments_error = args_err;
-                            if let Some(ns) = item.get("namespace").and_then(Value::as_str) {
-                                tc.namespace = Some(ns.to_string());
-                            }
-                            let finalized = tc.clone();
-                            sink.send(AssistantMessageEvent::ToolCallEnd {
-                                content_index,
-                                tool_call: finalized,
-                            });
-                        }
-                    }
+                if finished.insert(output_index) {
+                    finish_output_item(
+                        model,
+                        output_index,
+                        item,
+                        &mut output,
+                        &mut slots,
+                        &mut reasoning_by_id,
+                        sink,
+                    );
                 }
             }
             "response.completed" | "response.incomplete" => {
@@ -665,7 +579,18 @@ pub(crate) async fn consume_responses_sse_stream(
                     }
                     // Backfill encrypted_content if omitted from output_item.done.
                     if let Some(resp_items) = resp.get("output").and_then(Value::as_array) {
-                        for item in resp_items {
+                        for (output_index, item) in resp_items.iter().enumerate() {
+                            if finished.insert(output_index) {
+                                finish_output_item(
+                                    model,
+                                    output_index,
+                                    item,
+                                    &mut output,
+                                    &mut slots,
+                                    &mut reasoning_by_id,
+                                    sink,
+                                );
+                            }
                             if item.get("type").and_then(Value::as_str) == Some("reasoning")
                                 && let Some(enc) =
                                     item.get("encrypted_content").and_then(Value::as_str)
@@ -867,7 +792,135 @@ pub(crate) async fn consume_responses_sse_stream(
     });
 }
 
+fn finish_output_item(
+    model: &Model,
+    output_index: usize,
+    item: &Value,
+    output: &mut crate::AssistantMessage,
+    slots: &mut HashMap<usize, OutputSlot>,
+    reasoning_by_id: &mut HashMap<String, usize>,
+    sink: &crate::providers::EventSink,
+) {
+    if !slots.contains_key(&output_index) {
+        create_slot_from_item(model, output_index, item, output, slots, sink);
+    }
+    let Some(slot) = slots.remove(&output_index) else {
+        return;
+    };
+
+    match slot {
+        OutputSlot::Native { content_index } => {
+            if let AssistantBlock::Provider(block) = &mut output.content[content_index] {
+                block.data = item.clone();
+            }
+        }
+        OutputSlot::Thinking { content_index } => {
+            if let Some(AssistantBlock::Thinking(block)) = output.content.get_mut(content_index) {
+                let summary = item
+                    .get("summary")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|s| s.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n\n")
+                    })
+                    .unwrap_or_default();
+                let content_text = item
+                    .get("content")
+                    .and_then(Value::as_array)
+                    .map(|arr| {
+                        arr.iter()
+                            .filter_map(|c| c.get("text").and_then(Value::as_str))
+                            .collect::<Vec<_>>()
+                            .join("\n\n")
+                    })
+                    .unwrap_or_default();
+                if !summary.is_empty() {
+                    block.thinking = summary;
+                } else if !content_text.is_empty() {
+                    block.thinking = content_text;
+                }
+                block.thinking_signature = Some(item.to_string());
+                if let Some(item_id) = item.get("id").and_then(Value::as_str) {
+                    reasoning_by_id.insert(item_id.to_string(), content_index);
+                }
+                let final_thinking = block.thinking.clone();
+                sink.send(AssistantMessageEvent::ThinkingEnd {
+                    content_index,
+                    thinking: final_thinking,
+                });
+            }
+        }
+        OutputSlot::Text { content_index } => {
+            if let Some(AssistantBlock::Text(block)) = output.content.get_mut(content_index) {
+                if let Some(parts) = item.get("content").and_then(Value::as_array) {
+                    block.annotations = parts
+                        .iter()
+                        .filter_map(|part| part.get("annotations")?.as_array())
+                        .flatten()
+                        .cloned()
+                        .collect();
+                    if !block.annotations.is_empty() {
+                        block.annotation_endpoint =
+                            Some(crate::short_hash(model.base_url.trim_end_matches('/')));
+                    }
+                    let assembled: String = parts
+                        .iter()
+                        .filter_map(|p| {
+                            p.get("text")
+                                .and_then(Value::as_str)
+                                .or_else(|| p.get("refusal").and_then(Value::as_str))
+                        })
+                        .collect();
+                    if !assembled.is_empty() || block.text.is_empty() {
+                        block.text = assembled;
+                    }
+                }
+                let item_id = item.get("id").and_then(Value::as_str).unwrap_or("");
+                let phase = item.get("phase").and_then(Value::as_str);
+                if !item_id.is_empty() {
+                    block.text_signature = Some(encode_text_signature(item_id, phase));
+                }
+                if phase == Some("final_answer") {
+                    output.stop_reason = StopReason::Stop;
+                }
+                let final_text = block.text.clone();
+                sink.send(AssistantMessageEvent::TextEnd {
+                    content_index,
+                    text: final_text,
+                });
+            }
+        }
+        OutputSlot::ToolCall {
+            content_index,
+            mut raw_args,
+        } => {
+            if let Some(item_args) = item.get("arguments").and_then(Value::as_str)
+                && !item_args.is_empty()
+                && raw_args.is_empty()
+            {
+                raw_args = item_args.to_string();
+            }
+            let (args_map, args_err) = parse_tool_call_arguments(&raw_args);
+            if let Some(AssistantBlock::ToolCall(tc)) = output.content.get_mut(content_index) {
+                tc.arguments = args_map;
+                tc.arguments_error = args_err;
+                if let Some(ns) = item.get("namespace").and_then(Value::as_str) {
+                    tc.namespace = Some(ns.to_string());
+                }
+                let finalized = tc.clone();
+                sink.send(AssistantMessageEvent::ToolCallEnd {
+                    content_index,
+                    tool_call: finalized,
+                });
+            }
+        }
+    }
+}
+
 fn create_slot_from_item(
+    model: &Model,
     output_index: usize,
     item: &Value,
     output: &mut crate::AssistantMessage,
@@ -951,6 +1004,17 @@ fn create_slot_from_item(
                     delta: initial_args,
                 });
             }
+        }
+        _ if !model.server_tools.is_empty() => {
+            let content_index = output.content.len();
+            output
+                .content
+                .push(AssistantBlock::Provider(crate::ProviderBlock::new(
+                    model,
+                    item.clone(),
+                    true,
+                )));
+            slots.insert(output_index, OutputSlot::Native { content_index });
         }
         _ => {}
     }

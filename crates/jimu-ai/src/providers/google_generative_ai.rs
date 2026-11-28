@@ -92,6 +92,11 @@ fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value> {
 
                 for block in &assistant.content {
                     match block {
+                        AssistantBlock::Provider(p) => {
+                            if p.replay {
+                                parts.push(p.data.clone());
+                            }
+                        }
                         AssistantBlock::Text(t) => {
                             let sig = if is_same_model {
                                 t.text_signature.as_deref()
@@ -314,6 +319,7 @@ pub fn build_request_body(
         body.insert("generationConfig".into(), Value::Object(gen_cfg));
     }
 
+    super::append_server_tools(&mut body, model);
     Value::Object(body)
 }
 
@@ -601,10 +607,24 @@ pub fn stream(
                                 content_index,
                                 tool_call: tc,
                             });
+                        } else if !model.server_tools.is_empty() {
+                            close_active(&mut active, &output, &sink);
+                            output.content.push(AssistantBlock::Provider(
+                                crate::ProviderBlock::new(&model, part.clone(), true),
+                            ));
                         }
                     }
                 }
 
+                if let Some(metadata) = candidate.get("groundingMetadata") {
+                    output
+                        .content
+                        .push(AssistantBlock::Provider(crate::ProviderBlock::new(
+                            &model,
+                            json!({"groundingMetadata":metadata}),
+                            false,
+                        )));
+                }
                 if let Some(reason) = candidate.get("finishReason").and_then(Value::as_str) {
                     output.stop_reason = match reason {
                         "STOP" => {

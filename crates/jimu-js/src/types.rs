@@ -612,6 +612,8 @@ impl JsContentInput {
                         } => match kind.as_str() {
                             "text" => out.push(ContentPart::Text(TextContent {
                                 text: text.unwrap_or_default(),
+                                annotations: Vec::new(),
+                                annotation_endpoint: None,
                                 text_signature,
                             })),
                             "image" => {

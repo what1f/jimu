@@ -262,6 +262,13 @@ impl StreamProvider for ModelStream {
                 let mut cross_origin_override = false;
                 // Honor the active session model's capability and limit fields alongside its
                 // recorded API and endpoint so restored/overridden models reach the wire intact.
+                resolved.server_tools = if resolved.api == model.api
+                    && crate::providers::same_origin(&resolved.base_url, &model.base_url)
+                {
+                    model.server_tools.clone()
+                } else {
+                    Vec::new()
+                };
                 resolved.context_window = model.context_window;
                 resolved.max_output_tokens = model.max_output_tokens;
                 resolved.supports_images = model.supports_images;
@@ -750,6 +757,7 @@ pub(crate) async fn replay(session: &Session, cancel: &CancelToken) -> Result<()
             } => {
                 for block in assistant.content {
                     match block {
+                        AssistantBlock::Provider(_) => {}
                         AssistantBlock::Text(text) => {
                             bridge.update(acp::SessionUpdate::AgentMessageChunk(
                                 acp::ContentChunk::new(acp::ContentBlock::from(text.text.as_str())),

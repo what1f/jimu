@@ -155,9 +155,13 @@ fn convert_messages(model: &Model, system_prompt: &str, messages: &[Message]) ->
                 let mut text_parts = Vec::new();
                 let mut thinking_parts = Vec::new();
                 let mut tool_calls = Vec::new();
+                let mut server_calls = None;
 
                 for block in &assistant.content {
                     match block {
+                        AssistantBlock::Provider(p) if p.replay => {
+                            server_calls = p.data.get("server_tool_calls");
+                        }
                         AssistantBlock::Text(t) if !t.text.is_empty() => {
                             text_parts.push(t.text.as_str());
                         }
@@ -181,7 +185,11 @@ fn convert_messages(model: &Model, system_prompt: &str, messages: &[Message]) ->
                     }
                 }
 
-                if text_parts.is_empty() && thinking_parts.is_empty() && tool_calls.is_empty() {
+                if text_parts.is_empty()
+                    && thinking_parts.is_empty()
+                    && tool_calls.is_empty()
+                    && server_calls.is_none()
+                {
                     i += 1;
                     continue;
                 }
@@ -194,10 +202,21 @@ fn convert_messages(model: &Model, system_prompt: &str, messages: &[Message]) ->
                     obj.insert("content".into(), Value::String(text_parts.join("")));
                 }
                 if !thinking_parts.is_empty() {
-                    obj.insert(
-                        "reasoning_content".into(),
-                        Value::String(thinking_parts.join("\n")),
-                    );
+                    let thinking = thinking_parts.join("\n");
+                    // Streaming includes every step. The signed groups already carry the
+                    // preceding steps on replay, leaving only the final step at message level.
+                    let final_step = server_calls
+                        .and_then(Value::as_array)
+                        .and_then(|groups| {
+                            groups.iter().try_fold(thinking.as_str(), |rest, group| {
+                                rest.strip_prefix(group["reasoning_content"].as_str().unwrap_or(""))
+                            })
+                        })
+                        .unwrap_or(&thinking);
+                    obj.insert("reasoning_content".into(), json!(final_step));
+                }
+                if let Some(calls) = server_calls {
+                    obj.insert("server_tool_calls".into(), calls.clone());
                 }
                 if !tool_calls.is_empty() {
                     obj.insert("tool_calls".into(), Value::Array(tool_calls));
@@ -314,6 +333,7 @@ pub fn build_request_body(
         body.insert(k.clone(), v.clone());
     }
 
+    super::append_server_tools(&mut body, model);
     Value::Object(body)
 }
 
@@ -561,6 +581,26 @@ pub fn stream(
                     }
                 }
 
+                if !model.server_tools.is_empty() {
+                    if let Some(calls) = delta.get("server_tool_calls").filter(|v| v.is_array()) {
+                        output
+                            .content
+                            .push(AssistantBlock::Provider(crate::ProviderBlock::new(
+                                &model,
+                                json!({"server_tool_calls":calls}),
+                                true,
+                            )));
+                    }
+                    if let Some(annotations) = delta.get("annotations").and_then(Value::as_array)
+                        && let Some(AssistantBlock::Text(text)) =
+                            text_index.and_then(|idx| output.content.get_mut(idx))
+                    {
+                        text.annotation_endpoint =
+                            Some(crate::short_hash(model.base_url.trim_end_matches('/')));
+                        text.annotations.extend(annotations.iter().cloned());
+                    }
+                }
+
                 // Tool call deltas accumulated by stream index.
                 if let Some(tc_deltas) = delta.get("tool_calls").and_then(Value::as_array) {
                     for tc_delta in tc_deltas {
@@ -653,6 +693,7 @@ pub fn stream(
 
         for content_index in 0..output.content.len() {
             match &mut output.content[content_index] {
+                AssistantBlock::Provider(_) => {}
                 AssistantBlock::Thinking(block) => {
                     sink.send(AssistantMessageEvent::ThinkingEnd {
                         content_index,

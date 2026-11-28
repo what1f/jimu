@@ -126,3 +126,11 @@ flowchart TD
 - **`jimu-js` 只产纯数据 `UiNode`**：`jimu.on("ui.render", (e, next) => ...)` 与 `jimu.ui.theme(...)` 仅处理纯 JSON 结构（`Native`/`Text`/`Box`/`Divider`），零 `ratatui`/终端依赖；无头模式（`-p`/RPC/ACP/服务端）加载同一份扩展零副作用。
 - **`apps/jimu` 宿主异步缓存桥接（`UiModBridge`）**：仅在 `#[cfg(feature = "tui")]` 下存在；仅当 `runtime.has_ui_render()` 为真时起后台任务以 Latest-Only 合并执行 `render_ui`，并把洋葱链 `UiNode` 翻译为 `ratatui` `Line` 或 `SurfaceDecoration`（保留原生高亮与 `[Image #N]` 芯片），`ChromeSlots` 渲染热路径永远 O(1) 读内存缓存。
 - **独立外部 `status_line` 命令（`StatusLineRunner`）**：归属于 `apps/jimu` 宿主配置（`settings.json`），不侵入 `jimu-tui` 或 `jimu-js`；子进程以独立进程组在后台执行（stdin 喂标准状态 JSON、stdout 完整解析 ANSI SGR、超时/退出强制 `SIGKILL` 回收整个进程组），与 `UiModBridge` 自然叠加（可被 JS `StatusLine` 拦截器包裹，两者均未配置时平滑回退 `jimu-tui` 默认底部状态栏）。
+
+### 服务端工具与模型目录
+
+`jimu-ai` 在各协议完成本地工具序列化后，将模型的 `server_tools` 顺序追加到请求的 `tools` 数组。数组元素保留服务商定义的字段、嵌套对象和顺序。服务商校验声明、选择并执行工具。新增同协议工具可以仅改配置。新增线协议或新的流式结果格式时，由协议适配器处理。
+
+原生结果保存在助手消息的 `provider` 块，宿主可以读取 `data`。适配器只在同提供方、模型、协议和端点回放标为 `replay` 的块。引用保存在正文的 `annotations`。Anthropic 的容器 ID 用于后续请求，`pause_turn` 触发下一次生成。需要显式审批的远程 MCP 请求交给 `AgentMiddleware::approve_server_tool`。
+
+CLI 在登录和会话启动时读取 Codex 订阅目录。有效缓存可跳过网络请求。缓存与 `providers.json` 分开保存，账号和端点决定缓存身份。SDK 使用相同的目录解析代码，存储策略归宿主。

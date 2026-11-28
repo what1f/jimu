@@ -156,7 +156,6 @@ pub struct RpcRuntime {
     transport: Arc<dyn HttpTransport>,
     provider_store: Arc<ProviderStore>,
     provider: Arc<dyn StreamProvider>,
-    models: Mutex<Vec<Model>>,
     js_runtime: Option<Arc<JsExtensionRuntime>>,
     extension_tool_names: Mutex<Vec<String>>,
     mcp_entries: Vec<McpServerEntry>,
@@ -179,6 +178,9 @@ impl RpcRuntime {
     ) -> Result<Self, String> {
         let transport = build_http_transport(host.transport_override.clone())?;
         let provider_store = Arc::new(ProviderStore::new(host.provider_store_config()));
+        provider_store
+            .refresh_catalog(&*transport, startup_cancel.clone())
+            .await;
         for warning in provider_store.warnings() {
             eprintln!("warning: {warning}");
         }
@@ -257,7 +259,6 @@ impl RpcRuntime {
         let initial_model = provider_store
             .default_model()
             .unwrap_or_else(|| provider_store.unconfigured_placeholder_model());
-        let mut known_models = provider_store.models();
 
         let mut compaction = CompactionConfig::default();
         if let Some(reserve) = host.compact_tokens {
@@ -296,21 +297,11 @@ impl RpcRuntime {
             }
         };
 
-        let effective_model = session.model();
-        if !effective_model.id.is_empty()
-            && !known_models
-                .iter()
-                .any(|m| m.provider == effective_model.provider && m.id == effective_model.id)
-        {
-            known_models.insert(0, effective_model);
-        }
-
         Ok(Self {
             host,
             transport,
             provider_store,
             provider,
-            models: Mutex::new(known_models),
             js_runtime,
             extension_tool_names: Mutex::new(extension_tool_names),
             mcp_entries,
@@ -480,6 +471,9 @@ impl RpcRuntime {
                 self.send_result(id, command_name, res);
             }
             RpcCommand::GetAvailableModels => {
+                self.provider_store
+                    .refresh_catalog(&*self.transport, CancelToken::new())
+                    .await;
                 let models = self.available_models_for_active_branch();
                 self.writer.send_json(&RpcResponse::ok(
                     id,
@@ -933,11 +927,7 @@ impl RpcRuntime {
     }
 
     fn available_models_for_active_branch(&self) -> Vec<Model> {
-        let mut models = self
-            .models
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
+        let mut models = self.provider_store.models();
         let upsert = |list: &mut Vec<Model>, model: Model| {
             if let Some(slot) = list
                 .iter_mut()
@@ -1009,8 +999,15 @@ impl RpcRuntime {
             validate_base_url(url)?;
         }
 
-        let catalog = self.models.lock().unwrap_or_else(|e| e.into_inner());
+        let catalog = self.provider_store.models();
         let apply_overrides = |mut base: Model| {
+            if api.as_ref().is_some_and(|a| *a != base.api)
+                || base_url
+                    .as_deref()
+                    .is_some_and(|url| !jimu::providers::same_origin(&base.base_url, url))
+            {
+                base.server_tools.clear();
+            }
             if let Some(a) = api.clone() {
                 base.api = a;
             }
@@ -1044,20 +1041,10 @@ impl RpcRuntime {
         {
             apply_overrides(existing)
         } else if provider == current.provider {
-            Model {
-                id: model_id.clone(),
-                name: model_id.clone(),
-                provider: provider.clone(),
-                api: api.unwrap_or(current.api),
-                base_url: base_url.unwrap_or(current.base_url),
-                context_window: context_window.unwrap_or(current.context_window),
-                max_output_tokens: max_output_tokens.unwrap_or(current.max_output_tokens),
-                supports_images: supports_images.unwrap_or(current.supports_images),
-                supports_reasoning: supports_reasoning.unwrap_or(current.supports_reasoning),
-                cost: current.cost,
-                headers: current.headers,
-                compat: current.compat,
-            }
+            let mut model = current;
+            model.id.clone_from(&model_id);
+            model.name = model_id.clone();
+            apply_overrides(model)
         } else {
             build_model(
                 &self.provider_store,
@@ -1071,7 +1058,6 @@ impl RpcRuntime {
                 supports_reasoning,
             )
         };
-        drop(catalog);
 
         set_model_atomic(&session, resolved.clone())?;
 

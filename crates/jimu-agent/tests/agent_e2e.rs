@@ -32,6 +32,7 @@ fn test_model(id: &str) -> Model {
         supports_reasoning: true,
         cost: ModelCost::default(),
         headers: Vec::new(),
+        server_tools: Vec::new(),
         compat: None,
     }
 }
@@ -114,6 +115,7 @@ fn assistant_stream_from_blocks(
     let mut events = vec![AssistantMessageEvent::Start { partial }];
     for (idx, block) in blocks.iter().enumerate() {
         match block {
+            AssistantBlock::Provider(_) => {}
             AssistantBlock::Text(tc) => {
                 events.push(AssistantMessageEvent::TextStart { content_index: idx });
                 events.push(AssistantMessageEvent::TextDelta {
@@ -1465,5 +1467,73 @@ fn engine_floodgate_caps_oversized_tool_results_while_preserving_codemode_struct
         assert!(llm_text.len() <= jimu_agent::DEFAULT_MAX_TOOL_RESULT_BYTES);
         assert!(llm_text.starts_with("START_") && llm_text.ends_with("_END"));
         assert!(llm_text.contains("[... truncated "));
+    });
+}
+
+#[test]
+fn hosted_mcp_gets_an_explicit_decision_and_continues_without_local_execution() {
+    struct Allow;
+    impl AgentMiddleware for Allow {
+        fn approve_server_tool<'a>(
+            &'a self,
+            request: &'a jimu_ai::ServerToolApproval,
+            _: CancelToken,
+        ) -> BoxFuture<'a, Option<bool>> {
+            assert_eq!(request.server_label, "files");
+            Box::pin(async { Some(true) })
+        }
+    }
+    block_on(async {
+        for approved in [false, true] {
+            let provider = ScriptedProvider::new(vec![
+                Box::new(|model, _, _| {
+                    assistant_stream_from_blocks(
+                        model,
+                        vec![AssistantBlock::Provider(jimu_ai::ProviderBlock::new(
+                            model,
+                            json!({"type":"mcp_approval_request","id":"approve1","name":"list","server_label":"files","arguments":"{}"}),
+                            true,
+                        ))],
+                        StopReason::Stop,
+                        Usage::default(),
+                        None,
+                    )
+                }),
+                Box::new(move |model, ctx, _| {
+                    let body = jimu_ai::providers::openai_responses::build_request_body(
+                        model,
+                        ctx,
+                        &Default::default(),
+                    );
+                    assert_eq!(
+                        body["input"].as_array().unwrap().last().unwrap(),
+                        &json!({"type":"mcp_approval_response","approval_request_id":"approve1","approve":approved})
+                    );
+                    assistant_stream_from_blocks(
+                        model,
+                        vec![AssistantBlock::Text(TextContent::plain("done"))],
+                        StopReason::Stop,
+                        Usage::default(),
+                        None,
+                    )
+                }),
+            ]);
+            let mut config = AgentConfig::new(test_model("m"));
+            if approved {
+                config.middlewares.push(Arc::new(Allow));
+            }
+            let agent = Agent::new(provider.clone(), config);
+            let events = agent
+                .prompt_stream("list")
+                .unwrap()
+                .collect::<Vec<_>>()
+                .await;
+            assert!(
+                events
+                    .iter()
+                    .all(|ev| !matches!(ev, AgentEvent::ToolExecutionStart { .. }))
+            );
+            assert_eq!(provider.requests().len(), 2);
+        }
     });
 }

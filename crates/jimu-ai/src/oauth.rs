@@ -75,6 +75,14 @@ pub struct CodexCatalogModel {
     pub supports_images: bool,
     #[serde(default)]
     pub supports_fast: bool,
+    #[serde(default)]
+    pub context_window: Option<u32>,
+    #[serde(default)]
+    pub max_output_tokens: Option<u32>,
+    #[serde(default)]
+    pub priority: Option<i64>,
+    #[serde(default)]
+    pub visibility: Option<String>,
 }
 
 // ============================================================================
@@ -607,6 +615,8 @@ fn resolve_codex_models_url(base_url: Option<&str>, client_version: &str) -> Str
             let trimmed = raw.trim_end_matches('/');
             if trimmed.ends_with("/codex/models") {
                 trimmed.to_string()
+            } else if let Some(prefix) = trimmed.strip_suffix("/codex/responses") {
+                format!("{prefix}/codex/models")
             } else if trimmed.ends_with("/codex") {
                 format!("{trimmed}/models")
             } else {
@@ -657,6 +667,11 @@ pub async fn fetch_codex_models(
     };
 
     let json = send_and_collect_json(transport, req, cancel).await?;
+    parse_codex_catalog(&json)
+}
+
+/// Decode a subscription catalog using the same metadata contract on every platform.
+pub fn parse_codex_catalog(json: &Value) -> Result<Vec<CodexCatalogModel>, TransportError> {
     let items = json
         .get("models")
         .and_then(Value::as_array)
@@ -755,6 +770,19 @@ pub async fn fetch_codex_models(
             default_reasoning_level,
             supports_images,
             supports_fast,
+            context_window: item
+                .get("context_window")
+                .and_then(Value::as_u64)
+                .and_then(|n| n.try_into().ok()),
+            max_output_tokens: item
+                .get("max_output_tokens")
+                .and_then(Value::as_u64)
+                .and_then(|n| n.try_into().ok()),
+            priority: item.get("priority").and_then(Value::as_i64),
+            visibility: item
+                .get("visibility")
+                .and_then(Value::as_str)
+                .map(str::to_owned),
         });
     }
 

@@ -228,7 +228,8 @@ fn convert_messages(
     model: &Model,
     messages: &[Message],
     cache_control: Option<&Value>,
-) -> Vec<Value> {
+) -> (Vec<Value>, Option<Value>) {
+    let mut container = None;
     let transformed = transform_messages(messages, model, |id, _, _| {
         normalize_tool_call_id_anthropic(id)
     });
@@ -259,9 +260,22 @@ fn convert_messages(
                 let mut blocks = Vec::new();
                 for block in &assistant.content {
                     match block {
+                        AssistantBlock::Provider(p) => {
+                            if p.replay {
+                                blocks.push(p.data.clone());
+                            } else if let Some(id) =
+                                p.data.pointer("/container/id").and_then(Value::as_str)
+                            {
+                                container = Some(json!(id));
+                            }
+                        }
                         AssistantBlock::Text(t) => {
                             if !t.text.trim().is_empty() {
-                                blocks.push(json!({ "type": "text", "text": t.text }));
+                                let mut part = json!({ "type": "text", "text": t.text });
+                                if !t.annotations.is_empty() {
+                                    part["citations"] = json!(t.annotations);
+                                }
+                                blocks.push(part);
                             }
                         }
                         AssistantBlock::Thinking(th) => {
@@ -358,7 +372,7 @@ fn convert_messages(
         }
     }
 
-    out
+    (out, container)
 }
 
 fn parse_short_version_number(token: &str) -> Option<u32> {
@@ -427,7 +441,7 @@ pub fn build_request_body(
     let cache_control = cache_control_value(options.cache_retention);
     let raw_max_tokens = options.max_tokens.unwrap_or(model.max_output_tokens);
     let max_tokens = crate::clamp_max_tokens_to_context(model, &resolved, raw_max_tokens);
-    let messages = convert_messages(model, &resolved.messages, cache_control.as_ref());
+    let (messages, container) = convert_messages(model, &resolved.messages, cache_control.as_ref());
 
     let mut body = Map::new();
     body.insert("model".into(), Value::String(model.id.clone()));
@@ -455,6 +469,9 @@ pub fn build_request_body(
     }
 
     body.insert("messages".into(), Value::Array(messages));
+    if let Some(container) = container {
+        body.insert("container".into(), container);
+    }
 
     let mut thinking_enabled = false;
     if model.supports_reasoning
@@ -496,10 +513,15 @@ pub fn build_request_body(
         body.insert(k.clone(), v.clone());
     }
 
+    super::append_server_tools(&mut body, model);
     Value::Object(body)
 }
 
 enum OpenBlock {
+    Native {
+        content_index: usize,
+        raw_input: String,
+    },
     Text {
         content_index: usize,
     },
@@ -625,6 +647,22 @@ pub fn stream(
                 .or(ev.event.as_deref())
                 .unwrap_or("");
 
+            if !model.server_tools.is_empty()
+                && let Some(container) = match ev_type {
+                    "message_start" => parsed.pointer("/message/container"),
+                    "message_delta" => parsed.pointer("/delta/container"),
+                    _ => None,
+                }
+                .filter(|v| v["id"].is_string())
+            {
+                output
+                    .content
+                    .push(AssistantBlock::Provider(crate::ProviderBlock::new(
+                        &model,
+                        json!({"container":container}),
+                        false,
+                    )));
+            }
             match ev_type {
                 "message_start" => {
                     saw_message_start = true;
@@ -751,6 +789,19 @@ pub fn stream(
                                 name,
                             });
                         }
+                        _ if !model.server_tools.is_empty() => {
+                            let content_index = output.content.len();
+                            output.content.push(AssistantBlock::Provider(
+                                crate::ProviderBlock::new(&model, cb.clone(), true),
+                            ));
+                            open_blocks.insert(
+                                index,
+                                OpenBlock::Native {
+                                    content_index,
+                                    raw_input: String::new(),
+                                },
+                            );
+                        }
                         _ => {}
                     }
                 }
@@ -761,6 +812,18 @@ pub fn stream(
                     };
                     let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
                     match delta_type {
+                        "citations_delta" => {
+                            if let Some(citation) = delta.get("citation")
+                                && let Some(OpenBlock::Text { content_index }) =
+                                    open_blocks.get(&index)
+                                && let Some(AssistantBlock::Text(text)) =
+                                    output.content.get_mut(*content_index)
+                            {
+                                text.annotation_endpoint =
+                                    Some(crate::short_hash(model.base_url.trim_end_matches('/')));
+                                text.annotations.push(citation.clone());
+                            }
+                        }
                         "text_delta" => {
                             let text = delta.get("text").and_then(Value::as_str).unwrap_or("");
                             if let Some(OpenBlock::Text { content_index }) = open_blocks.get(&index)
@@ -807,6 +870,11 @@ pub fn stream(
                                 .get("partial_json")
                                 .and_then(Value::as_str)
                                 .unwrap_or("");
+                            if let Some(OpenBlock::Native { raw_input, .. }) =
+                                open_blocks.get_mut(&index)
+                            {
+                                raw_input.push_str(partial);
+                            }
                             if let Some(OpenBlock::ToolUse {
                                 content_index,
                                 raw_args,
@@ -826,6 +894,30 @@ pub fn stream(
                     let index = parsed.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                     if let Some(open) = open_blocks.remove(&index) {
                         match open {
+                            OpenBlock::Native {
+                                content_index,
+                                raw_input,
+                            } => {
+                                if !raw_input.is_empty()
+                                    && let AssistantBlock::Provider(p) =
+                                        &mut output.content[content_index]
+                                {
+                                    match serde_json::from_str(&raw_input) {
+                                        Ok(value) => p.data["input"] = value,
+                                        Err(_) => {
+                                            emit_protocol_error(
+                                                &sink,
+                                                output,
+                                                "invalid_input",
+                                                "Invalid server tool input.",
+                                                &cancel,
+                                                started_at,
+                                            );
+                                            return;
+                                        }
+                                    }
+                                }
+                            }
                             OpenBlock::Text { content_index } => {
                                 if let Some(AssistantBlock::Text(block)) =
                                     output.content.get(content_index)
@@ -873,7 +965,8 @@ pub fn stream(
                         && let Some(reason) = delta.get("stop_reason").and_then(Value::as_str)
                     {
                         output.stop_reason = match reason {
-                            "end_turn" | "stop_sequence" | "pause_turn" => StopReason::Stop,
+                            "end_turn" | "stop_sequence" => StopReason::Stop,
+                            "pause_turn" => StopReason::Pause,
                             "max_tokens" => StopReason::Length,
                             "tool_use" => StopReason::ToolUse,
                             "refusal" | "sensitive" => {

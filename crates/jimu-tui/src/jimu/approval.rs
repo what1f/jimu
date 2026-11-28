@@ -84,6 +84,44 @@ impl JimuApprovalMiddleware {
         }
     }
 
+    async fn ask(
+        &self,
+        key: String,
+        name: String,
+        args: &serde_json::Value,
+        cancel: CancelToken,
+    ) -> bool {
+        if self
+            .grants
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&key)
+        {
+            return true;
+        }
+        let (tx, rx) = oneshot::channel();
+        let detail = (!args.is_null() && args.as_object().is_none_or(|m| !m.is_empty()))
+            .then(|| serde_json::to_string_pretty(args).unwrap_or_else(|_| args.to_string()));
+        self.sink
+            .emit(TuiEvent::Interaction(InteractionRequest::ApproveTool {
+                tool_name: name,
+                summary: summarize_tool_args(args),
+                detail,
+                reply: tx,
+            }));
+        let decision = futures_util::select_biased! {
+            _ = cancel.cancelled().fuse() => ApprovalDecision::Deny,
+            ans = rx.fuse() => ans.unwrap_or(ApprovalDecision::Deny),
+        };
+        if decision == ApprovalDecision::AllowSession {
+            self.grants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(key);
+        }
+        decision != ApprovalDecision::Deny
+    }
+
     /// Customize the error reason returned to the model when a call is denied.
     pub fn with_denied_reason(mut self, reason: impl Into<String>) -> Self {
         self.denied_reason = reason.into();
@@ -92,6 +130,30 @@ impl JimuApprovalMiddleware {
 }
 
 impl AgentMiddleware for JimuApprovalMiddleware {
+    fn approve_server_tool<'a>(
+        &'a self,
+        request: &'a jimu_ai::ServerToolApproval,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Option<bool>> {
+        Box::pin(async move {
+            let key = format!(
+                "remote:{}",
+                serde_json::json!([request.endpoint, request.server_label, request.name])
+            );
+            let args = serde_json::from_str(&request.arguments)
+                .unwrap_or_else(|_| serde_json::Value::String(request.arguments.clone()));
+            Some(
+                self.ask(
+                    key,
+                    format!("{} / {}", request.server_label, request.name),
+                    &args,
+                    cancel,
+                )
+                .await,
+            )
+        })
+    }
+
     fn before_tool_call<'a>(
         &'a self,
         ctx: BeforeToolCallCtx<'a>,
@@ -101,47 +163,16 @@ impl AgentMiddleware for JimuApprovalMiddleware {
             let name = ctx.tool_call.name.clone();
             if !(self.policy)(&ctx)
                 || self
-                    .grants
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains(&name)
+                    .ask(format!("local:{name}"), name, ctx.args, cancel)
+                    .await
             {
                 return None;
             }
-            let summary = summarize_tool_args(ctx.args);
-            let detail = (!ctx.args.is_null()
-                && ctx.args.as_object().is_none_or(|m| !m.is_empty()))
-            .then(|| {
-                serde_json::to_string_pretty(ctx.args).unwrap_or_else(|_| ctx.args.to_string())
-            });
-            let (tx, rx) = oneshot::channel();
-            self.sink
-                .emit(TuiEvent::Interaction(InteractionRequest::ApproveTool {
-                    tool_name: name.clone(),
-                    summary,
-                    detail,
-                    reply: tx,
-                }));
-
-            let decision = futures_util::select_biased! {
-                _ = cancel.cancelled().fuse() => ApprovalDecision::Deny,
-                ans = rx.fuse() => ans.unwrap_or(ApprovalDecision::Deny),
-            };
-            match decision {
-                ApprovalDecision::AllowOnce => None,
-                ApprovalDecision::AllowSession => {
-                    self.grants
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .insert(name);
-                    None
-                }
-                ApprovalDecision::Deny => Some(BeforeToolCallResult {
-                    block: true,
-                    reason: Some(self.denied_reason.clone()),
-                    ..Default::default()
-                }),
-            }
+            Some(BeforeToolCallResult {
+                block: true,
+                reason: Some(self.denied_reason.clone()),
+                ..Default::default()
+            })
         })
     }
 }

@@ -254,3 +254,17 @@ async fn run_terminal(session: Arc<KitSession>) -> io::Result<()> {
 ```
 
 按需勾选 Feature、自定义 Harness 接入、6 套明暗主题、审批弹窗与工具卡片定制见 [Rust 终端界面](guide-tui.md)。
+
+## 服务端工具与订阅模型
+
+`Model.server_tools` 接受 `Vec<serde_json::Map<String, Value>>`。每个对象直接对应目标 API 文档中的一个 `tools[]` 元素。例如 Gemini 的代码执行声明为 `{"codeExecution":{}}`。OpenAI Responses、Codex、Chat Completions、Anthropic Messages 和 Gemini 共用这个入口。上游决定支持的工具、字段和模型组合。配置在创建会话时设置。
+
+```rust
+model.server_tools.push(serde_json::from_value(serde_json::json!({
+    "type": "code_interpreter", "container": { "type": "auto" }
+}))?);
+```
+
+通过 `AssistantBlock::Provider(block)` 读取结果原文，通过 `TextContent.annotations` 读取正文引用。Agent 自动处理 Anthropic 暂停续轮。使用托管 MCP 并需要审批时，实现 `AgentMiddleware::approve_server_tool`，返回 `Some(true)` 或 `Some(false)`。所有中间件均返回 `None` 时拒绝。
+
+使用 `jimu_ai::oauth::fetch_codex_models` 获取当前订阅的模型、上下文窗口、推理档位、可见性和优先级。这是目录 GET 请求。嵌入式宿主自行决定缓存位置和刷新时间。

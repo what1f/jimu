@@ -163,6 +163,10 @@ pub fn estimate_message_tokens(msg: &Message) -> u64 {
             let mut chars: usize = 0;
             for block in &assistant.content {
                 match block {
+                    AssistantBlock::Provider(p) => {
+                        chars = chars
+                            .saturating_add(jimu_ai::transform::provider_bytes(&p.data) as usize)
+                    }
                     AssistantBlock::Text(t) => chars = chars.saturating_add(t.text.len()),
                     AssistantBlock::Thinking(th) => chars = chars.saturating_add(th.thinking.len()),
                     AssistantBlock::ToolCall(tc) => {

@@ -857,6 +857,35 @@ impl AgentTool for IdeTool {
 }
 
 impl AgentMiddleware for Bridge {
+    fn approve_server_tool<'a>(
+        &'a self,
+        request: &'a jimu_ai::ServerToolApproval,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Option<bool>> {
+        Box::pin(async move {
+            let name = format!("{} / {}", request.server_label, request.name);
+            let args = serde_json::from_str(&request.arguments)
+                .unwrap_or_else(|_| Value::String(request.arguments.clone()));
+            self.begin(&request.id, &name, &args, Vec::new());
+            let mode = *self.mode.lock().unwrap_or_else(|e| e.into_inner());
+            let scope = Permission::Tool(format!(
+                "remote:{}",
+                json!([request.endpoint, request.server_label, request.name])
+            ));
+            let decision = self
+                .approve(&request.id, &scope, mode, false, &cancel)
+                .await;
+            self.finish(
+                &request.id,
+                &match &decision {
+                    Ok(()) => AgentToolResult::text(""),
+                    Err(error) => AgentToolResult::error(error),
+                },
+            );
+            Some(decision.is_ok())
+        })
+    }
+
     fn before_tool_call<'a>(
         &'a self,
         ctx: BeforeToolCallCtx<'a>,

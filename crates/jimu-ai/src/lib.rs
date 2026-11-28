@@ -211,6 +211,9 @@ pub struct Model {
     pub headers: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compat: Option<ModelCompat>,
+    /// Provider-native declarations appended after client tools, in declaration order.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_tools: Vec<Map<String, Value>>,
 }
 
 /// Default context window size (tokens) for [`Model::new`].
@@ -239,6 +242,7 @@ impl Model {
             supports_reasoning: false,
             cost: ModelCost::default(),
             headers: Vec::new(),
+            server_tools: Vec::new(),
             compat: None,
         }
     }
@@ -256,6 +260,10 @@ pub struct TextContent {
     pub text: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub text_signature: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub annotations: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation_endpoint: Option<String>,
 }
 
 impl TextContent {
@@ -263,6 +271,8 @@ impl TextContent {
         Self {
             text: text.into(),
             text_signature: None,
+            annotations: Vec::new(),
+            annotation_endpoint: None,
         }
     }
 }
@@ -308,9 +318,55 @@ pub enum ContentPart {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "camelCase")]
 pub enum AssistantBlock {
+    Provider(ProviderBlock),
     Text(TextContent),
     Thinking(ThinkingContent),
     ToolCall(ToolCall),
+}
+
+/// Native content from a hosted tool. Only the originating endpoint may receive it on replay.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProviderBlock {
+    pub endpoint: String,
+    pub data: Value,
+    /// Response metadata is exposed to the host without being sent back as input.
+    pub replay: bool,
+}
+
+/// An explicit decision requested by a provider before invoking a remote MCP tool.
+#[derive(Debug, Clone, Deserialize)]
+pub struct ServerToolApproval {
+    pub id: String,
+    #[serde(skip)]
+    pub endpoint: String,
+    pub server_label: String,
+    pub name: String,
+    pub arguments: String,
+}
+
+impl ProviderBlock {
+    pub fn approval(&self, model: &Model) -> Option<ServerToolApproval> {
+        if !matches!(
+            model.api,
+            ApiKind::OpenaiResponses | ApiKind::OpenaiCodexResponses
+        ) || !self.replay
+            || self.endpoint != short_hash(model.base_url.trim_end_matches('/'))
+            || self.data["type"] != "mcp_approval_request"
+        {
+            return None;
+        }
+        let mut request: ServerToolApproval = serde_json::from_value(self.data.clone()).ok()?;
+        request.endpoint.clone_from(&self.endpoint);
+        Some(request)
+    }
+
+    pub fn new(model: &Model, data: Value, replay: bool) -> Self {
+        Self {
+            endpoint: short_hash(model.base_url.trim_end_matches('/')),
+            data,
+            replay,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
@@ -333,6 +389,7 @@ pub struct Usage {
 pub enum StopReason {
     #[default]
     Pending,
+    Pause,
     Stop,
     Length,
     ToolUse,
@@ -426,6 +483,33 @@ pub struct AssistantMessage {
 }
 
 impl AssistantMessage {
+    pub fn server_tool_approvals(&self, model: &Model) -> Vec<ServerToolApproval> {
+        if !matches!(self.stop_reason, StopReason::ToolUse | StopReason::Stop) {
+            return Vec::new();
+        }
+        self.content
+            .iter()
+            .filter_map(|block| match block {
+                AssistantBlock::Provider(p) => p.approval(model),
+                _ => None,
+            })
+            .collect()
+    }
+
+    pub fn answer_server_tool_approval(
+        &mut self,
+        model: &Model,
+        request: &ServerToolApproval,
+        approve: bool,
+    ) {
+        let data = serde_json::json!({"type": "mcp_approval_response", "approval_request_id": request.id, "approve": approve});
+        self.content
+            .push(AssistantBlock::Provider(ProviderBlock::new(
+                model, data, true,
+            )));
+        self.stop_reason = StopReason::Pause;
+    }
+
     pub fn text_output(&self) -> String {
         let mut out = String::new();
         for block in &self.content {

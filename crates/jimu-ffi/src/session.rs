@@ -565,6 +565,23 @@ impl FfiSession {
             while let Some(ev) = agent_stream.next().await {
                 match &ev {
                     AgentEvent::MessageEnd { message } => {
+                        if let AgentMessage::Llm(Message::Assistant(assistant)) = message {
+                            for (content_index, block) in assistant.content.iter().enumerate() {
+                                let data = match block {
+                                    jimu_ai::AssistantBlock::Provider(p) => p.data.clone(),
+                                    jimu_ai::AssistantBlock::Text(t)
+                                        if !t.annotations.is_empty() =>
+                                    {
+                                        serde_json::json!({"annotations": t.annotations})
+                                    }
+                                    _ => continue,
+                                };
+                                emit(&FfiEvent::ProviderOutput {
+                                    content_index,
+                                    data,
+                                });
+                            }
+                        }
                         if seen_ends >= flushed_count {
                             if this.rollback_first_turn_on_failure {
                                 deferred_persist.push(message.clone());

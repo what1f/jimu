@@ -19,6 +19,25 @@ use std::pin::Pin;
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Merge native declarations without passing them through a function schema converter.
+fn append_server_tools(body: &mut serde_json::Map<String, serde_json::Value>, model: &Model) {
+    if model.server_tools.is_empty() {
+        return;
+    }
+    let tools = body
+        .entry("tools")
+        .or_insert_with(|| serde_json::Value::Array(Vec::new()));
+    if let Some(tools) = tools.as_array_mut() {
+        tools.extend(
+            model
+                .server_tools
+                .iter()
+                .cloned()
+                .map(serde_json::Value::Object),
+        );
+    }
+}
+
 /// In-memory non-blocking event sink backed by a single-producer stream driver (zero runtime required).
 pub(crate) struct EventSink(UnboundedSender<AssistantMessageEvent>);
 

@@ -63,6 +63,7 @@ fn openai_responses_model() -> Model {
             cache_write: 0.0,
         },
         headers: Vec::new(),
+        server_tools: Vec::new(),
         compat: None,
     }
 }
@@ -85,6 +86,7 @@ fn openai_completions_model() -> Model {
             cache_write: 0.0,
         },
         headers: Vec::new(),
+        server_tools: Vec::new(),
         compat: None,
     }
 }
@@ -107,6 +109,7 @@ fn anthropic_model() -> Model {
             cache_write: 3.75,
         },
         headers: Vec::new(),
+        server_tools: Vec::new(),
         compat: None,
     }
 }
@@ -129,6 +132,7 @@ fn google_model() -> Model {
             cache_write: 0.0,
         },
         headers: Vec::new(),
+        server_tools: Vec::new(),
         compat: None,
     }
 }
@@ -380,6 +384,8 @@ fn anthropic_tool_result_merging_error_image_splitting_cache_control_and_cross_p
                 }),
                 AssistantBlock::Text(TextContent {
                     text: "Calling both tools".into(),
+                    annotations: Vec::new(),
+                    annotation_endpoint: None,
                     text_signature: Some(
                         "{\"v\":1,\"id\":\"msg_oa\",\"phase\":\"commentary\"}".into(),
                     ),
@@ -1439,4 +1445,104 @@ fn consecutive_user_and_tool_result_messages_merge_across_strict_providers() {
         oai_msgs[4]["content"],
         "<system-reminder>B</system-reminder>\n\nfollow up"
     );
+}
+
+#[test]
+fn native_tools_append_to_each_protocol_and_keep_the_original_json() {
+    type Builder = fn(&Model, &TranscriptContext, &SimpleStreamOptions) -> Value;
+    let builders: [Builder; 5] = [
+        openai_responses::build_request_body,
+        openai_codex_responses::build_request_body,
+        openai_completions::build_request_body,
+        anthropic_messages::build_request_body,
+        google_generative_ai::build_request_body,
+    ];
+    let native = json!({"vendorSpecificTool":{"options":[true, null, {"custom":42}]}});
+    for builder in builders {
+        for local in [Vec::new(), sample_tools()] {
+            let mut model = openai_responses_model();
+            let ctx = TranscriptContext::new("", local, vec![]);
+            let options = SimpleStreamOptions::default();
+            let base = builder(&model, &ctx, &options);
+            let mut expected = base["tools"].as_array().cloned().unwrap_or_default();
+            expected.push(native.clone());
+            model.server_tools.push(native.as_object().unwrap().clone());
+            assert_eq!(builder(&model, &ctx, &options)["tools"], json!(expected));
+        }
+    }
+}
+
+#[test]
+fn hosted_code_execution_survives_pause_and_replays_only_on_its_endpoint() {
+    block_on(async {
+        let http = Arc::new(FauxTransport::new());
+        let mut models = Models::new(http.clone());
+        models.register_provider("anthropic", ProviderConfig::with_api_key("test"));
+        let mut model = anthropic_model();
+        model.server_tools.push(
+            json!({"type":"code_execution_20250825","name":"code_execution"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let frames = [
+            json!({"type":"message_start","message":{"id":"m"}}),
+            json!({"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"tool1","name":"code_execution","input":{}}}),
+            json!({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"code\":\"1+2\"}"}}),
+            json!({"type":"content_block_stop","index":0}),
+            json!({"type":"content_block_start","index":1,"content_block":{"type":"code_execution_tool_result","tool_use_id":"tool1","content":{"stdout":"3"}}}),
+            json!({"type":"content_block_stop","index":1}),
+            json!({"type":"message_delta","delta":{"stop_reason":"pause_turn","container":{"id":"c1"}}}),
+            json!({"type":"message_stop"}),
+        ];
+        http.enqueue_sse(frames.map(|v| format!("data: {v}\n\n")));
+        let mut ctx = TranscriptContext::new(
+            "",
+            vec![],
+            vec![Message::User(UserMessage::text("calculate", 1))],
+        );
+        let msg = models.complete(&model, &ctx, Default::default()).await;
+        assert_eq!(msg.stop_reason, StopReason::Pause);
+        assert!(msg.tool_calls().is_empty());
+        ctx.messages.push(Message::Assistant(msg));
+        let next = anthropic_messages::build_request_body(&model, &ctx, &Default::default());
+        assert_eq!(next["container"], "c1");
+        assert_eq!(next["messages"][1]["content"][0]["input"]["code"], "1+2");
+        assert_eq!(next["messages"][1]["content"][1]["content"]["stdout"], "3");
+        model.base_url = "https://other.example".into();
+        let foreign = anthropic_messages::build_request_body(&model, &ctx, &Default::default());
+        assert!(foreign.get("container").is_none());
+        assert!(!foreign.to_string().contains("tool1"));
+    });
+}
+
+#[test]
+fn chat_completions_preserves_signed_hosted_results_across_turns() {
+    block_on(async {
+        let http = Arc::new(FauxTransport::new());
+        let mut models = Models::new(http.clone());
+        models.register_provider("deepseek", ProviderConfig::with_api_key("test"));
+        let mut model = openai_completions_model();
+        model.server_tools.push(
+            json!({"type":"deepseek_read_url"})
+                .as_object()
+                .unwrap()
+                .clone(),
+        );
+        let calls = json!([{"index":0,"reasoning_content":"early","calls":[{"index":0,"signature":"signed","page":{"title":"Example"}}]}]);
+        let delta = json!({"choices":[{"delta":{"reasoning_content":"earlyfinal","content":"Example","server_tool_calls":calls,"annotations":[{"type":"url_citation"}]},"finish_reason":"stop"}]});
+        http.enqueue_sse([format!("data: {delta}\n\ndata: [DONE]\n\n")]);
+        let mut ctx = TranscriptContext::new("", vec![], vec![]);
+        let msg = models.complete(&model, &ctx, Default::default()).await;
+        assert!(
+            msg.content
+                .iter()
+                .any(|b| matches!(b, AssistantBlock::Text(t) if t.annotations.len()==1))
+        );
+        assert!(msg.tool_calls().is_empty());
+        ctx.messages.push(Message::Assistant(msg));
+        let body = openai_completions::build_request_body(&model, &ctx, &Default::default());
+        assert_eq!(body["messages"][0]["server_tool_calls"], calls);
+        assert_eq!(body["messages"][0]["reasoning_content"], "final");
+    });
 }

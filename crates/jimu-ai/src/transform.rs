@@ -22,7 +22,13 @@ pub fn clamp_max_tokens_to_context(
     if model.context_window == 0 {
         return max_tokens.max(1);
     }
-    let input = estimate_resolved_input_tokens(resolved);
+    let declarations: u64 = model
+        .server_tools
+        .iter()
+        .flat_map(|tool| tool.iter())
+        .map(|(key, value)| key.len() as u64 + provider_bytes(value))
+        .sum();
+    let input = estimate_resolved_input_tokens(resolved).saturating_add(declarations.div_ceil(4));
     let ratio_margin = input.saturating_mul(CONTEXT_SAFETY_RATIO_PCT).div_ceil(100);
     let margin = CONTEXT_SAFETY_TOKENS.max(ratio_margin);
     let cw = u64::from(model.context_window);
@@ -35,6 +41,32 @@ pub fn clamp_max_tokens_to_context(
     }
     let room_u32 = u32::try_from(room.max(1)).unwrap_or(u32::MAX);
     max_tokens.min(room_u32).max(1)
+}
+
+/// Estimate JSON text without charging for embedded base64 image/file payloads.
+pub fn provider_bytes(value: &serde_json::Value) -> u64 {
+    match value {
+        serde_json::Value::Array(items) => items.iter().map(provider_bytes).sum(),
+        serde_json::Value::Object(fields) => fields
+            .iter()
+            .map(|(key, value)| {
+                if matches!(
+                    key.as_str(),
+                    "data" | "b64_json" | "image_base64" | "result"
+                ) && value.as_str().is_some_and(|s| {
+                    s.len() > 4800
+                        && s.bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"+/=-_".contains(&b))
+                }) {
+                    4 * IMAGE_INPUT_TOKEN_ESTIMATE
+                } else {
+                    key.len() as u64 + provider_bytes(value)
+                }
+            })
+            .sum(),
+        serde_json::Value::String(s) => s.len() as u64,
+        _ => 8,
+    }
 }
 
 fn estimate_resolved_input_tokens(resolved: &ResolvedTranscript) -> u64 {
@@ -66,6 +98,9 @@ fn estimate_resolved_input_tokens(resolved: &ResolvedTranscript) -> u64 {
             Message::Assistant(a) => {
                 for block in &a.content {
                     match block {
+                        AssistantBlock::Provider(p) => {
+                            bytes = bytes.saturating_add(provider_bytes(&p.data))
+                        }
                         AssistantBlock::Text(t) => {
                             bytes = bytes.saturating_add(t.text.len() as u64)
                         }
@@ -290,6 +325,13 @@ where
                 let mut transformed_content = Vec::with_capacity(assistant.content.len());
                 for block in &assistant.content {
                     match block {
+                        AssistantBlock::Provider(p) => {
+                            if is_same_model
+                                && p.endpoint == short_hash(model.base_url.trim_end_matches('/'))
+                            {
+                                transformed_content.push(block.clone());
+                            }
+                        }
                         AssistantBlock::Thinking(thinking) => {
                             if !is_same_model {
                                 continue;
@@ -303,7 +345,12 @@ where
                             }
                         }
                         AssistantBlock::Text(text) => {
-                            if is_same_model {
+                            if is_same_model
+                                && (text.annotations.is_empty()
+                                    || text.annotation_endpoint.as_ref().is_some_and(|e| {
+                                        *e == short_hash(model.base_url.trim_end_matches('/'))
+                                    }))
+                            {
                                 transformed_content.push(AssistantBlock::Text(text.clone()));
                             } else {
                                 transformed_content.push(AssistantBlock::Text(TextContent::plain(

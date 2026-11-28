@@ -63,3 +63,27 @@ jimu --mode rpc \
 {"id":"13","type":"reload_extensions"}
 ```
 - `compact` 为异步可取消任务：执行期间仍可发送 `{"type":"abort"}` 立即中断压缩，不会阻塞 RPC 控制循环。
+
+## 在 providers.json 配置服务端工具
+
+```json
+{
+  "openai-codex": {
+    "discover_models": true,
+    "server_tools": [{ "type": "web_search" }]
+  },
+  "openai": {
+    "server_tools": [{ "type": "code_interpreter", "container": { "type": "auto" } }]
+  },
+  "anthropic": {
+    "server_tools": [{ "type": "code_execution_20250825", "name": "code_execution" }]
+  },
+  "google": {
+    "server_tools": [{ "codeExecution": {} }]
+  }
+}
+```
+
+`server_tools` 是 JSON 对象数组。将目标端点文档中的 `tools[]` 元素直接放入数组。Jimu 保留每个对象的字段，将声明追加到现有工具后面。服务商决定哪些字段和组合有效。修改后在新会话生效。可用 `--no-tools` 关闭本地工具并单独使用服务端工具。通过助手消息的 `content[].type == "provider"` 读取原生结果，正文引用见 `annotations`。无交互 RPC 默认拒绝远程 MCP 的显式审批请求。
+
+执行 `jimu login` 或以已有登录启动时，Jimu 查询 Codex 订阅目录。`get_available_models` 返回合并后的模型。CLI 把目录写入 `$JIMU_HOME/cache/models-<hash>.json`。账号和端点分别隔离，默认缓存一小时。用服务商字段 `model_cache_ttl_secs` 设置有效秒数，设为 `0` 时每次查询都刷新。相同模型 ID 的手工字段优先。将 `openai-codex.discover_models` 设为 `false` 可停用订阅目录。

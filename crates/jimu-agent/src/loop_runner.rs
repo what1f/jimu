@@ -483,6 +483,7 @@ pub(crate) async fn agent_loop_with_queues(
                         request_snapshot.thinking_level,
                         &cancel,
                         emit.as_ref(),
+                        &config.middlewares,
                     )
                     .await
                 }
@@ -534,7 +535,7 @@ pub(crate) async fn agent_loop_with_queues(
                 assistant_msg.tool_calls().into_iter().cloned().collect();
 
             let mut tool_results = Vec::new();
-            has_more_tool_calls = false;
+            has_more_tool_calls = assistant_msg.stop_reason == StopReason::Pause;
 
             if !tool_calls.is_empty() {
                 let tool_snapshot = AgentContextSnapshot {
@@ -909,6 +910,7 @@ async fn stream_assistant_response(
     thinking_level: ThinkingLevel,
     cancel: &CancelToken,
     emit: &(dyn Fn(AgentEvent) + Send + Sync),
+    middlewares: &[Arc<dyn AgentMiddleware>],
 ) -> AssistantMessage {
     let mut partial: Option<AssistantMessage> = None;
     let mut started = false;
@@ -940,6 +942,28 @@ async fn stream_assistant_response(
                 if message.stop_reason == StopReason::Pending {
                     message.stop_reason = reason;
                 }
+                for request in message.server_tool_approvals(model) {
+                    let mut approved = false;
+                    for middleware in middlewares {
+                        let decision = middleware.approve_server_tool(&request, cancel.clone());
+                        let answer =
+                            futures_util::future::select(decision, Box::pin(cancel.cancelled()))
+                                .await;
+                        match answer {
+                            futures_util::future::Either::Left((Some(value), _)) => {
+                                approved = value;
+                                break;
+                            }
+                            futures_util::future::Either::Left((None, _)) => {}
+                            futures_util::future::Either::Right(_) => break,
+                        }
+                    }
+                    if cancel.is_cancelled() {
+                        message.stop_reason = StopReason::Aborted;
+                        break;
+                    }
+                    message.answer_server_tool_approval(model, &request, approved);
+                }
                 if message.thinking_level.is_none() {
                     message.thinking_level = Some(thinking_level);
                 }
@@ -958,7 +982,7 @@ async fn stream_assistant_response(
                 emit(AgentEvent::MessageUpdate {
                     message: message.clone(),
                     assistant_message_event: AssistantMessageEvent::Done {
-                        reason,
+                        reason: message.stop_reason,
                         message: message.clone(),
                     },
                 });

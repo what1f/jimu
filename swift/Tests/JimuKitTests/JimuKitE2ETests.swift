@@ -814,6 +814,11 @@ struct JimuKitE2ETests {
                 let json = "{\"access_token\":\"\(refreshedJWT)\"}"
                 return MockSSEClient.sseResponse(chunks: [json])
             },
+            { request, _ in
+                #expect(request.method == "GET")
+                #expect(request.url.path.hasSuffix("/codex/models"))
+                return MockSSEClient.sseResponse(chunks: [#"{"models":[{"slug":"model-a","context_window":48000,"visibility":"list"},{"slug":"hidden","visibility":"hide"}]}"#])
+            },
         ])
 
         let oauth = JimuCodexOAuth(httpClient: oauthMockClient)
@@ -896,9 +901,14 @@ struct JimuKitE2ETests {
         #expect(await savedCreds.all().count == 1)
         #expect(await oauthMockClient.recordedRequests().count == 3)
 
+        let catalog = try await subscription.availableModels()
+        #expect(catalog.map(\.id) == ["model-a"])
+        #expect(catalog.first?.contextWindow == 48_000)
+
         // Wire subscription.requestAuthorizer into JimuAgent (Codex endpoint) and verify dynamic headers + cross-origin protection
         let codexChunks = [
             "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_codex_1\"}}\n\n",
+            #"data: {"type":"response.output_item.done","output_index":1,"item":{"type":"code_interpreter_call","id":"ci_1","status":"completed"}}"# + "\n\n",
             "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m_1\",\"content\":[{\"type\":\"output_text\",\"text\":\"Authorized ok\"}]}}\n\n",
             "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_codex_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":12,\"output_tokens\":4,\"total_tokens\":16}}}\n\n",
         ]
@@ -914,7 +924,8 @@ struct JimuKitE2ETests {
             contextWindow: 128_000,
             maxOutputTokens: 8_192,
             supportsImages: true,
-            supportsReasoning: true
+            supportsReasoning: true,
+            serverTools: [["type": .string("code_interpreter"), "container": .object(["type": .string("auto")])]]
         )
         let agent = try await JimuAgent.open(
             configuration: JimuConfiguration(
@@ -929,6 +940,12 @@ struct JimuKitE2ETests {
 
         let llmReqs = await llmClient.recordedRequests()
         #expect(llmReqs.count == 1)
+        let body = try JSONDecoder().decode(JSONValue.self, from: llmReqs[0].body)
+        #expect(body["tools"]?.arrayValue?.last?["type"]?.stringValue == "code_interpreter")
+        #expect(events.contains { event in
+            if case .providerOutput(_, let data) = event { return data["id"]?.stringValue == "ci_1" }
+            return false
+        })
         let headerMap = Dictionary(
             llmReqs[0].headers.map { ($0.0.lowercased(), $0.1) },
             uniquingKeysWith: { _, latest in latest }
@@ -1170,7 +1187,10 @@ struct JimuKitE2ETests {
 
         // 4. read image returns JimuContentPart.image
         #expect(toolResults[3].1 == "read" && toolResults[3].3 == false)
-        #expect(toolResults[3].2.content == [.image(data: pngBytes.base64EncodedString(), mimeType: "image/png")])
+        #expect(toolResults[3].2.content == [
+            .text("image/png, 1×1 pixels."),
+            .image(data: pngBytes.base64EncodedString(), mimeType: "image/png"),
+        ])
 
         // 5. find matched sub/notes.txt and skipped .git
         #expect(toolResults[4].1 == "find" && toolResults[4].3 == false)

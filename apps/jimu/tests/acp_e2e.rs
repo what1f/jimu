@@ -1071,6 +1071,7 @@ async fn acp_replays_visible_turns_and_sends_hidden_history_to_the_model() {
             supports_reasoning: false,
             cost: Default::default(),
             headers: Vec::new(),
+            server_tools: Vec::new(),
             compat: None,
         })
         .with_store(Arc::new(JsonlSessionStore::new(journal))),
@@ -1653,4 +1654,57 @@ done
     );
     assert!(reqs[1].to_string().contains("GLOBAL_ACP_MCP_OK"));
     assert!(reqs[2].to_string().contains("REQUEST_OVERRIDE_ACP_MCP_OK"));
+}
+
+#[tokio::test]
+async fn codex_catalog_merges_overrides_and_isolates_accounts() {
+    use jimu::{
+        acp::AcpConfig,
+        providers::{ProviderStore, ProviderStoreConfig},
+    };
+    use jimu_ai::CancelToken;
+    use jimu_testkit::FauxTransport;
+    let home = tempfile::tempdir().unwrap();
+    let config = AcpConfig {
+        jimu_home: home.path().into(),
+        ..Default::default()
+    };
+    let store = ProviderStore::new(ProviderStoreConfig::from(&config));
+    let sign_in = |account: &str| {
+        std::fs::write(
+            home.path().join("auth.json"),
+            json!({"codex":{"access_token":"test","account_id":account}}).to_string(),
+        )
+        .unwrap()
+    };
+    let providers = json!({"openai-codex":{"models":[{"id":"one","name":"Manual"}]}});
+    std::fs::write(home.path().join("providers.json"), providers.to_string()).unwrap();
+    sign_in("account-a");
+    let http = FauxTransport::new();
+    http.enqueue_sse([
+        json!({"models":[{"slug":"one","display_name":"Remote","context_window":42000},
+        {"slug":"two","visibility":"list"},{"slug":"hidden","visibility":"hide"}]})
+        .to_string(),
+    ]);
+    for _ in 0..2 {
+        store.refresh_catalog(&http, CancelToken::new()).await;
+    }
+    assert_eq!(http.requests().len(), 1);
+    assert_eq!(http.requests()[0].method, "GET");
+    assert_eq!(store.model("openai-codex", "one").name, "Manual");
+    assert_eq!(store.model("openai-codex", "one").context_window, 42000);
+    let ids = || {
+        store.routes()["openai-codex"]
+            .models
+            .iter()
+            .map(|m| m.id().to_owned())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(ids(), ["one", "two"]);
+    sign_in("account-b");
+    assert_eq!(ids(), ["one"]);
+    assert_eq!(
+        std::fs::read_to_string(home.path().join("providers.json")).unwrap(),
+        providers.to_string()
+    );
 }

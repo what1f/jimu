@@ -525,6 +525,11 @@ impl Connection {
         session::validate_prompt(req.prompt.as_ref())?;
         let _operation = self.lifecycle.lock().await;
         check_cancel(cancel, &self.peer)?;
+        self.server
+            .auth
+            .store()
+            .refresh_catalog(&*self.server.transport, cancel.clone())
+            .await;
         let (mut meta, entries, inherited_header) = if let Some(id) = parent {
             let source = self.server.sessions.get(id)?;
             let current = self.live(id).ok();
@@ -656,6 +661,11 @@ impl Connection {
                 "Use the original workspace directory to reopen the session.",
             ));
         }
+        self.server
+            .auth
+            .store()
+            .refresh_catalog(&*self.server.transport, cancel.clone())
+            .await;
         let mut next = old.clone();
         next.cwd = req.cwd;
         next.additional_directories = req.additional;

@@ -351,10 +351,16 @@ pub fn resolve_model_metadata(
     store: &ProviderStore,
 ) -> Option<Model> {
     let meta = meta?;
-    Some(
-        meta.to_full_model()
-            .unwrap_or_else(|| store.model(&meta.provider, &meta.model_id)),
-    )
+    let configured = store.model(&meta.provider, &meta.model_id);
+    let Some(mut recorded) = meta.to_full_model() else {
+        return Some(configured);
+    };
+    if recorded.api == configured.api
+        && crate::providers::same_origin(&recorded.base_url, &configured.base_url)
+    {
+        recorded.server_tools = configured.server_tools;
+    }
+    Some(recorded)
 }
 
 /// Restore the latest effective model (preserving explicit custom endpoints) and thinking/fast

@@ -29,6 +29,7 @@ fn test_model() -> Model {
         supports_reasoning: true,
         cost: ModelCost::default(),
         headers: Vec::new(),
+        server_tools: Vec::new(),
         compat: None,
     }
 }
@@ -71,6 +72,7 @@ fn stream_events(
     let mut events = vec![AssistantMessageEvent::Start { partial }];
     for (idx, block) in blocks.iter().enumerate() {
         match block {
+            AssistantBlock::Provider(_) => {}
             AssistantBlock::Text(tc) => {
                 events.push(AssistantMessageEvent::TextStart { content_index: idx });
                 // Emit multiple token deltas to verify QuickJS is never invoked per streaming delta.

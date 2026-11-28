@@ -366,6 +366,8 @@ char *jimu_discover_skills(
     char **out_error
 );
 
+char *jimu_parse_codex_catalog(const char *response_json, char **out_error);
+
 char *jimu_discover_skills_with_config(const char *config_json, char **out_error);
 
 #ifdef __cplusplus

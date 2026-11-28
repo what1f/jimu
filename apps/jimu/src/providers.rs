@@ -26,6 +26,9 @@ use tokio::{
 };
 use url::Url;
 
+#[path = "catalog.rs"]
+mod catalog;
+
 pub type Headers = BTreeMap<String, String>;
 
 /// Built-in provider connection preset (endpoint, wire API, and default env vars only — no
@@ -190,11 +193,17 @@ pub struct ProviderRoute {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<ApiKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub discover_models: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_cache_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub base_url: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key_env: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<CustomModel>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_tools: Vec<serde_json::Map<String, Value>>,
     #[serde(default, skip_serializing_if = "is_false")]
     pub disabled: bool,
 }
@@ -202,10 +211,13 @@ pub struct ProviderRoute {
 /// Validated, preset-merged route loaded from `~/.jimu/providers.json`.
 #[derive(Clone, Debug)]
 pub struct ResolvedRoute {
+    pub discover_models: bool,
+    pub model_cache_ttl_secs: Option<u64>,
     pub api: ApiKind,
     pub base_url: String,
     pub api_key_env: Option<String>,
     pub models: Vec<CustomModel>,
+    pub server_tools: Vec<serde_json::Map<String, Value>>,
     pub disabled: bool,
 }
 
@@ -361,6 +373,7 @@ fn dynamic_env_name(provider: &str) -> String {
 pub struct ProviderStore {
     config: ProviderStoreConfig,
     refresh: Mutex<()>,
+    catalog_refresh: Mutex<()>,
     redactions: std::sync::RwLock<Vec<String>>,
 }
 
@@ -369,6 +382,7 @@ impl ProviderStore {
         Self {
             config,
             refresh: Mutex::new(()),
+            catalog_refresh: Mutex::new(()),
             redactions: std::sync::RwLock::default(),
         }
     }
@@ -443,6 +457,8 @@ impl ProviderStore {
                 routes.insert(
                     id.clone(),
                     ResolvedRoute {
+                        discover_models: false,
+                        model_cache_ttl_secs: None,
                         api: route
                             .api
                             .or_else(|| entry.map(|p| p.api.clone()))
@@ -452,6 +468,7 @@ impl ProviderStore {
                             .or_else(|| entry.map(|p| p.base_url.to_string()))
                             .unwrap_or_default(),
                         api_key_env: route.api_key_env,
+                        server_tools: route.server_tools,
                         models: route.models,
                         disabled: true,
                     },
@@ -482,9 +499,12 @@ impl ProviderStore {
             routes.insert(
                 id.clone(),
                 ResolvedRoute {
+                    model_cache_ttl_secs: route.model_cache_ttl_secs,
+                    discover_models: route.discover_models.unwrap_or(id == "openai-codex"),
                     api,
                     base_url,
                     api_key_env: route.api_key_env,
+                    server_tools: route.server_tools,
                     models: route.models,
                     disabled: false,
                 },
@@ -494,7 +514,9 @@ impl ProviderStore {
     }
 
     pub fn routes(&self) -> BTreeMap<String, ResolvedRoute> {
-        self.load_routes_with_warnings().0
+        let mut routes = self.load_routes_with_warnings().0;
+        self.merge_cached_catalog(&mut routes);
+        routes
     }
 
     pub fn warnings(&self) -> Vec<String> {
@@ -892,6 +914,11 @@ impl ProviderStore {
         }
 
         let mut model = Model::new(id, provider, api, url);
+        if let Some(route) =
+            route.filter(|r| r.api == model.api && same_origin(&r.base_url, &model.base_url))
+        {
+            model.server_tools.clone_from(&route.server_tools);
+        }
         model.supports_images = true;
         model.supports_reasoning = true;
         model.context_window = entry.map_or(272_000, |e| e.default_context_window);
@@ -1019,7 +1046,7 @@ impl ProviderStore {
         cancel: &CancelToken,
     ) -> Option<String> {
         let provider = model.provider.as_str();
-        let routes = self.routes();
+        let routes = self.load_routes_with_warnings().0;
         let secrets = self.secrets();
         self.remember_secrets(&routes, &secrets);
         if routes.get(provider).is_some_and(|route| route.disabled) {
@@ -1219,6 +1246,13 @@ impl StreamProvider for AuthStreamProvider {
                 let mut cross_origin_override = false;
                 // Always honor the active session model's capability and limit fields (e.g.
                 // `supports_reasoning`, `supports_images`, `max_output_tokens`, `context_window`).
+                resolved.server_tools = if resolved.api == model.api
+                    && crate::providers::same_origin(&resolved.base_url, &model.base_url)
+                {
+                    model.server_tools.clone()
+                } else {
+                    Vec::new()
+                };
                 resolved.context_window = model.context_window;
                 resolved.max_output_tokens = model.max_output_tokens;
                 resolved.supports_images = model.supports_images;

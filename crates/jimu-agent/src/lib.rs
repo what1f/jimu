@@ -190,6 +190,15 @@ pub struct FinishTurnCtx<'a> {
 }
 
 pub trait AgentMiddleware: Send + Sync {
+    /// Decide an explicit remote MCP approval request. None delegates to the next middleware.
+    fn approve_server_tool<'a>(
+        &'a self,
+        _request: &'a jimu_ai::ServerToolApproval,
+        _cancel: CancelToken,
+    ) -> BoxFuture<'a, Option<bool>> {
+        Box::pin(async { None })
+    }
+
     fn prepare_request<'a>(
         &'a self,
         _snapshot: &'a AgentContextSnapshot,

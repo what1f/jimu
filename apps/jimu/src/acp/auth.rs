@@ -184,6 +184,29 @@ impl Auth {
                     api: Some(api),
                     base_url: Some(base_url),
                     api_key_env: None,
+                    model_cache_ttl_secs: req
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("model_cache_ttl_secs"))
+                        .map(|v| serde_json::from_value(v.clone()))
+                        .transpose()
+                        .map_err(|_| invalid("Enter a nonnegative cache duration in seconds."))?,
+                    discover_models: req
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("discover_models"))
+                        .map(|v| serde_json::from_value(v.clone()))
+                        .transpose()
+                        .map_err(|_| invalid("Enter true or false for model discovery."))?,
+                    server_tools: req
+                        .meta
+                        .as_ref()
+                        .and_then(|meta| meta.get("server_tools"))
+                        .cloned()
+                        .map(serde_json::from_value)
+                        .transpose()
+                        .map_err(|_| invalid("Enter a list of tool objects."))?
+                        .unwrap_or_default(),
                     models,
                     disabled: false,
                 }),

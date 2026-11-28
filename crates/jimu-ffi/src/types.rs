@@ -281,6 +281,10 @@ pub struct FfiCompactionResultJson {
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum FfiEvent {
     TurnStarted,
+    ProviderOutput {
+        content_index: usize,
+        data: Value,
+    },
     TextDelta {
         content_index: usize,
         delta: String,

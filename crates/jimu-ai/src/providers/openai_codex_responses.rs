@@ -105,6 +105,7 @@ pub fn build_request_body(
         body.insert(k.clone(), v.clone());
     }
 
+    super::append_server_tools(&mut body, model);
     Value::Object(body)
 }
 

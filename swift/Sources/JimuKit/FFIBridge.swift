@@ -225,6 +225,7 @@ struct WireSessionInfo: Decodable {
 
 struct WireEvent: Decodable {
     let type: String
+    let data: JSONValue?
     let contentIndex: Int?
     let delta: String?
     let toolCallID: String?
@@ -248,6 +249,7 @@ struct WireEvent: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case type
+        case data
         case contentIndex = "content_index"
         case delta
         case toolCallID = "tool_call_id"
@@ -272,6 +274,9 @@ struct WireEvent: Decodable {
 
     func toEvent() -> JimuEvent? {
         switch type {
+        case "provider_output":
+            guard let contentIndex, let data else { return nil }
+            return .providerOutput(contentIndex: contentIndex, data: data)
         case "turn_started":
             return .turnStarted
         case "text_delta":

@@ -942,6 +942,32 @@ pub unsafe extern "C" fn jimu_discover_instructions(
     .unwrap_or(std::ptr::null_mut())
 }
 
+/// Normalize a native HTTP client's catalog response with the Rust wire decoder.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jimu_parse_codex_catalog(
+    response_json: *const c_char,
+    out_error: *mut *mut c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let parse = || {
+            let input = unsafe { read_cstr(response_json, "response_json") }?;
+            let json = serde_json::from_str(input).map_err(|err| err.to_string())?;
+            let models =
+                jimu_ai::oauth::parse_codex_catalog(&json).map_err(|err| err.to_string())?;
+            let json = serde_json::to_string(&models).map_err(|err| err.to_string())?;
+            CString::new(json).map_err(|err| err.to_string())
+        };
+        match parse() {
+            Ok(json) => json.into_raw(),
+            Err(err) => {
+                unsafe { write_out_string(out_error, err) };
+                std::ptr::null_mut()
+            }
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
 /* ---- Skill Discovery ---- */
 
 #[derive(serde::Serialize)]

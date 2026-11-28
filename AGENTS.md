@@ -94,3 +94,9 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
   - 严禁提交密钥、`.env`、`target/`、`.build/` 或构建产物 `*.xcframework`。
   - 严禁 `git add .` / `git add -A`，必须按明确路径暂存提交：`git commit -m "..." -- <paths>`；Commit 信息禁止写 `Closes #N` / `Fixes #N`。
   - 默认仅本地提交，未经明确指示严禁 `git push`。
+
+### 服务端工具与订阅目录
+
+- `jimu-ai::Model.server_tools` 保存协议原生 JSON 对象。请求按声明顺序把它们追加到常驻工具后面。工具由提供方执行。宿主在同一会话使用固定的声明快照。
+- 原生结果按协议、提供方、模型和端点回放。Anthropic 的 `pause_turn` 继续同一任务。Responses 的远程 MCP 审批由宿主决定，未提供决定时拒绝。
+- CLI 将 Codex 模型目录按账号、端点缓存。手工模型配置优先。Rust 库和 Swift SDK 由宿主选择存储位置。

@@ -24,7 +24,14 @@ pub fn parse_instruction_max_bytes(value: &str) -> Result<Option<usize>, String>
 }
 
 pub async fn login(config: &AcpConfig) -> Result<(), String> {
-    crate::providers::login(&config.jimu_home).await
+    crate::providers::login(&config.jimu_home).await?;
+    let store = ProviderStore::new(ProviderStoreConfig::from(config));
+    if let Ok(http) = jimu_http::ReqwestTransport::new() {
+        store
+            .refresh_catalog(&http, jimu_ai::CancelToken::new())
+            .await;
+    }
+    Ok(())
 }
 
 pub async fn logout(config: &AcpConfig) -> Result<(), String> {

@@ -138,6 +138,7 @@ public struct JimuModel: Sendable, Equatable, Codable {
     public var supportsImages: Bool
     public var supportsReasoning: Bool
     public var cost: JimuModelCost
+    public var serverTools: [[String: JSONValue]]
     public var headers: [(String, String)]
 
     public init(
@@ -151,6 +152,7 @@ public struct JimuModel: Sendable, Equatable, Codable {
         supportsImages: Bool = false,
         supportsReasoning: Bool = false,
         cost: JimuModelCost = JimuModelCost(),
+        serverTools: [[String: JSONValue]] = [],
         headers: [(String, String)] = []
     ) {
         self.id = id
@@ -163,6 +165,7 @@ public struct JimuModel: Sendable, Equatable, Codable {
         self.supportsImages = supportsImages
         self.supportsReasoning = supportsReasoning
         self.cost = cost
+        self.serverTools = serverTools
         self.headers = headers
     }
 
@@ -176,6 +179,7 @@ public struct JimuModel: Sendable, Equatable, Codable {
             lhs.maxOutputTokens == rhs.maxOutputTokens &&
             lhs.supportsImages == rhs.supportsImages &&
             lhs.supportsReasoning == rhs.supportsReasoning &&
+            lhs.serverTools == rhs.serverTools &&
             lhs.cost == rhs.cost &&
             lhs.headers.count == rhs.headers.count &&
             zip(lhs.headers, rhs.headers).allSatisfy { $0.0 == $1.0 && $0.1 == $1.1 }
@@ -192,6 +196,7 @@ public struct JimuModel: Sendable, Equatable, Codable {
         case supportsImages = "supports_images"
         case supportsReasoning = "supports_reasoning"
         case cost
+        case serverTools = "server_tools"
         case headers
     }
 
@@ -207,6 +212,7 @@ public struct JimuModel: Sendable, Equatable, Codable {
         supportsImages = try c.decode(Bool.self, forKey: .supportsImages)
         supportsReasoning = try c.decode(Bool.self, forKey: .supportsReasoning)
         cost = try c.decodeIfPresent(JimuModelCost.self, forKey: .cost) ?? JimuModelCost()
+        serverTools = try c.decodeIfPresent([[String: JSONValue]].self, forKey: .serverTools) ?? []
         let rawHeaders = try c.decodeIfPresent([[String]].self, forKey: .headers) ?? []
         headers = rawHeaders.compactMap { pair in
             guard pair.count == 2 else { return nil }
@@ -226,6 +232,7 @@ public struct JimuModel: Sendable, Equatable, Codable {
         try c.encode(supportsImages, forKey: .supportsImages)
         try c.encode(supportsReasoning, forKey: .supportsReasoning)
         try c.encode(cost, forKey: .cost)
+        if !serverTools.isEmpty { try c.encode(serverTools, forKey: .serverTools) }
         try c.encode(headers.map { [$0.0, $0.1] }, forKey: .headers)
     }
 }
@@ -574,6 +581,7 @@ public struct JimuUsage: Codable, Sendable, Equatable {
 /// Assistant turn stop reason.
 public enum JimuStopReason: String, Codable, Sendable, Equatable {
     case pending
+    case pause
     case stop
     case length
     case toolUse
@@ -583,6 +591,7 @@ public enum JimuStopReason: String, Codable, Sendable, Equatable {
 
 /// Real-time structured events emitted by `JimuAgent.prompt(...)`.
 public enum JimuEvent: Sendable, Equatable {
+    case providerOutput(contentIndex: Int, data: JSONValue)
     case turnStarted
     case textDelta(contentIndex: Int, delta: String)
     case thinkingDelta(contentIndex: Int, delta: String)

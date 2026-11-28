@@ -114,6 +114,7 @@ impl SessionModelMetadata {
             max_output_tokens: self.max_output_tokens.unwrap_or(8_192),
             cost: ModelCost::default(),
             headers: Vec::new(),
+            server_tools: Vec::new(),
             compat: None,
         })
     }

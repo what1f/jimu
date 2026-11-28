@@ -1,3 +1,4 @@
+import CJimu
 import CryptoKit
 import Foundation
 import Security
@@ -373,8 +374,23 @@ public struct JimuCodexOAuth: Sendable {
     }
 }
 
+/// Model metadata published for the current subscription.
+public struct JimuCodexCatalogModel: Codable, Sendable, Equatable {
+    public let id: String
+    public let displayName: String?
+    public let contextWindow: UInt32?
+    public let maxOutputTokens: UInt32?
+    public let reasoningLevels: [String]
+    public let defaultReasoningLevel: String?
+    public let supportsImages: Bool
+    public let supportsFast: Bool
+    public let priority: Int?
+    public let visibility: String?
+}
+
 /// Shared OpenAI Codex subscription manager that coalesces concurrent refreshes and exposes `requestAuthorizer`.
 public actor JimuCodexSubscription {
+    private let httpClient: any JimuHTTPClient
     private static let refreshLeewaySeconds: TimeInterval = 300
 
     private let loadCredentials: @Sendable () async throws -> JimuCodexCredentials
@@ -399,10 +415,41 @@ public actor JimuCodexSubscription {
         httpClient: any JimuHTTPClient = JimuURLSessionHTTPClient(),
         allowedBaseURL: URL = URL(string: JimuCodexOAuth.codexBaseURL)!
     ) {
+        self.httpClient = httpClient
         self.loadCredentials = credentials
         self.onRefresh = onRefresh
         self.oauth = JimuCodexOAuth(httpClient: httpClient)
         self.allowedBaseURL = allowedBaseURL
+    }
+
+    /// Fetch metadata only. The host chooses whether and where to persist it.
+    public func availableModels(clientVersion: String = "0.172.0") async throws -> [JimuCodexCatalogModel] {
+        var base = allowedBaseURL
+        if base.lastPathComponent == "responses" { base.deleteLastPathComponent() }
+        if base.lastPathComponent != "codex" { base.appendPathComponent("codex") }
+        let url = base.appendingPathComponent("models")
+            .appending(queryItems: [URLQueryItem(name: "client_version", value: clientVersion)])
+        try validateTargetURL(url)
+        let credentials = try await currentCredentials()
+        var headers = [("Accept", "application/json"), ("Authorization", "Bearer \(credentials.accessToken)"), ("originator", "jimu")]
+        if let account = credentials.accountID { headers.append(("chatgpt-account-id", account)) }
+        let reply = try await httpClient.send(JimuHTTPRequest(method: "GET", url: url, headers: headers, timeoutInterval: 10))
+        defer { reply.cancel() }
+        guard (200..<300).contains(reply.statusCode) else { throw JimuError.io("Could not load models (HTTP \(reply.statusCode)).") }
+        var body = Data()
+        for try await chunk in reply.body {
+            guard chunk.count <= 4 * 1024 * 1024 - body.count else { throw JimuError.io("Model list is too large.") }
+            body.append(chunk)
+        }
+        guard let json = String(data: body, encoding: .utf8), !json.utf8.contains(0) else { throw JimuError.io("Invalid model list.") }
+        var error: UnsafeMutablePointer<CChar>?
+        let ptr = json.withCString { jimu_parse_codex_catalog($0, &error) }
+        guard let result = takeOwnedCString(ptr) else { throw JimuError.io(takeOwnedCString(error) ?? "Invalid model list.") }
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode([JimuCodexCatalogModel].self, from: Data(result.utf8))
+            .filter { $0.visibility == nil || $0.visibility == "list" }
+            .sorted { ($0.priority ?? .max) < ($1.priority ?? .max) }
     }
 
     private static func identityKey(for creds: JimuCodexCredentials) -> String {
