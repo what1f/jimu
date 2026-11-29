@@ -17,7 +17,7 @@ On first use of project settings, local settings, or project JavaScript extensio
 
 | Settings | Values |
 | --- | --- |
-| `model`, `thinking`, `fast` | Model ID (prefer `provider/model`), thinking level, and fast-mode boolean |
+| `model`, `thinking`, `fast` | Model ID (prefer `provider/model`), thinking level, and fast-mode boolean (CLI: `--fast on` or `--fast off`) |
 | `permission_mode`, `system_prompt` | Initial mode (`default`, `acceptEdits`, or `bypassPermissions`) and optional system instructions |
 | `env` | Variable names mapped to strings or `null` |
 | `tools` | Array of tool names and edits, described below |

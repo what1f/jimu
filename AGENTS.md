@@ -59,7 +59,7 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
 
 ### CLI 配置约定
 
-- 配置按用户 `settings.json`、项目 `.jimu/settings.json`、项目 `.jimu/settings.local.json`、各次 `--settings <file|json>`、专用 CLI 参数的顺序合并。`--setting-sources` 只筛选前三个来源。文件中的资源路径相对文件目录，内联配置和 CLI 资源路径相对 CLI 工作目录。
+- 配置按用户 `settings.json`、项目 `.jimu/settings.json`、项目 `.jimu/settings.local.json`、各次 `--settings <file|json>`、专用 CLI 参数的顺序合并。`--setting-sources` 只筛选前三个来源。文件中的资源路径相对文件目录，内联配置和 CLI 资源路径相对 CLI 工作目录。`--fast <on|off>` 必须显式指定值，映射到布尔配置 `fast`。
 - 项目配置、本地配置和项目 JS 扩展需要项目信任。TUI 同意后保存规范路径，`--trust-project` 仅对本次运行生效。未信任时跳过这些来源并提示。项目共享配置中的整个 `tui` 对象始终忽略并提示。TUI 偏好每次只修改用户文件中的对应字段。
 - 四个模式默认开启 11 个工具，包括 `exec`、`sleep`、`monitor`，默认关闭 `apply_patch`。配置 `tools` 和可重复的 `--tools` 共用规则，普通名称替换集合，`+name` / `-name` 增删，空数组或 `--no-tools` 清空内置集合。
 - `ResolvedEnv` 依次应用进程环境、各层 `env`、`-e/--env`。`null` 删除变量，子进程始终剥离 `OSC7577_TOKEN`。模型密钥、代理、Shell、stdio MCP 与 `tui.status_line` 使用同一份会话配置。代理设置通过库中立的 `jimu_http::ProxyConfig` 和 `ReqwestTransport::with_proxy_config` 传入。

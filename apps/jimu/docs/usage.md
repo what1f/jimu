@@ -25,7 +25,7 @@ jimu -C /path/to/project
 
 ## Startup settings
 
-Jimu reads user, project, and local settings, then each `--settings <file|json>` in order. CLI flags apply last.
+Jimu reads user, project, and local settings, then each `--settings <file|json>` in order. CLI flags apply last. Use `--fast on` or `--fast off` to override the fast-mode setting.
 
 ```bash
 jimu --setting-sources user --settings ./profiles/review.json --tools read,find,grep

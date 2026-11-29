@@ -20,7 +20,7 @@ MODEL & PROVIDER OPTIONS:
   --base-url <url>          Override provider API base URL
   --api-key-env <ENV_VAR>   Environment variable name holding the API key
   --thinking <level>        Thinking level: off | none | minimal | low | medium | high | xhigh | max
-  --fast                    Enable fast mode
+  --fast <on|off>           Enable or disable fast mode
   --context-window <u32>    Override model context window size in tokens
   --max-output-tokens <u32> Override model max output tokens
 

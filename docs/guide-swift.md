@@ -28,6 +28,8 @@ targets: [
 
 ## 2. 创建会话与流式对话
 
+使用布尔属性 `JimuConfiguration.fast` 设置初始快速模式，或在会话空闲时调用 `JimuAgent.setFast(_:)`。`--fast <on|off>` 只用于 CLI。
+
 ```swift
 import Foundation
 import JimuKit

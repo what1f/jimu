@@ -490,11 +490,14 @@ where
                 resume_passthrough_args.push(val);
             }
             "--fast" => {
-                if inline_val.is_some() {
-                    return Err("`--fast` does not take a value".to_string());
-                }
-                resume_passthrough_args.push("--fast".to_string());
-                flags["fast"] = json!(true);
+                let val = take_value(flag, inline_val, &mut i, &raw)?;
+                let fast = match val.as_str() {
+                    "on" => true,
+                    "off" => false,
+                    _ => return Err(format!("invalid --fast value `{val}` (expected on or off)")),
+                };
+                flags["fast"] = json!(fast);
+                resume_passthrough_args.extend([flag.to_owned(), val]);
             }
             "--permission-mode" => {
                 let val = take_value(flag, inline_val, &mut i, &raw)?;

@@ -131,7 +131,7 @@ flowchart TD
 
 `apps/jimu/src/core/` 负责配置合并、项目信任、环境、服务商、工具和会话装配。`src/modes/{tui,acp,rpc,print}/` 将同一套宿主能力接到对应界面或协议。CLI 的四个模式默认开启 11 个工具，含 `exec`、`sleep` 和 `monitor`，只有 `apply_patch` 需要手动开启。注册选择在创建会话时生效。
 
-`ConfigLoader` 从低到高读取 user、project、local、显式 `--settings` 四层，最后应用专用 CLI 参数。`--setting-sources` 可筛选前三层。项目根为最近含 `.git` 的目录，找不到时用工作目录。项目和本地配置及项目 JS 扩展按规范路径检查信任。TUI 接受后将路径原子写入用户目录下的 `trusted_projects.json`，Unix 权限为 `0600`。非交互模式跳过未信任的来源并向 stderr 提示。`--trust-project` 允许单次加载。即使已信任，共享项目配置也不能设置 `tui`。
+`ConfigLoader` 从低到高读取 user、project、local、显式 `--settings` 四层，最后应用专用 CLI 参数。`--fast <on|off>` 在共享 CLI 解析层转换为布尔配置 `fast`，不改变 SDK 或协议接口。`--setting-sources` 可筛选前三层。项目根为最近含 `.git` 的目录，找不到时用工作目录。项目和本地配置及项目 JS 扩展按规范路径检查信任。TUI 接受后将路径原子写入用户目录下的 `trusted_projects.json`，Unix 权限为 `0600`。非交互模式跳过未信任的来源并向 stderr 提示。`--trust-project` 允许单次加载。即使已信任，共享项目配置也不能设置 `tui`。
 
 `ResolvedEnv` 按进程环境、各层 `env`、`-e/--env` 合并，保留显式删除的键，供密钥解析与子进程启动使用。stdio MCP 的服务器变量可覆盖会话变量，子进程均剥离 `OSC7577_TOKEN`。未修改代理变量时，HTTP 使用 `ReqwestTransport::new()`。会话修改任一代理变量后，宿主将 HTTP、HTTPS、通用代理与排除列表传给 `ReqwestTransport::with_proxy_config(ProxyConfig)`；显式空配置关闭自动代理。配置字段与资源路径示例见 [CLI 配置手册](../apps/jimu/docs/customization.md)。
 

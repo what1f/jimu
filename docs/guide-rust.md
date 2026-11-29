@@ -32,6 +32,8 @@ jimu-tools = { path = "../jimu/crates/jimu-tools", default-features = false, fea
 
 `ReqwestTransport::new()` 使用默认代理发现。要指定代理，调用 `ReqwestTransport::with_proxy_config(proxy)`。参数 `jimu_http::ProxyConfig` 有四个可选字符串字段：`http_proxy`、`https_proxy`、`all_proxy`、`no_proxy`。传入 `ProxyConfig::default()` 会关闭该传输的自动代理。
 
+进程内嵌入时用布尔字段 `KitSessionConfig.fast` 设置初始快速模式，或在空闲时调用 `KitSession::set_fast(bool)`。`--fast <on|off>` 是 `jimu` 的命令行参数。
+
 创建带持久化、内置工具与流式输出的会话：
 
 ```rust

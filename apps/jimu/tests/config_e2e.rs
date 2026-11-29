@@ -225,6 +225,7 @@ async fn tui_trust_choices_load_project_settings_and_report_resumable_args() {
                 "+apply_patch,-apply_patch",
                 "--settings",
                 "{\n  \"fast\":true\n}",
+                "--fast=off",
             ]);
         }
         cmd.arg("hello");
@@ -269,6 +270,7 @@ async fn tui_trust_choices_load_project_settings_and_report_resumable_args() {
                 argv.windows(2)
                     .any(|args| args == ["--settings", r#"{"fast":true}"#])
             );
+            assert!(argv.windows(2).any(|args| args == ["--fast", "off"]));
         }
         assert_eq!(
             argv.iter().any(|arg| arg == "--trust-project"),

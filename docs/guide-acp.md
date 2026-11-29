@@ -39,7 +39,7 @@ cargo build --release -p jimu --no-default-features
 
 ## 编辑器启动参数
 
-在编辑器的 `args` 中传入 `--settings <file|json>`、`--setting-sources user,project,local`、`-e KEY=VALUE`（或 `--env`）。ACP 按会话工作区解析项目和本地设置，优先级为用户、项目、本地、显式设置、CLI 参数。未信任的项目设置和 JS 扩展会跳过并向 stderr 提示。可在 TUI 中信任目录，或传 `--trust-project` 供本次进程使用。共享项目文件中的 `tui` 字段始终忽略。
+在编辑器的 `args` 中传入 `--settings <file|json>`、`--setting-sources user,project,local`、`-e KEY=VALUE`（或 `--env`），也可传 `--fast on` 或 `--fast off` 设置启动配置。ACP 按会话工作区解析项目和本地设置，优先级为用户、项目、本地、显式设置、CLI 参数。未信任的项目设置和 JS 扩展会跳过并向 stderr 提示。可在 TUI 中信任目录，或传 `--trust-project` 供本次进程使用。共享项目文件中的 `tui` 字段始终忽略。
 
 ACP 与 TUI、RPC、`-p` 默认开启同样的 11 个工具，包括 `exec`、`sleep`、`monitor`。可传 `--tools +apply_patch` 开启补丁工具，或传 `--tools=-exec` 移除脚本编排。完整字段见 [配置手册](../apps/jimu/docs/customization.md)。
 

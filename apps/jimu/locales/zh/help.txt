@@ -20,7 +20,7 @@ jimu - 交互式终端助手、单次执行、JSONL RPC 和 ACP v1 服务
   --base-url <url>           服务商 API 地址
   --api-key-env <变量名>     存储 API 密钥的环境变量名
   --thinking <档位>          off、none、minimal、low、medium、high、xhigh 或 max
-  --fast                     开启快速模式
+  --fast <on|off>            开启或关闭快速模式
   --context-window <数量>    模型上下文窗口大小（token）
   --max-output-tokens <数量> 模型输出上限（token）
 

@@ -47,8 +47,11 @@ At startup:
 
 ```bash
 jimu --provider anthropic -m claude-sonnet-4-6 --thinking high
-jimu -m anthropic/claude-sonnet-4-6 --fast
+jimu --fast on
+jimu --fast off
 ```
+
+`--fast` requires `on` or `off` and overrides the `fast` setting at startup. Omit the flag to use settings as usual. A resumed session may restore its saved fast mode.
 
 Inside an interactive TUI session:
 - Switch model & effort together: `/model` or `Alt+P` (`↑`/`↓` model, `←`/`→` effort slider, `Enter` apply), or type `/model <query>` / `/effort <query>` for inline autocomplete

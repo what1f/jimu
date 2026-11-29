@@ -1166,13 +1166,23 @@ async fn acp_modes_initialize_over_stdio() {
     assert_eq!(codes, [-32601, -32602, -32800]);
     assert!(peer.close_stdin_and_wait().await.success());
 
-    // `jimu rpc` subcommand is equivalent to `--mode rpc`.
-    let mut rpc = RpcClientProc::spawn(&["rpc", "--no-session", "--no-tools"]);
-    rpc.send_json(&json!({ "id": "st1", "type": "get_state" }))
-        .await;
-    let (resp, _) = rpc.read_response_for("st1").await;
-    assert_eq!(resp["success"], true);
-    assert!(rpc.close_stdin_and_wait().await.success());
+    // Either startup syntax overrides the opposite value from settings.
+    for (args, fast) in [
+        (
+            &["--settings", r#"{"fast":false}"#, "--fast", "on"][..],
+            true,
+        ),
+        (&["--settings", r#"{"fast":true}"#, "--fast=off"][..], false),
+    ] {
+        let mut flags = vec!["rpc", "--no-session", "--no-tools"];
+        flags.extend_from_slice(args);
+        let mut rpc = RpcClientProc::spawn(&flags);
+        rpc.send_json(&json!({ "id": "st1", "type": "get_state" }))
+            .await;
+        let (resp, _) = rpc.read_response_for("st1").await;
+        assert_eq!(resp["data"]["fast"], fast);
+        assert!(rpc.close_stdin_and_wait().await.success());
+    }
 
     // Removed legacy flags/modes are rejected cleanly.
     for rejected in [
@@ -1180,6 +1190,8 @@ async fn acp_modes_initialize_over_stdio() {
         &["--mode", "tui"][..],
         &["--acp"][..],
         &["--tui"][..],
+        &["--fast"][..],
+        &["--fast", "true"][..],
     ] {
         let out = Command::new(env!("CARGO_BIN_EXE_jimu"))
             .args(rejected)
