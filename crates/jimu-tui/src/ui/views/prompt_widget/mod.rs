@@ -3338,13 +3338,17 @@ impl PromptWidget {
         style: &PromptStyle,
         theme: &Theme,
     ) -> Option<PromptOverlayEscapes> {
+        let Some(area) = area else {
+            self.overlay_image = None;
+            return None;
+        };
         use crate::engine::render::image_overlay::{self, ImageLabels, Preview};
         let image = if style.image_preview && style.focused {
             self.image_for_preview()
         } else {
             None
         };
-        if let (Some(area), Some(image)) = (area, image) {
+        if let Some(image) = image {
             let identity = image.preview.identity();
             let display = image.display_number;
             let status = if image.preview.prepared().is_some() {

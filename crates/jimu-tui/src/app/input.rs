@@ -630,9 +630,11 @@ impl TuiApp {
                     }
                     return;
                 }
-                (Focus::Welcome(i), K::Up | K::Down) if key.modifiers.is_empty() => {
+                (Focus::Welcome(i), K::Up | K::Down | K::Left | K::Right)
+                    if key.modifiers.is_empty() =>
+                {
                     let n = actions.len();
-                    self.focus = Focus::Welcome(if key.code == K::Down {
+                    self.focus = Focus::Welcome(if matches!(key.code, K::Down | K::Right) {
                         (i + 1) % n
                     } else {
                         (i + n - 1) % n

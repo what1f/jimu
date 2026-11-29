@@ -14,7 +14,7 @@ mod viewer;
 use crate::{
     engine::{
         input::KeyboardNormalizer,
-        terminal::osc7501::ProgramStatus,
+        terminal::{osc7501::ProgramStatus, osc7577::ProgramResumeCommand},
         theme::{
             Theme, ThemeKind, ThemeOverrides, cache, env_appearance, osc11, system_appearance,
         },
@@ -61,6 +61,9 @@ pub type ThemeNameCallback = Arc<dyn Fn(&str) + Send + Sync>;
 /// directory. When unset, launches `$VISUAL` / `$EDITOR` / `vi` on a temporary `.md` file.
 pub type ExternalEditorRunner =
     Arc<dyn Fn(&str, Option<&std::path::Path>) -> Result<String, String> + Send + Sync>;
+/// Host callback returning the current OSC 7577 resume command (`argv` + optional `cwd`), or
+/// `None` when the current session should not be resumed.
+pub type ResumeCommandProvider = Arc<dyn Fn() -> Option<ProgramResumeCommand> + Send + Sync>;
 
 pub struct TuiAppConfig {
     pub screen_mode: ScreenMode,
@@ -98,6 +101,12 @@ pub struct TuiAppConfig {
     pub custom_themes: BTreeMap<String, ThemeOverrides>,
     /// Optional name of a theme in `custom_themes` to activate on startup.
     pub initial_custom_theme: Option<String>,
+    /// Optional dynamic provider for OSC 7577 Program Resume reports (`argv` + optional `cwd`).
+    pub resume_command: Option<ResumeCommandProvider>,
+    /// Optional pre-captured `OSC7577_TOKEN` value. Hosts that strip `OSC7577_TOKEN` from the
+    /// process environment at startup (recommended by the OSC 7577 spec) pass the captured token
+    /// here. When `None`, native `TuiApp::run()` falls back to reading `OSC7577_TOKEN` from env.
+    pub osc7577_token: Option<String>,
 }
 impl Default for TuiAppConfig {
     fn default() -> Self {
@@ -123,6 +132,8 @@ impl Default for TuiAppConfig {
             theme_overrides: None,
             custom_themes: BTreeMap::new(),
             initial_custom_theme: None,
+            resume_command: None,
+            osc7577_token: None,
         }
     }
 }
@@ -186,6 +197,8 @@ pub struct TuiApp {
     running: bool,
     aborting: Option<BoxFuture<'static, ()>>,
     quit: bool,
+    terminated: bool,
+    resume_refresh_needed: bool,
     usage: UsageStats,
     context: Option<ContextMeterSnapshot>,
     queue: Vec<QueuedItem>,
@@ -211,6 +224,7 @@ pub struct TuiApp {
     pending_external_editor: Option<String>,
     /// Counter for generating unique local bash tool call IDs.
     bash_serial: u64,
+    welcome_logo_owner: u64,
     generation: u64,
 }
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -262,6 +276,8 @@ impl TuiApp {
             running: false,
             aborting: None,
             quit: false,
+            terminated: false,
+            resume_refresh_needed: false,
             usage: Default::default(),
             context: None,
             queue: vec![],
@@ -276,6 +292,10 @@ impl TuiApp {
             bash_cancel: None,
             pending_external_editor: None,
             bash_serial: 0,
+            #[cfg(feature = "inline-image")]
+            welcome_logo_owner: crate::engine::render::image_overlay::overlay::next_owner_id(),
+            #[cfg(not(feature = "inline-image"))]
+            welcome_logo_owner: 0,
             generation: 0,
         };
         app.composer
@@ -598,6 +618,8 @@ impl TuiApp {
             ControlCommand::ReplaceCustomThemes(themes) => self.replace_custom_themes(themes),
             ControlCommand::ClearTranscript => self.clear(),
             ControlCommand::Quit => self.quit = true,
+            ControlCommand::Terminate => self.terminated = true,
+            ControlCommand::RefreshResume => self.resume_refresh_needed = true,
             ControlCommand::RequestRedraw => {
                 self.refresh_commands();
                 self.refresh_meters_and_queue();

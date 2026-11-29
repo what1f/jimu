@@ -43,6 +43,7 @@ pub(super) fn run_external_editor(initial: &str, cwd: Option<&Path>) -> Result<S
     let temp = TempDraftFile::create(initial)?;
 
     let mut cmd = Command::new(&program);
+    cmd.env_remove(crate::engine::terminal::osc7577::OSC7577_TOKEN_ENV);
     cmd.args(&args).arg(&temp.path);
     if let Some(dir) = cwd {
         cmd.current_dir(dir);

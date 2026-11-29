@@ -62,6 +62,7 @@ pub(crate) fn convert_tools(tools: &[ToolDefinition]) -> Vec<Value> {
                 Value::String(tool.description.clone()),
             );
             obj.insert("parameters".into(), tool.parameters.clone());
+            obj.insert("strict".into(), Value::Bool(false));
             Value::Object(obj)
         })
         .collect()

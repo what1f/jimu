@@ -420,5 +420,6 @@ fn decide_legacy_windows_console(host: HostOs, brand: TerminalName) -> bool {
             | TerminalName::Ghostty
             | TerminalName::Rio
             | TerminalName::GrokDesktop
+            | TerminalName::Rex
     )
 }

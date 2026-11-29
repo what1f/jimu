@@ -52,6 +52,8 @@ pub enum TerminalName {
     WindowsTerminal,
     /// Otty (otty.sh). Wraps macOS IME commits in bracketed paste.
     Otty,
+    /// Rex terminal multiplexer/emulator (supports KKP, Kitty graphics, OSC 7501).
+    Rex,
     #[default]
     Unknown,
 }
@@ -119,6 +121,9 @@ impl TerminalContext {
     pub fn graphics_protocol_skip_reason(&self) -> Option<&'static str> {
         if self.is_tmux_backed() {
             return Some("tmux");
+        }
+        if self.multiplexer == MultiplexerKind::Screen {
+            return Some("screen");
         }
         None
     }
@@ -188,7 +193,15 @@ fn is_official_vscode_remote_askpass(path: &str) -> bool {
 
 /// A new marker must also go into the PTY harness strip list so the host terminal cannot leak into tests.
 pub fn detect_terminal_brand_from_env(env: &HashMap<String, String>) -> TerminalName {
-    // Fork-specific markers first: they set TERM_PROGRAM=vscode, and they survive SSH/tmux where TERM_PROGRAM does not.
+    // Explicit non-VSCode TERM_PROGRAM wins over inherited IDE env markers (e.g. launching Rex from an IDE shell).
+    let term_program_brand = env_get(env, "TERM_PROGRAM").and_then(terminal_name_from_term_program);
+    if let Some(name) = term_program_brand
+        && name != TerminalName::VsCode
+    {
+        return name;
+    }
+
+    // Fork-specific markers: they set TERM_PROGRAM=vscode, and they survive SSH/tmux where TERM_PROGRAM does not.
     if env_get(env, "CURSOR_TRACE_ID").is_some() {
         return TerminalName::Cursor;
     }
@@ -204,10 +217,7 @@ pub fn detect_terminal_brand_from_env(env: &HashMap<String, String>) -> Terminal
         return TerminalName::VsCode;
     }
 
-    // TERM_PROGRAM is the most reliable signal.
-    if let Some(term_program) = env_get(env, "TERM_PROGRAM")
-        && let Some(name) = terminal_name_from_term_program(term_program)
-    {
+    if let Some(name) = term_program_brand {
         return name;
     }
 
@@ -222,6 +232,11 @@ pub fn detect_terminal_brand_from_env(env: &HashMap<String, String>) -> Terminal
     // WezTerm-specific variable.
     if env_get(env, "WEZTERM_VERSION").is_some() {
         return TerminalName::WezTerm;
+    }
+
+    // Rex exports REX_SESSION / REX_BLOCK in every pane (survives nested shells when TERM_PROGRAM is overridden).
+    if env_get(env, "REX_SESSION").is_some() || env_get(env, "REX_BLOCK").is_some() {
+        return TerminalName::Rex;
     }
 
     // iTerm2. LC_TERMINAL=iTerm2 survives SSH (SendEnv/AcceptEnv LC_*) where ITERM_SESSION_ID / TERM_PROGRAM do not.
@@ -397,6 +412,7 @@ fn terminal_name_from_term_program(value: &str) -> Option<TerminalName> {
         "grokdesktop" => Some(TerminalName::GrokDesktop),
         "windowsterminal" => Some(TerminalName::WindowsTerminal),
         "otty" => Some(TerminalName::Otty),
+        "rex" => Some(TerminalName::Rex),
         _ => None,
     }
 }

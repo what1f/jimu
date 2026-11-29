@@ -74,7 +74,7 @@ pub fn keyboard_capabilities_for_host(brand: TerminalName, host: HostOs) -> Keyb
 fn macos_capabilities(brand: TerminalName) -> KeyboardCapabilities {
     use ModifierFate::*;
     let (cmd, opt, enter) = match brand {
-        TerminalName::Ghostty | TerminalName::Kitty | TerminalName::Foot => {
+        TerminalName::Ghostty | TerminalName::Kitty | TerminalName::Foot | TerminalName::Rex => {
             (Native, Native, Native)
         }
         // iTerm2/VS Code translate Cmd+Bsp to ^U and Opt+Bsp to ESC ^?, both of which the textarea already handles natively

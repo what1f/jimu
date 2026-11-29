@@ -1546,3 +1546,21 @@ fn chat_completions_preserves_signed_hosted_results_across_turns() {
         assert_eq!(body["messages"][0]["reasoning_content"], "final");
     });
 }
+
+#[test]
+fn openai_responses_function_tools_set_strict_false() {
+    let ctx = TranscriptContext::new("", sample_tools(), vec![]);
+    let options = SimpleStreamOptions::default();
+    for builder in [
+        openai_responses::build_request_body,
+        openai_codex_responses::build_request_body,
+    ] {
+        let body = builder(&openai_responses_model(), &ctx, &options);
+        let tools = body["tools"].as_array().expect("tools array");
+        assert!(!tools.is_empty());
+        for tool in tools {
+            assert_eq!(tool["type"], "function");
+            assert_eq!(tool["strict"], false);
+        }
+    }
+}

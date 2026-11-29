@@ -84,8 +84,8 @@ pub fn hyperlink_capabilities(brand: TerminalName) -> HyperlinkCapabilities {
             native_link_hover: false,
             native_plain_url_open: false,
         },
-        // Kitty has supported OSC 8 since v0.19
-        TerminalName::Kitty => HyperlinkCapabilities {
+        // Kitty has supported OSC 8 since v0.19; Rex supports modern OSC 8 + OSC 22.
+        TerminalName::Kitty | TerminalName::Rex => HyperlinkCapabilities {
             osc8: Native,
             id_param: true,
             scheme_filter: SchemeFilter::Standard,

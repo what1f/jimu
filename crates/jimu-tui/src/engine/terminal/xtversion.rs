@@ -81,7 +81,7 @@ pub(super) fn gate_allows_probe(ctx: &super::TerminalContext) -> bool {
     use super::TerminalName::*;
     matches!(
         ctx.brand,
-        Unknown | Kitty | WezTerm | Ghostty | Iterm2 | Rio
+        Unknown | Kitty | WezTerm | Ghostty | Iterm2 | Rio | Rex
     ) && !ctx.multiplexer.intercepts_csi_queries()
 }
 

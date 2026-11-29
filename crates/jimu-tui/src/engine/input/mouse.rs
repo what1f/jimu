@@ -261,7 +261,7 @@ impl ScrollConfig {
                 | TerminalName::Cursor
                 | TerminalName::Windsurf
                 | TerminalName::Zed => 1,
-                TerminalName::Kitty => 3,
+                TerminalName::Kitty | TerminalName::Rex => 3,
                 TerminalName::GrokDesktop
                 | TerminalName::Vte
                 | TerminalName::Terminator

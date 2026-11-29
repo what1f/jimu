@@ -15,6 +15,7 @@ pub mod image;
 pub mod keyboard;
 pub mod kitty_keyboard;
 pub mod osc7501;
+pub mod osc7577;
 pub mod overlay;
 pub mod pop_fence;
 #[cfg(unix)]
@@ -95,6 +96,9 @@ pub enum TerminalName {
     /// Otty (otty.sh). Wraps macOS IME commits in bracketed paste.
     #[strum(to_string = "Otty")]
     Otty,
+    /// Rex terminal multiplexer/emulator (supports KKP, Kitty graphics, OSC 7501).
+    #[strum(to_string = "Rex")]
+    Rex,
     #[default]
     Unknown,
 }
@@ -165,7 +169,8 @@ impl TerminalName {
             | Self::GrokDesktop
             | Self::Vte
             | Self::Terminator
-            | Self::WindowsTerminal => WidthShrink::Rewraps,
+            | Self::WindowsTerminal
+            | Self::Rex => WidthShrink::Rewraps,
             Self::WarpTerminal | Self::JetBrains | Self::Otty | Self::Unknown => {
                 WidthShrink::Truncates
             }
@@ -404,7 +409,18 @@ impl TerminalContext {
         if self.is_tmux_backed() {
             return Some("tmux");
         }
+        if self.multiplexer == MultiplexerKind::Screen {
+            return Some("screen");
+        }
         None
+    }
+
+    /// True when an unclassified terminal can safely be probed once at startup for KKP and Kitty graphics.
+    pub fn should_probe_unknown_capabilities(&self) -> bool {
+        self.brand == TerminalName::Unknown
+            && !self.is_vte_based()
+            && self.kitty_multiplexer_skip_reason().is_none()
+            && !self.multiplexer.intercepts_csi_queries()
     }
 
     /// JediTerm on Windows emits VT mouse bytes crossterm does not decode, so they land as key presses and corrupt the prompt. Windows-only; those sessions default to minimal mode.
@@ -588,7 +604,15 @@ fn is_official_vscode_remote_askpass(path: &str) -> bool {
 
 /// A new marker must also go into the PTY harness strip list so the host terminal cannot leak into tests.
 pub fn detect_terminal_brand_from_env(env: &HashMap<String, String>) -> TerminalName {
-    // Fork-specific markers first: they set TERM_PROGRAM=vscode, and they survive SSH/tmux where TERM_PROGRAM does not.
+    // Explicit non-VSCode TERM_PROGRAM wins over inherited IDE env markers (e.g. launching Rex from an IDE shell).
+    let term_program_brand = env_get(env, "TERM_PROGRAM").and_then(terminal_name_from_term_program);
+    if let Some(name) = term_program_brand
+        && name != TerminalName::VsCode
+    {
+        return name;
+    }
+
+    // Fork-specific markers: they set TERM_PROGRAM=vscode, and they survive SSH/tmux where TERM_PROGRAM does not.
     if env_get(env, "CURSOR_TRACE_ID").is_some() {
         return TerminalName::Cursor;
     }
@@ -604,10 +628,7 @@ pub fn detect_terminal_brand_from_env(env: &HashMap<String, String>) -> Terminal
         return TerminalName::VsCode;
     }
 
-    // TERM_PROGRAM is the most reliable signal.
-    if let Some(term_program) = env_get(env, "TERM_PROGRAM")
-        && let Some(name) = terminal_name_from_term_program(term_program)
-    {
+    if let Some(name) = term_program_brand {
         return name;
     }
 
@@ -622,6 +643,11 @@ pub fn detect_terminal_brand_from_env(env: &HashMap<String, String>) -> Terminal
     // WezTerm-specific variable.
     if env_get(env, "WEZTERM_VERSION").is_some() {
         return TerminalName::WezTerm;
+    }
+
+    // Rex exports REX_SESSION / REX_BLOCK in every pane (survives nested shells when TERM_PROGRAM is overridden).
+    if env_get(env, "REX_SESSION").is_some() || env_get(env, "REX_BLOCK").is_some() {
+        return TerminalName::Rex;
     }
 
     // iTerm2. LC_TERMINAL=iTerm2 survives SSH (SendEnv/AcceptEnv LC_*) where ITERM_SESSION_ID / TERM_PROGRAM do not.
@@ -860,6 +886,7 @@ fn terminal_name_from_term_program(value: &str) -> Option<TerminalName> {
         "grokdesktop" => Some(TerminalName::GrokDesktop),
         "windowsterminal" => Some(TerminalName::WindowsTerminal),
         "otty" => Some(TerminalName::Otty),
+        "rex" => Some(TerminalName::Rex),
         _ => None,
     }
 }

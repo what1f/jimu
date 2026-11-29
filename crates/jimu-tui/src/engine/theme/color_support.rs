@@ -241,6 +241,7 @@ fn terminal_supports_truecolor_brand(terminal: TerminalName) -> bool {
             | TerminalName::VsCode
             | TerminalName::WindowsTerminal
             | TerminalName::Foot
+            | TerminalName::Rex
     ) {
         return true;
     }

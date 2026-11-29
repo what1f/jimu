@@ -73,6 +73,11 @@ pub enum ControlCommand {
     ReplaceCustomThemes(BTreeMap<String, ThemeOverrides>),
     ClearTranscript,
     Quit,
+    /// Graceful exit triggered by `SIGHUP` or `SIGTERM` (terminal closing/restarting).
+    /// Unlike [`Self::Quit`], this MUST NOT emit OSC 7577 `clear=1`.
+    Terminate,
+    /// Re-evaluate the configured OSC 7577 resume command and emit an update if it changed.
+    RefreshResume,
     RequestRedraw,
     InvalidateHistoryLayout,
 }
@@ -190,6 +195,17 @@ impl TuiController {
         let _ = self.tx.unbounded_send(ControlCommand::Quit);
     }
 
+    /// Request graceful shutdown caused by terminal termination (`SIGHUP` / `SIGTERM`),
+    /// preserving any active OSC 7577 resume record instead of clearing it.
+    pub fn terminate(&self) {
+        let _ = self.tx.unbounded_send(ControlCommand::Terminate);
+    }
+
+    /// Re-evaluate the host's OSC 7577 resume command and emit an updated report if it changed.
+    pub fn refresh_resume(&self) {
+        let _ = self.tx.unbounded_send(ControlCommand::RefreshResume);
+    }
+
     /// Trigger a lightweight frame redraw (chrome, status line, spinner, meters) without
     /// invalidating cached conversation history layouts.
     pub fn request_redraw(&self) {
@@ -301,6 +317,35 @@ pub trait ChromeSlots: Send + Sync {
 struct DefaultChrome;
 impl ChromeSlots for DefaultChrome {}
 
+/// Resolution-independent square-pixel grid rendered with Unicode half-blocks (`▀`/`▄`/`█`).
+///
+/// Each pair of rows maps to one terminal row (`fg` = top half-pixel, `bg` = bottom half-pixel).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PixelArtLogo {
+    /// Grid rows using single ASCII glyph keys mapped through `palette` (`.` or `' '` = transparent).
+    pub rows: Vec<String>,
+    /// Mapping from glyph character to `(dark_theme_color, light_theme_color)`.
+    pub palette: Vec<(char, Color, Color)>,
+    /// When `true`, the pixel art itself spells the application name (e.g. a wordmark), so the
+    /// welcome header shows only `app_version` beside it instead of repeating `app_name`.
+    pub replaces_title: bool,
+}
+
+/// Optional host branding rendered at the top of the fullscreen welcome screen.
+///
+/// Hosts can provide an inline PNG (for terminals supporting Kitty/iTerm2 graphics) and/or a
+/// crisp Unicode half-block fallback (for SSH/tmux/plain terminals). When omitted, `jimu-tui`
+/// renders a clean typographic `app_name` + `app_version` header.
+#[derive(Clone, Default)]
+pub struct WelcomeBrandLogo {
+    /// Optional PNG image bytes rendered via inline terminal graphics when supported.
+    pub inline_png: Option<Arc<[u8]>>,
+    /// Pixel dimensions `(width, height)` of `inline_png` for exact cell aspect sizing.
+    pub inline_size: Option<(u32, u32)>,
+    /// Optional Unicode half-block pixel-art fallback.
+    pub pixel_art: Option<PixelArtLogo>,
+}
+
 /// Host-configurable chrome wrapper, welcome card metadata, and OSC 7501 status reporting.
 #[derive(Clone)]
 pub struct ChromeConfig {
@@ -311,19 +356,24 @@ pub struct ChromeConfig {
     pub app_name: Option<String>,
     /// Optional version label shown alongside `app_name` in the welcome hero card.
     pub app_version: Option<String>,
+    /// Optional brand logo (inline PNG and/or Unicode half-block pixel art) for the welcome header.
+    pub welcome_logo: Option<WelcomeBrandLogo>,
     /// Optional subtitle shown beneath the welcome title.
     pub welcome_subtitle: Option<String>,
     /// Optional heading for `welcome_notes` (defaults to `"What's new"` when notes are non-empty).
     pub welcome_notes_title: Option<String>,
     /// Optional bullet points displayed inside the welcome hero card.
     pub welcome_notes: Vec<String>,
-    /// Optional subtle footer hint rendered under the bottom-right of the welcome prompt card.
+    /// Optional subtle footer hint rendered under the welcome shortcuts (e.g. missing credentials).
     pub footer_hint: Option<String>,
     /// Optional short status labels rendered on the prompt box's bottom border (e.g. `"approve"`).
     pub status_flags: Vec<String>,
     /// Emit OSC 7501 Program Status Protocol updates (`idle`/`working`/`blocked`/`done`/`error`/`clear`).
     /// Enabled by default.
     pub osc7501_enabled: bool,
+    /// Emit OSC 7577 Program Resume Protocol updates when `OSC7577_TOKEN` and
+    /// `TuiAppConfig::resume_command` are configured. Enabled by default.
+    pub osc7577_enabled: bool,
 }
 
 impl Default for ChromeConfig {
@@ -333,12 +383,14 @@ impl Default for ChromeConfig {
             show_header: false,
             app_name: None,
             app_version: None,
+            welcome_logo: None,
             welcome_subtitle: None,
             welcome_notes_title: None,
             welcome_notes: Vec::new(),
             footer_hint: None,
             status_flags: Vec::new(),
             osc7501_enabled: true,
+            osc7577_enabled: true,
         }
     }
 }
@@ -528,6 +580,52 @@ fn fmt_status_tokens(n: u64) -> String {
     }
 }
 
+fn context_meter_bars(pct: f64) -> String {
+    const CELLS: usize = 4;
+    const LEVELS: [char; 8] = ['▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    let clamped = pct.clamp(0.0, 100.0) / 100.0;
+    let total_units = clamped * (CELLS * (LEVELS.len() - 1)) as f64;
+    let mut out = String::with_capacity(CELLS * 3);
+    for i in 0..CELLS {
+        let cell_fill = (total_units - (i * (LEVELS.len() - 1)) as f64)
+            .clamp(0.0, (LEVELS.len() - 1) as f64)
+            .round() as usize;
+        out.push(LEVELS[cell_fill]);
+    }
+    out
+}
+
+fn format_permission_badge(
+    perm: &str,
+    theme: &Theme,
+) -> Option<(Color, &'static str, Option<String>)> {
+    let trimmed = perm.trim();
+    if trimmed.is_empty() || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    if trimmed.eq_ignore_ascii_case("bypassPermissions")
+        || trimmed.eq_ignore_ascii_case("bypass")
+        || trimmed.eq_ignore_ascii_case("yolo")
+    {
+        let dot = if theme.is_bandless() {
+            theme.warning
+        } else {
+            Color::Rgb(212, 149, 84)
+        };
+        return Some((dot, "yolo", None));
+    }
+    if trimmed.eq_ignore_ascii_case("acceptEdits")
+        || trimmed.eq_ignore_ascii_case("accept_edits")
+        || trimmed.eq_ignore_ascii_case("auto-edit")
+    {
+        return Some((theme.gray_bright, "auto-edit", None));
+    }
+    if trimmed.eq_ignore_ascii_case("plan") {
+        return Some((theme.accent_plan, "plan", None));
+    }
+    Some((theme.gray, "", Some(trimmed.to_owned())))
+}
+
 /// Build the built-in single-row bottom status bar for the given [`ChromeState`].
 ///
 /// Hosts that intercept [`ChromeSlots::status_line`] (e.g. JS `ui.render("StatusLine")` wrappers)
@@ -549,13 +647,16 @@ pub fn render_default_status_line_with_spinner(
     }
     let theme = state.theme;
     let bg = theme.bg_base;
-    let sep = || Span::styled("  ", Style::default().bg(bg));
+    let sep = || Span::styled("   ", Style::default().bg(bg));
 
     let mut left: Vec<Span<'static>> = Vec::new();
     if let Some(model) = state.model_name.filter(|m| !m.is_empty()) {
         left.push(Span::styled(
             model.to_owned(),
-            Style::default().fg(theme.accent_model).bg(bg),
+            Style::default()
+                .fg(theme.text_primary)
+                .bg(bg)
+                .add_modifier(ratatui::style::Modifier::BOLD),
         ));
         if let Some(effort) = state.effort.filter(|e| !e.is_empty()) {
             left.push(Span::styled(format!(" {effort}"), theme.muted().bg(bg)));
@@ -582,8 +683,10 @@ pub fn render_default_status_line_with_spinner(
     }
     if let Some(branch) = state.git_branch.filter(|b| !b.is_empty()) {
         if !left.is_empty() {
-            left.push(Span::styled(" ", Style::default().bg(bg)));
+            left.push(Span::styled("  ", Style::default().bg(bg)));
         }
+        let icon = crate::ui::views::git_info::branch_icon();
+        left.push(Span::styled(format!("{icon} "), theme.muted().bg(bg)));
         left.push(Span::styled(
             branch.to_owned(),
             Style::default().fg(theme.gray_bright).bg(bg),
@@ -604,32 +707,50 @@ pub fn render_default_status_line_with_spinner(
             }
         });
         let pct = pct_f.round().clamp(0.0, 999.0) as u64;
-        let fg = if pct_f >= 90.0 {
-            theme.accent_error
-        } else if pct_f >= 75.0 {
-            theme.warning
+        if pct_f >= 75.0 {
+            let fg = if pct_f >= 90.0 {
+                theme.accent_error
+            } else {
+                theme.warning
+            };
+            right.push(Span::styled(
+                format!(
+                    "{}/{} ({pct}%)",
+                    fmt_status_tokens(used),
+                    fmt_status_tokens(cap)
+                ),
+                Style::default().fg(fg).bg(bg),
+            ));
         } else {
-            theme.gray
-        };
-        right.push(Span::styled(
-            format!(
-                "{}/{} ({pct}%)",
-                fmt_status_tokens(used),
-                fmt_status_tokens(cap)
-            ),
-            Style::default().fg(fg).bg(bg),
-        ));
+            right.push(Span::styled(
+                format!("{}  {pct}%", context_meter_bars(pct_f)),
+                Style::default().fg(theme.gray).bg(bg),
+            ));
+        }
     }
-    if let Some(perm) = state.permission_mode.filter(|p| !p.is_empty()) {
+    if let Some(perm) = state.permission_mode
+        && let Some((dot_color, static_label, owned_label)) = format_permission_badge(perm, theme)
+    {
         if !right.is_empty() {
             right.push(sep());
         }
-        let style = if perm.eq_ignore_ascii_case("plan") {
-            Style::default().fg(theme.accent_plan).bg(bg)
+        right.push(Span::styled("●", Style::default().fg(dot_color).bg(bg)));
+        let label = owned_label.unwrap_or_else(|| static_label.to_owned());
+        let label_fg = if static_label == "yolo" && !theme.is_bandless() {
+            if theme.is_dark() {
+                Color::Rgb(182, 156, 128)
+            } else {
+                Color::Rgb(140, 92, 42)
+            }
+        } else if static_label == "plan" {
+            theme.accent_plan
         } else {
-            theme.muted().bg(bg)
+            theme.gray_bright
         };
-        right.push(Span::styled(perm.to_owned(), style));
+        right.push(Span::styled(
+            format!(" {label}"),
+            Style::default().fg(label_fg).bg(bg),
+        ));
     }
     if state.running {
         if !right.is_empty() {
@@ -640,7 +761,11 @@ pub fn render_default_status_line_with_spinner(
         right.push(indicator);
     }
 
-    let pad = usize::from(width >= 4);
+    let pad = if width >= 6 {
+        2
+    } else {
+        usize::from(width >= 4)
+    };
     let inner_width = width.saturating_sub(pad * 2);
     let mut right_line = Line::from(right);
     if right_line.width() > inner_width {
@@ -658,7 +783,7 @@ pub fn render_default_status_line_with_spinner(
 
     let mut spans = Vec::with_capacity(left_line.spans.len() + right_line.spans.len() + 3);
     if pad > 0 {
-        spans.push(Span::styled(" ", Style::default().bg(bg)));
+        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
     }
     spans.extend(left_line.spans);
     if gap > 0 {
@@ -666,7 +791,7 @@ pub fn render_default_status_line_with_spinner(
     }
     spans.extend(right_line.spans);
     if pad > 0 {
-        spans.push(Span::styled(" ", Style::default().bg(bg)));
+        spans.push(Span::styled(" ".repeat(pad), Style::default().bg(bg)));
     }
 
     Line::from(spans).style(Style::default().bg(bg))

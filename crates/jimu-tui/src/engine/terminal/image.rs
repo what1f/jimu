@@ -43,7 +43,106 @@ impl GraphicsProtocol {
     }
 }
 
-static GRAPHICS_PROTOCOL: OnceLock<GraphicsProtocol> = OnceLock::new();
+static PROBED_KITTY_GRAPHICS: AtomicBool = AtomicBool::new(false);
+
+/// Optional environment variable to force or disable terminal inline graphics rendering
+/// (`kitty` / `1` / `true` / `on`, `iterm2` / `iterm`, or `none` / `off` / `0` / `false`).
+pub const GRAPHICS_PROTOCOL_ENV: &str = "JIMU_TUI_GRAPHICS_PROTOCOL";
+
+/// Parse an explicit [`GRAPHICS_PROTOCOL_ENV`] override value (case-insensitive).
+pub fn parse_graphics_protocol_override(raw: &str) -> Option<GraphicsProtocol> {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "kitty" | "1" | "true" | "on" => Some(GraphicsProtocol::Kitty),
+        "iterm2" | "iterm" => Some(GraphicsProtocol::ITerm2),
+        "none" | "off" | "0" | "false" => Some(GraphicsProtocol::None),
+        _ => None,
+    }
+}
+
+/// Explicit graphics protocol override from [`GRAPHICS_PROTOCOL_ENV`], if set to a recognized value.
+pub fn graphics_protocol_env_override() -> Option<GraphicsProtocol> {
+    std::env::var(GRAPHICS_PROTOCOL_ENV)
+        .ok()
+        .as_deref()
+        .and_then(parse_graphics_protocol_override)
+}
+
+/// Result of a single-round-trip startup probe on an unclassified (`Unknown`) terminal.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct UnknownCapabilities {
+    pub kitty_keyboard: bool,
+    pub kitty_graphics: bool,
+}
+
+/// Record whether a runtime probe confirmed Kitty graphics protocol support on an unknown terminal.
+pub fn set_probed_kitty_graphics(supported: bool) {
+    PROBED_KITTY_GRAPHICS.store(supported, Ordering::Relaxed);
+}
+
+/// Whether a runtime probe confirmed Kitty graphics protocol support on an unknown terminal.
+pub fn probed_kitty_graphics() -> bool {
+    PROBED_KITTY_GRAPHICS.load(Ordering::Relaxed)
+}
+
+/// Parse a combined `CSI ? u` + Kitty graphics `a=q` + DA1 reply buffer.
+pub fn parse_unknown_capability_reply(reply: &[u8]) -> UnknownCapabilities {
+    let kitty_keyboard = reply.windows(3).enumerate().any(|(idx, win)| {
+        if win != b"\x1b[?" {
+            return false;
+        }
+        let rest = &reply[idx + 3..];
+        let digits = rest.iter().take_while(|b| b.is_ascii_digit()).count();
+        digits > 0 && rest.get(digits) == Some(&b'u')
+    });
+    let kitty_graphics = reply
+        .windows(b"\x1b_Gi=31;OK".len())
+        .any(|win| win == b"\x1b_Gi=31;OK");
+    UnknownCapabilities {
+        kitty_keyboard,
+        kitty_graphics,
+    }
+}
+
+/// Probe KKP and Kitty graphics in a single round trip with a DA1 sentinel.
+/// Must run after `enable_raw_mode()` and before crossterm's `EventStream` starts reading stdin.
+#[cfg(unix)]
+pub(crate) fn probe_unknown_capabilities() -> UnknownCapabilities {
+    use std::io::{IsTerminal, Write};
+    use std::time::Duration;
+
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return UnknownCapabilities::default();
+    }
+    const QUERY: &[u8] = b"\x1b[?u\x1b_Gi=31,s=1,v=1,f=24,a=q,t=d;AAAA\x1b\\\x1b[c";
+    let mut stdout = std::io::stdout().lock();
+    if stdout.write_all(QUERY).is_err() || stdout.flush().is_err() {
+        return UnknownCapabilities::default();
+    }
+    drop(stdout);
+
+    let reply = super::probe::read_tty_reply(Duration::from_millis(250), is_da1_reply_end);
+    reply
+        .as_deref()
+        .map(parse_unknown_capability_reply)
+        .unwrap_or_default()
+}
+
+#[cfg(not(unix))]
+pub(crate) fn probe_unknown_capabilities() -> UnknownCapabilities {
+    UnknownCapabilities::default()
+}
+
+#[cfg(unix)]
+fn is_da1_reply_end(buf: &[u8], byte: u8) -> bool {
+    if byte != b'c' {
+        return false;
+    }
+    let Some(pos) = buf.windows(3).rposition(|win| win == b"\x1b[?") else {
+        return false;
+    };
+    let params = &buf[pos + 3..buf.len() - 1];
+    !params.is_empty() && params.iter().all(|b| b.is_ascii_digit() || *b == b';')
+}
 
 /// Minimal mode never runs the draw loop, so overlays stay off and media uses the text affordance instead of blank image rows.
 static INLINE_OVERLAY_FORCE_OFF: AtomicBool = AtomicBool::new(false);
@@ -62,13 +161,21 @@ pub fn scrollback_inline_overlay_forced_off() -> bool {
 }
 
 pub fn detect_graphics_protocol() -> GraphicsProtocol {
-    *GRAPHICS_PROTOCOL.get_or_init(|| {
-        let ctx = terminal_context();
-        if ctx.graphics_protocol_skip_reason().is_some() {
-            return GraphicsProtocol::None;
-        }
-        protocol_for_brand(ctx.brand, cfg!(target_os = "windows"))
-    })
+    if let Some(overridden) = graphics_protocol_env_override() {
+        return overridden;
+    }
+    let ctx = terminal_context();
+    if ctx.graphics_protocol_skip_reason().is_some() {
+        return GraphicsProtocol::None;
+    }
+    let known = protocol_for_brand(ctx.brand, cfg!(target_os = "windows"));
+    if known != GraphicsProtocol::None {
+        return known;
+    }
+    if !cfg!(target_os = "windows") && probed_kitty_graphics() {
+        return GraphicsProtocol::Kitty;
+    }
+    GraphicsProtocol::None
 }
 
 /// Narrower than Kitty graphics support. Warp accepts some escapes but not the placement/scrollback model, leaving stale pixels.
@@ -107,6 +214,7 @@ pub fn protocol_for_brand(brand: TerminalName, is_windows: bool) -> GraphicsProt
         TerminalName::Ghostty => GraphicsProtocol::Kitty,
         TerminalName::WezTerm => GraphicsProtocol::Kitty,
         TerminalName::WarpTerminal => GraphicsProtocol::Kitty,
+        TerminalName::Rex => GraphicsProtocol::Kitty,
         // OSC 1337 lacks placement/clear primitives, so scrollback images do not track the grid. Preview opts in separately.
         TerminalName::Iterm2 => GraphicsProtocol::None,
         _ => GraphicsProtocol::None,
@@ -117,6 +225,9 @@ static PROMPT_PREVIEW_PROTOCOL: OnceLock<GraphicsProtocol> = OnceLock::new();
 
 /// iTerm2 is allowed only here: the box never sits on the bottom row, and closing it repaints every occupied cell so no clear escape is needed.
 pub fn prompt_preview_graphics_protocol() -> GraphicsProtocol {
+    if let Some(overridden) = graphics_protocol_env_override() {
+        return overridden;
+    }
     let base = detect_graphics_protocol();
     if base != GraphicsProtocol::None {
         return base;

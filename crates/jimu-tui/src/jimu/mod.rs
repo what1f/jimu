@@ -600,7 +600,8 @@ fn execute_local_shell(
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
     }
-    cmd.stdin(Stdio::null())
+    cmd.env_remove(crate::engine::terminal::osc7577::OSC7577_TOKEN_ENV)
+        .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
 

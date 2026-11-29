@@ -43,8 +43,6 @@ impl GraphicsProtocol {
     }
 }
 
-static GRAPHICS_PROTOCOL: OnceLock<GraphicsProtocol> = OnceLock::new();
-
 /// Minimal mode never runs the draw loop, so overlays stay off and media uses the text affordance instead of blank image rows.
 static INLINE_OVERLAY_FORCE_OFF: AtomicBool = AtomicBool::new(false);
 
@@ -61,14 +59,30 @@ pub fn scrollback_inline_overlay_forced_off() -> bool {
     INLINE_OVERLAY_FORCE_OFF.load(Ordering::Relaxed)
 }
 
-pub fn detect_graphics_protocol() -> GraphicsProtocol {
-    *GRAPHICS_PROTOCOL.get_or_init(|| {
-        let ctx = terminal_context();
-        if ctx.graphics_protocol_skip_reason().is_some() {
-            return GraphicsProtocol::None;
-        }
-        protocol_for_brand(ctx.brand, cfg!(target_os = "windows"))
+fn env_override_protocol() -> Option<GraphicsProtocol> {
+    crate::engine::terminal::image::graphics_protocol_env_override().map(|p| match p {
+        crate::engine::terminal::image::GraphicsProtocol::Kitty => GraphicsProtocol::Kitty,
+        crate::engine::terminal::image::GraphicsProtocol::ITerm2 => GraphicsProtocol::ITerm2,
+        crate::engine::terminal::image::GraphicsProtocol::None => GraphicsProtocol::None,
     })
+}
+
+pub fn detect_graphics_protocol() -> GraphicsProtocol {
+    if let Some(overridden) = env_override_protocol() {
+        return overridden;
+    }
+    let ctx = terminal_context();
+    if ctx.graphics_protocol_skip_reason().is_some() {
+        return GraphicsProtocol::None;
+    }
+    let known = protocol_for_brand(ctx.brand, cfg!(target_os = "windows"));
+    if known != GraphicsProtocol::None {
+        return known;
+    }
+    if !cfg!(target_os = "windows") && crate::engine::terminal::image::probed_kitty_graphics() {
+        return GraphicsProtocol::Kitty;
+    }
+    GraphicsProtocol::None
 }
 
 /// Narrower than Kitty graphics support. Warp accepts some escapes but not the placement/scrollback model, leaving stale pixels.
@@ -107,6 +121,7 @@ pub fn protocol_for_brand(brand: TerminalName, is_windows: bool) -> GraphicsProt
         TerminalName::Ghostty => GraphicsProtocol::Kitty,
         TerminalName::WezTerm => GraphicsProtocol::Kitty,
         TerminalName::WarpTerminal => GraphicsProtocol::Kitty,
+        TerminalName::Rex => GraphicsProtocol::Kitty,
         // OSC 1337 lacks placement/clear primitives, so scrollback images do not track the grid. Preview opts in separately.
         TerminalName::Iterm2 => GraphicsProtocol::None,
         _ => GraphicsProtocol::None,
@@ -117,6 +132,9 @@ static PROMPT_PREVIEW_PROTOCOL: OnceLock<GraphicsProtocol> = OnceLock::new();
 
 /// iTerm2 is allowed only here: the box never sits on the bottom row, and closing it repaints every occupied cell so no clear escape is needed.
 pub fn prompt_preview_graphics_protocol() -> GraphicsProtocol {
+    if let Some(overridden) = env_override_protocol() {
+        return overridden;
+    }
     let base = detect_graphics_protocol();
     if base != GraphicsProtocol::None {
         return base;

@@ -3,8 +3,11 @@ use crate::{
     engine::{
         inline::Terminal,
         terminal::{
-            SetDefaultCursor, negotiated_kitty_flags,
+            SetDefaultCursor,
+            image::{probe_unknown_capabilities, set_probed_kitty_graphics},
+            negotiated_kitty_flags,
             osc7501::{ProgramStatus, ProgramStatusReporter},
+            osc7577::ProgramResumeReporter,
             set_pushed_kitty_flags, terminal_context,
         },
     },
@@ -31,7 +34,7 @@ use std::{
     io::{self, Write},
     sync::{
         Once,
-        atomic::{AtomicU8, Ordering},
+        atomic::{AtomicBool, AtomicU8, Ordering},
     },
     thread,
     time::Duration,
@@ -45,10 +48,22 @@ const KEYS: u8 = 16;
 const REPORTED: u8 = 32;
 static TERMINAL: AtomicU8 = AtomicU8::new(0);
 static PANIC_HOOK: Once = Once::new();
+static SIGCONT_PENDING: AtomicBool = AtomicBool::new(false);
+
+#[cfg(all(unix, not(target_os = "ios")))]
+extern "C" fn handle_sigcont(_sig: libc::c_int) {
+    SIGCONT_PENDING.store(true, Ordering::Release);
+}
+
+fn take_sigcont_pending() -> bool {
+    SIGCONT_PENDING.swap(false, Ordering::AcqRel)
+}
 
 /// Restore the terminal on ordinary exit, partial setup, and aborting panics.
 pub(super) struct TerminalGuard {
     flags: KeyboardEnhancementFlags,
+    #[cfg(all(unix, not(target_os = "ios")))]
+    prev_sigcont: Option<libc::sigaction>,
 }
 
 impl TerminalGuard {
@@ -65,8 +80,13 @@ impl TerminalGuard {
         TERMINAL
             .compare_exchange(0, ACTIVE, Ordering::AcqRel, Ordering::Acquire)
             .map_err(|_| io::Error::other("A terminal session is already open"))?;
+        SIGCONT_PENDING.store(false, Ordering::Release);
+        #[cfg(all(unix, not(target_os = "ios")))]
+        let prev_sigcont = install_sigcont_handler();
         let mut guard = Self {
             flags: KeyboardEnhancementFlags::empty(),
+            #[cfg(all(unix, not(target_os = "ios")))]
+            prev_sigcont,
         };
         if !crossterm::terminal::is_raw_mode_enabled()? {
             TERMINAL.fetch_or(RAW, Ordering::Release);
@@ -75,7 +95,15 @@ impl TerminalGuard {
         TERMINAL.fetch_or(PASTE, Ordering::Release);
         execute!(io::stdout(), EnableBracketedPaste, EnableFocusChange)?;
         let context = terminal_context();
-        if context.kitty_skip_reason().is_none()
+        if context.should_probe_unknown_capabilities() && !cfg!(target_os = "windows") {
+            let probed = probe_unknown_capabilities();
+            if context.graphics_protocol_skip_reason().is_none() {
+                set_probed_kitty_graphics(probed.kitty_graphics);
+            }
+            if probed.kitty_keyboard {
+                guard.flags = negotiated_kitty_flags(None, None);
+            }
+        } else if context.kitty_skip_reason().is_none()
             && crossterm::terminal::supports_keyboard_enhancement().unwrap_or(false)
         {
             guard.flags = negotiated_kitty_flags(None, None);
@@ -161,8 +189,30 @@ impl TerminalGuard {
 
 impl Drop for TerminalGuard {
     fn drop(&mut self) {
+        #[cfg(all(unix, not(target_os = "ios")))]
+        if let Some(prev) = self.prev_sigcont.take() {
+            unsafe {
+                libc::sigaction(libc::SIGCONT, &prev, std::ptr::null_mut());
+            }
+        }
         restore_terminal(TERMINAL.load(Ordering::Acquire));
         TERMINAL.store(0, Ordering::Release);
+    }
+}
+
+#[cfg(all(unix, not(target_os = "ios")))]
+fn install_sigcont_handler() -> Option<libc::sigaction> {
+    unsafe {
+        let mut act: libc::sigaction = std::mem::zeroed();
+        libc::sigemptyset(&mut act.sa_mask);
+        act.sa_flags = libc::SA_RESTART;
+        act.sa_sigaction = handle_sigcont as *const () as usize;
+        let mut prev: libc::sigaction = std::mem::zeroed();
+        if libc::sigaction(libc::SIGCONT, &act, &mut prev) == 0 {
+            Some(prev)
+        } else {
+            None
+        }
     }
 }
 
@@ -199,6 +249,7 @@ fn restore_terminal(state: u8) {
 
 struct StatusOutput<W: Write> {
     reporter: ProgramStatusReporter,
+    resume: ProgramResumeReporter,
     writer: W,
     native: bool,
     clear_attempted: bool,
@@ -207,8 +258,17 @@ struct StatusOutput<W: Write> {
 impl<W: Write> StatusOutput<W> {
     fn new(app: &TuiApp, writer: W, native: bool) -> Self {
         let chrome = &app.config.chrome;
+        let resume = if native {
+            ProgramResumeReporter::new(chrome.osc7577_enabled, app.config.osc7577_token.clone())
+        } else {
+            ProgramResumeReporter::from_token(
+                chrome.osc7577_enabled,
+                app.config.osc7577_token.clone(),
+            )
+        };
         Self {
             reporter: ProgramStatusReporter::new(chrome.osc7501_enabled, chrome.app_name.clone()),
+            resume,
             writer,
             native,
             clear_attempted: false,
@@ -220,6 +280,26 @@ impl<W: Write> StatusOutput<W> {
             TERMINAL.fetch_or(REPORTED, Ordering::Release);
         }
         self.reporter.emit(&mut self.writer, status)
+    }
+
+    fn sync_resume(&mut self, app: &TuiApp, force: bool) -> io::Result<()> {
+        if !self.resume.is_active() {
+            return Ok(());
+        }
+        let cmd = app.config.resume_command.as_ref().and_then(|f| f());
+        if force {
+            self.resume.rereport(&mut self.writer, cmd.as_ref())
+        } else {
+            self.resume.report(&mut self.writer, cmd.as_ref())
+        }
+    }
+
+    /// Clear the active OSC 7577 resume record.
+    ///
+    /// MUST ONLY be called when the user explicitly quits the program — never on `SIGHUP`,
+    /// `SIGTERM`, panic, or loss of terminal.
+    fn clear_resume(&mut self) -> io::Result<()> {
+        self.resume.clear(&mut self.writer)
     }
 
     fn clear(&mut self) -> io::Result<()> {
@@ -236,6 +316,8 @@ impl<W: Write> StatusOutput<W> {
 
 impl<W: Write> Drop for StatusOutput<W> {
     fn drop(&mut self) {
+        // Only clear OSC 7501 status on drop. Never clear OSC 7577 resume records on drop so
+        // abnormal exits, panics, SIGHUP, SIGTERM, or lost terminals keep the resume record.
         let _ = self.clear();
     }
 }
@@ -296,6 +378,7 @@ impl TuiApp {
                         self.config.directory.as_deref(),
                     );
                     guard.resume(was_alt)?;
+                    let _ = status.sync_resume(&self, true);
                     let _ = term.clear();
                     out
                 };
@@ -305,13 +388,18 @@ impl TuiApp {
             break res;
         };
         self.teardown().await;
+        let resume_clear = if self.quit && !self.terminated && result.is_ok() {
+            status.clear_resume()
+        } else {
+            Ok(())
+        };
         let clear = status.clear();
         let screen_clear = if guard.alternate() {
             Ok(())
         } else {
             term.clear()
         };
-        result.and(clear).and(screen_clear)
+        result.and(resume_clear).and(clear).and(screen_clear)
     }
 
     /// Drive a supplied backend without touching the process terminal. The returned
@@ -348,7 +436,12 @@ impl TuiApp {
             )
             .await;
         self.teardown().await;
-        result.and(status.clear())?;
+        let resume_clear = if self.quit && !self.terminated && result.is_ok() {
+            status.clear_resume()
+        } else {
+            Ok(())
+        };
+        result.and(resume_clear).and(status.clear())?;
         Ok(term)
     }
 
@@ -408,9 +501,20 @@ impl TuiApp {
         let mut dirty = true;
         let mut burst = false;
         status.emit(ProgramStatus::idle())?;
+        status.sync_resume(self, false)?;
         'drive: loop {
             self.modals.retain(|m| !m.cancelled());
             if let Err(e) = status.emit(self.program_status()) {
+                break Err(e);
+            }
+            if self.native && take_sigcont_pending() {
+                self.resume_refresh_needed = false;
+                if let Err(e) = status.sync_resume(self, true) {
+                    break Err(e);
+                }
+            } else if std::mem::take(&mut self.resume_refresh_needed)
+                && let Err(e) = status.sync_resume(self, false)
+            {
                 break Err(e);
             }
             if !self.native
@@ -422,12 +526,18 @@ impl TuiApp {
                     Err("External editor requires an interactive terminal".to_owned())
                 };
                 self.apply_external_editor_result(res);
+                if let Err(e) = status.sync_resume(self, true) {
+                    break Err(e);
+                }
                 dirty = true;
             }
             if dirty && let Err(e) = draw(self) {
                 break Err(e);
             }
-            if self.quit || (self.native && self.pending_external_editor.is_some()) {
+            if self.quit
+                || self.terminated
+                || (self.native && self.pending_external_editor.is_some())
+            {
                 break Ok(());
             }
             dirty = true;
@@ -474,6 +584,9 @@ impl TuiApp {
                     self.finish_job(outcome);
                 },
                 event=events.select_next_some()=>{
+                    if matches!(event, TuiEvent::TurnEnded) {
+                        self.resume_refresh_needed = true;
+                    }
                     self.event(event);
                     for n in 1..32 {
                         if let Err(e) = status.emit(self.program_status()) {
@@ -484,6 +597,9 @@ impl TuiApp {
                             break;
                         }
                         let Some(Some(next))=events.next().now_or_never() else {break;};
+                        if matches!(next, TuiEvent::TurnEnded) {
+                            self.resume_refresh_needed = true;
+                        }
                         self.event(next);
                         burst=n==31;
                     }
@@ -512,7 +628,7 @@ impl TuiApp {
         while let Ok(cmd) = self.controls.try_recv() {
             self.control(cmd);
         }
-        if !self.quit {
+        if !self.quit && !self.terminated {
             self.input(input);
         }
     }
@@ -533,10 +649,14 @@ impl TuiApp {
             Outcome::Result(Err(error))
             | Outcome::Session(Err(error))
             | Outcome::Rewind(Err(error)) => self.history.notice(NoticeLevel::Error, error),
-            Outcome::Session(Ok(())) => self.restore(),
+            Outcome::Session(Ok(())) => {
+                self.restore();
+                self.resume_refresh_needed = true;
+            }
             Outcome::Rewind(Ok(crate::harness::RewindOutcome::Unchanged)) => {}
             Outcome::Rewind(Ok(crate::harness::RewindOutcome::Rewound { draft })) => {
                 self.restore();
+                self.resume_refresh_needed = true;
                 if let Some(text) = draft {
                     self.focus_prompt();
                     self.composer.set_text(&text);

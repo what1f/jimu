@@ -376,6 +376,19 @@ impl TestUi {
             .collect()
     }
 
+    fn resume_reports(&self) -> Vec<String> {
+        let bytes = self.wire.0.borrow();
+        let wire = String::from_utf8_lossy(&bytes);
+        wire.split("\x1b]7577;")
+            .skip(1)
+            .filter_map(|sequence| {
+                sequence
+                    .split_once("\x1b\\")
+                    .map(|(report, _)| report.to_owned())
+            })
+            .collect()
+    }
+
     fn stop(&mut self) {
         self.tx.close_channel();
         self.pool.run();
@@ -413,7 +426,7 @@ fn standalone_harness_fullscreen_mouse_dual_screen_and_program_status_e2e() {
     assert!(ui.screen().contains("v-test"));
     assert!(ui.screen().contains("Test welcome footer"));
     assert!(ui.screen().contains("╭"));
-    let theme = ui.find("Switch theme");
+    let theme = ui.find("/theme");
     let canvas = || Position::new(0, 0);
     let dark = ui.frame.borrow()[canvas()].bg;
     ui.mouse(theme, MouseEventKind::Moved);
@@ -444,7 +457,7 @@ fn standalone_harness_fullscreen_mouse_dual_screen_and_program_status_e2e() {
     );
     let response = ui.screen();
     assert!(
-        response.contains("demo.rs") && response.contains("32K/100K"),
+        response.contains("demo.rs") && response.contains("32%"),
         "{response}"
     );
     let tool = ui.find("Run echo hi");
@@ -816,16 +829,10 @@ fn jimu_native_harness_approval_context_queue_and_wakeup_e2e() {
 
     let context = session.context_usage().expect("native context usage");
     let used = context.tokens.unwrap_or(context.estimated_tokens);
-    let format = jimu_tui::ui::views::context_bar::fmt_tokens;
-    assert!(
-        ui.screen().contains(&format!(
-            "{}/{}",
-            format(used),
-            format(u64::from(context.context_window))
-        )),
-        "{}",
-        ui.screen()
-    );
+    let pct = ((used as f64 / f64::from(context.context_window)) * 100.0)
+        .round()
+        .clamp(0.0, 999.0) as u64;
+    assert!(ui.screen().contains(&format!("{pct}%")), "{}", ui.screen());
     ui.stop();
     assert_eq!(ui.status().last().map(String::as_str), Some("state=clear"));
 }
@@ -1652,8 +1659,9 @@ fn default_chrome_hides_header_and_supports_custom_status_and_above_prompt_e2e()
         bottom_row.contains("opus-4 low")
             && bottom_row.contains("fast")
             && bottom_row.contains("demo-project")
-            && bottom_row.contains("23K/300K (8%)")
-            && bottom_row.contains("bypassPermissions"),
+            && bottom_row.contains("8%")
+            && bottom_row.contains("● yolo")
+            && !bottom_row.contains("bypassPermissions"),
         "default bottom status bar missing expected items: {bottom_row:?}\nfull:\n{screen}"
     );
     assert!(
@@ -2623,4 +2631,398 @@ fn composer_bash_mode_and_queue_recall_e2e() {
         &["queued-one"]
     );
     ui.stop();
+}
+
+#[test]
+fn rex_and_unknown_terminal_capabilities_e2e() {
+    let _guard = UI_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    use jimu_tui::engine::terminal::{
+        TerminalName, build_terminal_context_from_env,
+        image::{
+            GraphicsProtocol, parse_graphics_protocol_override, parse_unknown_capability_reply,
+            protocol_for_brand,
+        },
+    };
+    use std::collections::HashMap;
+
+    // Rex is recognized via TERM_PROGRAM=rex and REX_SESSION fallback, enabling both KKP and Kitty graphics.
+    let rex_env = HashMap::from([
+        ("TERM_PROGRAM".into(), "rex".into()),
+        ("TERM_PROGRAM_VERSION".into(), "0.1.0-preview.21".into()),
+    ]);
+    let rex_ctx = build_terminal_context_from_env(&rex_env);
+    assert_eq!(rex_ctx.brand, TerminalName::Rex);
+    assert_eq!(rex_ctx.kitty_skip_reason(), None);
+    assert!(!rex_ctx.shift_enter_unavailable());
+    assert_eq!(
+        protocol_for_brand(rex_ctx.brand, false),
+        GraphicsProtocol::Kitty
+    );
+
+    let rex_fallback_env = HashMap::from([("REX_SESSION".into(), "session:test".into())]);
+    assert_eq!(
+        build_terminal_context_from_env(&rex_fallback_env).brand,
+        TerminalName::Rex
+    );
+    // Explicit TERM_PROGRAM=rex must win over inherited IDE env vars (e.g. launching Rex from VS Code).
+    let rex_with_ide_env = HashMap::from([
+        ("TERM_PROGRAM".into(), "rex".into()),
+        (
+            "VSCODE_GIT_ASKPASS_MAIN".into(),
+            "/Applications/Visual Studio Code.app/askpass".into(),
+        ),
+    ]);
+    assert_eq!(
+        build_terminal_context_from_env(&rex_with_ide_env).brand,
+        TerminalName::Rex
+    );
+    assert_eq!(
+        jimu_tui::engine::input::terminal::build_terminal_context_from_env(&rex_with_ide_env).brand,
+        jimu_tui::engine::input::terminal::TerminalName::Rex
+    );
+    // GNU Screen inside Rex must disable direct Kitty graphics emission.
+    let rex_screen_env = HashMap::from([
+        ("REX_SESSION".into(), "session:test".into()),
+        ("STY".into(), "12345.pts-0.host".into()),
+    ]);
+    assert_eq!(
+        build_terminal_context_from_env(&rex_screen_env).graphics_protocol_skip_reason(),
+        Some("screen")
+    );
+    assert_eq!(
+        jimu_tui::engine::input::terminal::build_terminal_context_from_env(&rex_screen_env)
+            .graphics_protocol_skip_reason(),
+        Some("screen")
+    );
+    #[cfg(feature = "inline-image")]
+    assert_eq!(
+        jimu_tui::engine::render::image_overlay::image::protocol_for_brand(
+            jimu_tui::engine::input::terminal::TerminalName::Rex,
+            false
+        ),
+        jimu_tui::engine::render::image_overlay::image::GraphicsProtocol::Kitty
+    );
+
+    // Unclassified terminals (including under cmux) qualify for single-round-trip KKP + Kitty graphics probing.
+    let unknown_ctx = build_terminal_context_from_env(&HashMap::new());
+    assert_eq!(unknown_ctx.brand, TerminalName::Unknown);
+    assert!(unknown_ctx.should_probe_unknown_capabilities());
+    let cmux_unknown_ctx = build_terminal_context_from_env(&HashMap::from([(
+        "CMUX_SOCKET_PATH".into(),
+        "/tmp/cmux.sock".into(),
+    )]));
+    assert_eq!(cmux_unknown_ctx.brand, TerminalName::Unknown);
+    assert!(cmux_unknown_ctx.should_probe_unknown_capabilities());
+
+    // Prompt without an overlay_area (used on the welcome screen) must not emit `a=d` and delete the welcome logo.
+    #[cfg(feature = "inline-image")]
+    {
+        use jimu_tui::engine::theme::Theme;
+        use jimu_tui::harness::WelcomeBrandLogo;
+        use jimu_tui::ui::views::{
+            prompt_widget::PromptWidget,
+            welcome::{
+                WelcomeConfig, WelcomeDockMeta, WelcomePromptFocus, WelcomeRenderParams,
+                render_welcome,
+            },
+        };
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+        use std::sync::Arc;
+
+        // Minimal 1x1 PNG
+        const PNG_1X1: &[u8] = &[
+            0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a, 0x00, 0x00, 0x00, 0x0d, 0x49, 0x48,
+            0x44, 0x52, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01, 0x08, 0x06, 0x00, 0x00,
+            0x00, 0x1f, 0x15, 0xc4, 0x89, 0x00, 0x00, 0x00, 0x0a, 0x49, 0x44, 0x41, 0x54, 0x78,
+            0x9c, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01, 0x0d, 0x0a, 0x2d, 0xb4, 0x00,
+            0x00, 0x00, 0x00, 0x49, 0x45, 0x4e, 0x44, 0xae, 0x42, 0x60, 0x82,
+        ];
+        jimu_tui::engine::terminal::image::set_probed_kitty_graphics(true);
+        let area = Rect::new(0, 0, 90, 30);
+        let mut buf = Buffer::empty(area);
+        let mut composer = PromptWidget::new();
+        let brand_logo = WelcomeBrandLogo {
+            inline_png: Some(Arc::from(PNG_1X1)),
+            inline_size: Some((140, 100)),
+            pixel_art: None,
+        };
+        let cfg = WelcomeConfig {
+            title: "jimu",
+            version: "0.1.0",
+            brand_logo: Some(&brand_logo),
+            ..WelcomeConfig::default()
+        };
+        let params = WelcomeRenderParams {
+            config: &cfg,
+            cwd: std::path::Path::new("/tmp"),
+            prompt_info: Default::default(),
+            dock_meta: WelcomeDockMeta::default(),
+            prompt_focus: WelcomePromptFocus::Focused,
+            prompt_prefix_override: None,
+            prompt_accent_override: None,
+            compact: false,
+            selected: None,
+            mouse_pos: None,
+            allow_inline_image: true,
+            inline_logo_owner_id: jimu_tui::engine::render::image_overlay::overlay::next_owner_id(),
+            error: None,
+        };
+        let rendered = render_welcome(area, &mut buf, &Theme::dark(), &params, &mut composer);
+        let escapes = rendered
+            .post_flush_escapes
+            .expect("welcome inline logo should emit post-flush escapes");
+        let raw = escapes.as_str();
+        let transmit_pos = raw
+            .find("a=T,f=100")
+            .expect("welcome logo must transmit PNG via Kitty graphics");
+        assert!(
+            !raw[transmit_pos..].contains("a=d,"),
+            "welcome prompt must not delete the freshly painted logo in the same frame: {raw:?}"
+        );
+        jimu_tui::engine::terminal::image::set_probed_kitty_graphics(false);
+    }
+
+    let supported = parse_unknown_capability_reply(b"\x1b[?0u\x1b_Gi=31;OK\x1b\\\x1b[?62;22c");
+    assert!(supported.kitty_keyboard);
+    assert!(supported.kitty_graphics);
+
+    let unsupported = parse_unknown_capability_reply(b"\x1b[?62;22c");
+    assert!(!unsupported.kitty_keyboard);
+    assert!(!unsupported.kitty_graphics);
+
+    // Explicit env override supports forcing Kitty / iTerm2 or disabling graphics.
+    assert_eq!(
+        parse_graphics_protocol_override("kitty"),
+        Some(GraphicsProtocol::Kitty)
+    );
+    assert_eq!(
+        parse_graphics_protocol_override("1"),
+        Some(GraphicsProtocol::Kitty)
+    );
+    assert_eq!(
+        parse_graphics_protocol_override("iTerm2"),
+        Some(GraphicsProtocol::ITerm2)
+    );
+    assert_eq!(
+        parse_graphics_protocol_override("none"),
+        Some(GraphicsProtocol::None)
+    );
+    assert_eq!(parse_graphics_protocol_override("auto"), None);
+}
+
+#[test]
+fn osc7577_spec_vectors_and_tui_resume_lifecycle_e2e() {
+    use jimu_tui::engine::terminal::osc7577::{
+        ProgramResumeCommand, ProgramResumeError, ProgramResumeReporter, encode_clear,
+        encode_report, resolve_executable_arg0,
+    };
+    use std::ffi::OsStr;
+    use std::path::Path;
+
+    let _terminal = UI_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    // 1. Official OSC 7577 (rev 0.5) test vectors — byte-for-byte wire & MAC match.
+    let token = "dummy-token-replace-me";
+    let nvim = ProgramResumeCommand::new(vec![
+        "nvim".into(),
+        "-S".into(),
+        "/home/user/.local/state/nvim/sessions/8f2c1d.vim".into(),
+    ]);
+    assert_eq!(
+        encode_report(74877, 1_795_543_200, &nvim, token).unwrap(),
+        "\x1b]7577;pid=74877:time=1795543200:argv=bnZpbQ==,LVM=,L2hvbWUvdXNlci8ubG9jYWwvc3RhdGUvbnZpbS9zZXNzaW9ucy84ZjJjMWQudmlt:mac=9dbb99bfb856749a87563839d7ce9062818d78cf25909db93f309e0cd3b1909b\x1b\\"
+    );
+    assert_eq!(
+        encode_clear(74877, 1_795_543_200, token).unwrap(),
+        "\x1b]7577;pid=74877:time=1795543200:clear=1:mac=c30603369f98fef581a4098be889175b0c74f0641e49f8b25f4326cb38f97c93\x1b\\"
+    );
+    let lazygit =
+        ProgramResumeCommand::new(vec!["lazygit".into()]).with_cwd("/home/user/src/project");
+    assert_eq!(
+        encode_report(74877, 1_795_543_200, &lazygit, token).unwrap(),
+        "\x1b]7577;pid=74877:time=1795543200:argv=bGF6eWdpdA==:cwd=L2hvbWUvdXNlci9zcmMvcHJvamVjdA==:mac=35cb909805c380336efd3689a125acc774a9dec8422a1d21492ebec06ca758e1\x1b\\"
+    );
+    let wrapper =
+        ProgramResumeCommand::new(vec!["resume-wrap".into(), "ssh".into(), "devbox".into()]);
+    assert_eq!(
+        encode_report(90412, 1_795_543_200, &wrapper, token).unwrap(),
+        "\x1b]7577;pid=90412:time=1795543200:argv=cmVzdW1lLXdyYXA=,c3No,ZGV2Ym94:mac=e76149d0ba54a83570ffab0583867dacdfa23928ba9d18604f0badea88b62b65\x1b\\"
+    );
+
+    // 2. Strict validation & arg0 resolution (no relative paths, no leading '-', no control chars).
+    assert_eq!(
+        encode_report(
+            1,
+            1,
+            &ProgramResumeCommand::new(vec!["./run.sh".into()]),
+            token
+        ),
+        Err(ProgramResumeError::InvalidExecutable)
+    );
+    assert_eq!(
+        encode_report(
+            1,
+            1,
+            &ProgramResumeCommand::new(vec!["-flag".into()]),
+            token
+        ),
+        Err(ProgramResumeError::InvalidExecutable)
+    );
+    assert_eq!(
+        encode_report(
+            1,
+            1,
+            &ProgramResumeCommand::new(vec!["jimu".into(), "bad\narg".into()]),
+            token
+        ),
+        Err(ProgramResumeError::ControlCharacterInArgv)
+    );
+    assert_eq!(
+        encode_report(
+            1,
+            1,
+            &ProgramResumeCommand::new(vec!["jimu".into()]).with_cwd("relative/dir"),
+            token
+        ),
+        Err(ProgramResumeError::InvalidCwd)
+    );
+    assert_eq!(
+        resolve_executable_arg0(
+            Some(OsStr::new("jimu")),
+            Some(Path::new("/usr/local/bin/jimu"))
+        ),
+        Some("jimu".into())
+    );
+    assert_eq!(
+        resolve_executable_arg0(
+            Some(OsStr::new("./target/debug/jimu")),
+            Some(Path::new("/abs/target/debug/jimu"))
+        ),
+        Some("/abs/target/debug/jimu".into())
+    );
+
+    // Secret token must never leak via Debug formatting, and oversized updates emit clear first.
+    let mut reporter = ProgramResumeReporter::from_token(true, Some(token.into())).with_pid(74877);
+    assert!(!format!("{reporter:?}").contains(token));
+    let mut raw = Vec::new();
+    reporter
+        .report_at(&mut raw, Some(&lazygit), 1_795_543_200, false)
+        .unwrap();
+    let oversized = ProgramResumeCommand::new(vec!["jimu".into(), "x".repeat(2200)]);
+    reporter
+        .report_at(&mut raw, Some(&oversized), 1_795_543_201, false)
+        .unwrap();
+    let raw_str = String::from_utf8(raw).unwrap();
+    let clear_pos = raw_str
+        .find(":clear=1:")
+        .expect("oversized update must send clear first");
+    let large_pos = raw_str
+        .rfind(":argv=")
+        .expect("oversized update still emits report after clear");
+    assert!(clear_pos < large_pos);
+
+    // 3. Full TUI lifecycle: startup report -> session switch update -> user /exit sends clear=1.
+    let active_session = Arc::new(Mutex::new("/tmp/sessions/s1.jsonl".to_owned()));
+    let provider = {
+        let active = Arc::clone(&active_session);
+        Arc::new(move || {
+            let path = active.lock().unwrap().clone();
+            Some(
+                ProgramResumeCommand::new(vec!["jimu".into(), "--session".into(), path])
+                    .with_cwd("/tmp/work"),
+            )
+        })
+    };
+    let app = TuiApp::new(
+        Arc::new(StandaloneHarness::new()),
+        TuiAppConfig {
+            directory: None,
+            resume_command: Some(provider.clone()),
+            osc7577_token: Some(token.into()),
+            ..Default::default()
+        },
+    );
+    let controller = app.controller();
+    let mut ui = TestUi::start(app);
+    let reports = ui.resume_reports();
+    assert_eq!(
+        reports.len(),
+        1,
+        "expected initial OSC 7577 report: {reports:?}"
+    );
+    assert!(reports[0].contains(":argv=") && reports[0].contains(":cwd="));
+    assert!(
+        !reports[0].contains(token),
+        "token must never appear on wire"
+    );
+
+    // Switching active session and refreshing emits a new report; repeating without change dedupes.
+    *active_session.lock().unwrap() = "/tmp/sessions/s2.jsonl".into();
+    controller.refresh_resume();
+    ui.settle();
+    controller.refresh_resume();
+    ui.settle();
+    let reports = ui.resume_reports();
+    assert_eq!(
+        reports.len(),
+        2,
+        "expected deduplicated session-switch report: {reports:?}"
+    );
+    assert_ne!(reports[0], reports[1]);
+
+    // User-initiated quit (/exit) MUST send clear=1.
+    controller.quit();
+    ui.pool.run();
+    let reports = ui.resume_reports();
+    assert_eq!(
+        reports.len(),
+        3,
+        "expected clear=1 on explicit user quit: {reports:?}"
+    );
+    assert!(reports[2].contains(":clear=1:"));
+
+    // 4. Terminal termination (SIGHUP/SIGTERM via controller.terminate()) MUST NOT send clear=1.
+    let app_term = TuiApp::new(
+        Arc::new(StandaloneHarness::new()),
+        TuiAppConfig {
+            directory: None,
+            resume_command: Some(provider.clone()),
+            osc7577_token: Some(token.into()),
+            ..Default::default()
+        },
+    );
+    let term_ctrl = app_term.controller();
+    let mut ui_term = TestUi::start(app_term);
+    term_ctrl.terminate();
+    ui_term.pool.run();
+    let term_reports = ui_term.resume_reports();
+    assert_eq!(
+        term_reports.len(),
+        1,
+        "terminate() must preserve resume record: {term_reports:?}"
+    );
+    assert!(!term_reports[0].contains(":clear=1:"));
+
+    // 5. Terminal loss (input stream EOF) MUST NOT send clear=1.
+    let app_eof = TuiApp::new(
+        Arc::new(StandaloneHarness::new()),
+        TuiAppConfig {
+            directory: None,
+            resume_command: Some(provider),
+            osc7577_token: Some(token.into()),
+            ..Default::default()
+        },
+    );
+    let mut ui_eof = TestUi::start(app_eof);
+    ui_eof.stop();
+    let eof_reports = ui_eof.resume_reports();
+    assert_eq!(
+        eof_reports.len(),
+        1,
+        "terminal EOF must preserve resume record: {eof_reports:?}"
+    );
+    assert!(!eof_reports[0].contains(":clear=1:"));
 }

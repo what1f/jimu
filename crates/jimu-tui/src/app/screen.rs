@@ -38,7 +38,7 @@ use crate::{
             prompt_widget::{PromptFlag, PromptInfo, PromptPostFlush, PromptStyle},
             queue_pane::QueueLayout,
             welcome::{
-                WelcomeConfig, WelcomeLogo, WelcomeMenuItem, WelcomePromptFocus,
+                WelcomeConfig, WelcomeDockMeta, WelcomeMenuItem, WelcomePromptFocus,
                 WelcomeRenderParams, WelcomeRenderResult, paint_welcome_toast, render_welcome,
             },
         },
@@ -88,7 +88,6 @@ impl TuiApp {
         actions.extend([
             ("theme", "Switch theme", "/theme"),
             ("help", "Shortcuts", "?"),
-            ("exit", "Exit", "Ctrl+Q"),
         ]);
         actions
     }
@@ -154,19 +153,19 @@ impl TuiApp {
         };
         let mouse = self.modals.is_empty().then_some(self.mouse.pos).flatten();
         let mut body = area;
+        let on_welcome = self.mode == ScreenMode::Fullscreen
+            && self.history.state.is_empty()
+            && self.queue.is_empty()
+            && !self.queue_open;
         let header = chrome.slots.header(&state);
         let above_prompt = chrome.slots.above_prompt(&state);
         let status_lines = chrome
             .slots
             .status_line(&state)
-            .unwrap_or_else(|| default_status_line(&state, chrome.slots.as_ref()));
+            .unwrap_or_else(|| default_status_line(&state, chrome.slots.as_ref(), on_welcome));
         let mut footer = status_lines;
         footer.extend(chrome.slots.footer(&state));
-        let welcome = if self.mode == ScreenMode::Fullscreen
-            && self.history.state.is_empty()
-            && self.queue.is_empty()
-            && !self.queue_open
-        {
+        let welcome = if on_welcome {
             chrome.slots.welcome(&state)
         } else {
             Vec::new()
@@ -177,39 +176,62 @@ impl TuiApp {
             take_bottom(&mut body, row_count(footer.len())),
             &footer,
         );
-        if self.mode == ScreenMode::Fullscreen
-            && self.history.state.is_empty()
-            && self.queue.is_empty()
-            && !self.queue_open
-        {
+        if on_welcome && !footer.is_empty() && body.height > 4 {
+            let rule = take_bottom(&mut body, 1);
+            let rule_fg = if theme.is_bandless() {
+                theme.gray_dim
+            } else {
+                theme.prompt_border
+            };
+            let rule_style = ratatui::style::Style::default()
+                .fg(rule_fg)
+                .bg(theme.bg_base);
+            for x in rule.x..rule.right() {
+                if let Some(cell) = buf.cell_mut((x, rule.y)) {
+                    cell.set_char('─');
+                    cell.set_style(rule_style);
+                }
+            }
+        }
+        if on_welcome {
             paint(buf, take_top(&mut body, row_count(welcome.len())), &welcome);
             let actions = self.welcome_actions();
             let menu = actions
                 .iter()
-                .map(|(_, label, shortcut)| WelcomeMenuItem {
-                    label: self.config.labels.get(label),
-                    shortcut,
+                .map(|(_, label, shortcut)| {
+                    let custom = self.config.labels.get(label);
+                    let display = if custom != *label { custom } else { shortcut };
+                    WelcomeMenuItem {
+                        label: display,
+                        shortcut,
+                    }
                 })
                 .collect::<Vec<_>>();
             let config = WelcomeConfig {
                 title,
                 version: chrome.app_version.as_deref().unwrap_or_default(),
-                logo: WelcomeLogo::default(),
+                brand_logo: chrome.welcome_logo.as_ref(),
                 subtitle: chrome.welcome_subtitle.as_deref(),
                 notes_title: chrome
                     .welcome_notes_title
                     .as_deref()
                     .unwrap_or_else(|| self.config.labels.get("What's new")),
                 notes: &chrome.welcome_notes,
-                notes_clickable: false,
                 menu: &menu,
                 footer_hint: chrome.footer_hint.as_deref(),
                 placeholder: None,
             };
+            let allow_inline_image =
+                self.native && self.modals.is_empty() && !self.composer.any_dropdown_open();
             let params = WelcomeRenderParams {
                 config: &config,
                 cwd,
                 prompt_info,
+                dock_meta: WelcomeDockMeta {
+                    model_name: snap.model.as_deref(),
+                    effort: snap.effort.as_deref(),
+                    fast_mode: snap.fast_mode,
+                },
                 prompt_focus: if self.focus == Focus::Prompt {
                     WelcomePromptFocus::Focused
                 } else {
@@ -224,10 +246,8 @@ impl TuiApp {
                     None
                 },
                 mouse_pos: mouse,
-                notice: None,
-                notice_expanded: false,
-                notice_action: None,
-                tip: None,
+                allow_inline_image,
+                inline_logo_owner_id: self.welcome_logo_owner,
                 error: None,
             };
             let mut result = render_welcome(body, buf, theme, &params, &mut self.composer);
@@ -522,6 +542,13 @@ impl TuiApp {
                 self.mouse.pos,
             );
             drawing.post_flush = None;
+        }
+        #[cfg(feature = "inline-image")]
+        if drawing.post_flush.is_none()
+            && crate::engine::render::image_overlay::overlay::has_committed_owner()
+        {
+            drawing.post_flush =
+                crate::engine::render::image_overlay::overlay::clear().map(Into::into);
         }
         if let Some((text, _)) = &self.toast {
             paint_welcome_toast(
@@ -824,6 +851,9 @@ impl Screen {
             let drawing = app.draw(term.current_buffer_mut(), area, &mut self.scratch, &tail);
             term.set_frame_links(&drawing.links);
             term.flush_with_links()?;
+            if let Some(post_flush) = drawing.post_flush {
+                post_flush.write_to(term.backend_mut())?;
+            }
             if let Some((x, y)) = drawing.cursor {
                 term.show_cursor()?;
                 term.set_cursor_position((x, y))?;
@@ -843,9 +873,6 @@ impl Screen {
                     )?;
                 }
                 self.pointer = pointer;
-            }
-            if let Some(post_flush) = drawing.post_flush {
-                post_flush.write_to(term.backend_mut())?;
             }
             Write::flush(term.backend_mut())
         })
@@ -908,14 +935,26 @@ pub fn default_status_line_row(state: &ChromeState<'_>) -> Line<'static> {
     render_default_status_line(state)
 }
 
-fn default_status_line(state: &ChromeState<'_>, slots: &dyn ChromeSlots) -> Vec<Line<'static>> {
+fn default_status_line(
+    state: &ChromeState<'_>,
+    slots: &dyn ChromeSlots,
+    on_welcome: bool,
+) -> Vec<Line<'static>> {
     if state.width == 0 {
         return Vec::new();
     }
-    vec![render_default_status_line_with_spinner(
-        state,
-        slots.spinner_override(state),
-    )]
+    let spinner = slots.spinner_override(state);
+    if on_welcome {
+        // Model and effort live inside the centered welcome composer dock to avoid duplication.
+        let compact = ChromeState {
+            model_name: None,
+            effort: None,
+            fast_mode: false,
+            ..*state
+        };
+        return vec![render_default_status_line_with_spinner(&compact, spinner)];
+    }
+    vec![render_default_status_line_with_spinner(state, spinner)]
 }
 
 fn ansi_row(row: &Line<'_>, width: u16) -> String {
