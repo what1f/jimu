@@ -76,6 +76,7 @@ jimu -p -c "Now write a commit message for those changes"
 ## Layout & Bottom Status Bar
 
 - By default, Jimu hides the top header bar to keep the transcript uncluttered and renders a compact single-line status bar at the bottom (model, effort, fast mode, directory & Git branch, context usage, permission mode, and active spinner).
+- Narrow transcripts give the whole line to message text. Sent prompts omit timestamps, and assistant replies show them below the text. Wide transcripts keep the first-line timestamp on the right.
 - To re-enable the 1-row top header bar, set `{"tui":{"show_header":true}}` in `~/.jimu/settings.json`.
 - To replace the bottom status bar with your own shell script or JS UI mod, see `customization.md`.
 

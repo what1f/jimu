@@ -6,7 +6,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 
-use super::block::{BlockContent, RenderBlock};
+use super::block::BlockContent;
 use super::entry::ScrollbackEntry;
 use super::layout::HorizontalLayout;
 use super::state::EntryLayoutInfo;
@@ -18,6 +18,7 @@ use super::text_selection::{
     ResolvedSelectableLine, ResolvedSelectionBoundaries, ResolvedSelectionModel,
     VisibleBlockGeometry,
 };
+use super::timestamp::Timestamp;
 use super::types::{
     derive_selection_text, line_plain_text_into, selectable_cols, selectable_cols_usize,
 };
@@ -46,22 +47,6 @@ pub fn media_open_button_label(is_video: bool) -> &'static str {
 pub fn media_open_button_col(content_width: u16, is_video: bool) -> u16 {
     let label_w = media_open_button_label(is_video).len() as u16;
     content_width.saturating_sub(label_w) / 2
-}
-
-/// Width reserved for the timestamp on message blocks.
-///
-/// Matches the constant in `EntryRenderer::timestamp_reserved()`.
-fn timestamp_reserved_for_block(block: &RenderBlock, appearance: &AppearanceConfig) -> u16 {
-    if appearance.show_timestamps
-        && matches!(
-            block,
-            RenderBlock::UserPrompt(_) | RenderBlock::AgentMessage(_) | RenderBlock::Btw(_)
-        )
-    {
-        10
-    } else {
-        0
-    }
 }
 
 /// Reusable scratch `Buffer` so clipped-entry rendering is greppable and not reallocated every frame.
@@ -285,6 +270,20 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
         let entry_start = y;
         let entry_end = entry_start + height as usize;
 
+        let timestamp = Timestamp::for_entry(entry, appearance, layout.content_width());
+        // Use the existing inter-entry spacer for blocks without bottom padding; it is not part of text selection.
+        if timestamp == Timestamp::Footer
+            && height > 0
+            && entry_layout_info.gap_after > 0
+            && (viewport_start..viewport_end).contains(&entry_end)
+            && !entry.block.has_vpad_for(appearance)
+        {
+            let footer = layout
+                .for_row(viewport.y + (entry_end - viewport_start) as u16, 1)
+                .content;
+            timestamp.paint(entry, footer, buf, theme, mouse_pos);
+        }
+
         // Skip if completely above viewport
         if entry_end <= viewport_start {
             y = entry_end + entry_layout_info.gap_after as usize;
@@ -411,7 +410,7 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
 
         // Use cached output for selection model building. Must use the same effective width as the renderer (reduced by
         // timestamp reservation for message blocks) to avoid cache thrashing.
-        let ts_reserved = timestamp_reserved_for_block(&entry.block, appearance);
+        let ts_reserved = timestamp.gutter();
         let content_width = entry_row_layout.content_width().saturating_sub(ts_reserved);
         entry.ensure_cached(content_width, appearance, is_selected, cwd);
         let cached_rendered = entry.cached_rendered_output_ref();

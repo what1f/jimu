@@ -14,6 +14,7 @@ use crate::ui::scrollback::appearance::AppearanceConfig;
 use crate::ui::scrollback::block::{BlockContent, RenderBlock};
 use crate::ui::scrollback::entry::ScrollbackEntry;
 use crate::ui::scrollback::layout::HorizontalLayout;
+use crate::ui::scrollback::timestamp::Timestamp;
 use crate::ui::scrollback::types::{AccentStyle, BlockBackground, DisplayMode, Selectable};
 
 /// Animation speed for running blocks (radians per tick).
@@ -305,25 +306,11 @@ impl<'a> EntryRenderer<'a> {
     /// Legacy fixed chrome-width estimate for callers with no appearance to borrow (off-screen mermaid sizing); the live value is `chrome_width()`.
     pub const CHROME_WIDTH: u16 = 1 + 2 + 1; // accent + left_pad + right_pad (legacy)
 
-    /// Whether this entry should display a timestamp on the first content line.
-    /// Timestamps are shown for user and agent messages (including /btw responses and mid-turn interjections).
-    /// Thinking traces, tool calls, and system messages get none.
-    fn should_show_timestamp(&self) -> bool {
-        matches!(
-            self.entry.block,
-            RenderBlock::UserPrompt(_) | RenderBlock::AgentMessage(_) | RenderBlock::Btw(_)
+    fn text_width(&self, width: u16) -> u16 {
+        let content_width = width.saturating_sub(self.chrome_width());
+        content_width.saturating_sub(
+            Timestamp::for_entry(self.entry, self.appearance(), content_width).gutter(),
         )
-    }
-
-    /// Width reserved for the timestamp on the right side of content lines.
-    ///
-    /// When non-zero, content is wrapped at `content_width - reserved` so text never collides with the timestamp overlay.
-    fn timestamp_reserved(&self) -> u16 {
-        if self.appearance().show_timestamps && self.should_show_timestamp() {
-            10 // max short format: "  12:30 PM"
-        } else {
-            0
-        }
     }
 
     /// Thinking entries take no rows when the Appearance toggle is off.
@@ -338,9 +325,7 @@ impl<'a> EntryRenderer<'a> {
         if self.thinking_hidden() {
             return 0;
         }
-        let content_width = width
-            .saturating_sub(self.chrome_width())
-            .saturating_sub(self.timestamp_reserved());
+        let content_width = self.text_width(width);
         self.entry
             .ensure_truncated_height_cached(content_width, self.appearance(), self.cwd)
     }
@@ -369,9 +354,7 @@ impl<'a> EntryRenderer<'a> {
         if self.thinking_hidden() {
             return 0;
         }
-        let content_width = width
-            .saturating_sub(self.chrome_width())
-            .saturating_sub(self.timestamp_reserved());
+        let content_width = self.text_width(width);
         let content_lines = self.estimate_content_lines(content_width);
         // `inline_media_rows` (in `assemble_height`) covers trailing tool media.
         // `estimate_extra_rows` adds the Mermaid treatment rows (one affordance row or fallback caption per diagram)
@@ -416,9 +399,7 @@ impl<'a> EntryRenderer<'a> {
     /// The forward ([`rendered_row_of_logical_line`]) and inverse ([`logical_line_of_rendered_row`]) derive from one
     /// predicate and can't drift. They still occupy rows, so the full-enumeration index is used.
     pub(crate) fn logical_line_start_rows(&self, width: u16) -> (Vec<u16>, u16) {
-        let content_width = width
-            .saturating_sub(self.chrome_width())
-            .saturating_sub(self.timestamp_reserved());
+        let content_width = self.text_width(width);
         // Compute vpad and populate the cache before borrowing the cached output
         // `ensure_cached` takes the RefCell mutably on a miss, so the `Ref` from `cached_output_ref` must come after it
         let ctx = self
@@ -545,9 +526,7 @@ impl Renderable for EntryRenderer<'_> {
         if self.thinking_hidden() {
             return 0;
         }
-        let content_width = width
-            .saturating_sub(self.chrome_width())
-            .saturating_sub(self.timestamp_reserved());
+        let content_width = self.text_width(width);
         // Use cached output for height calculation
         // The is_selected flag only affects styling (e.g., UserPrompt prefix color), not line count
         // The non-selected cached output therefore gives the correct height
@@ -756,7 +735,8 @@ impl Renderable for EntryRenderer<'_> {
 
         // Render content using cache (keyed on is_selected for blocks like UserPrompt that adjust styling based on selection state)
         // When timestamps are enabled, wrap content at a narrower width so text never collides with the right-aligned timestamp
-        let ts_reserved = self.timestamp_reserved();
+        let timestamp = Timestamp::for_entry(self.entry, self.appearance(), content_area.width);
+        let ts_reserved = timestamp.gutter();
         let text_width = content_area.width.saturating_sub(ts_reserved);
         self.entry
             .ensure_cached(text_width, self.appearance(), self.is_selected, self.cwd);
@@ -823,33 +803,16 @@ impl Renderable for EntryRenderer<'_> {
             row += 1;
         }
 
-        // Overlay timestamp on the first content line for message blocks.
-        // Short format (h:mm AM/PM) by default; expands to full format (HH:mm:ss | MMM DD) when the mouse hovers over the timestamp area
-        // Gated on appearance.show_timestamps (toggled via /timestamps).
-        if self.appearance().show_timestamps
-            && content_skip == 0
-            && !output.is_empty()
-            && self.should_show_timestamp()
-            && let Some(ts) = self.entry.created_at
+        let y = content_area.y + u16::from(vpad_top_visible);
+        if timestamp == Timestamp::Gutter && content_skip == 0 && !output.is_empty() && y < max_row
         {
-            let first_content_y = content_area.y + if vpad_top_visible { 1 } else { 0 };
-            // Check if mouse is hovering the timestamp zone (rightmost 10 cols of the first content row)
-            let ts_hovered = self.mouse_pos.is_some_and(|(mx, my)| {
-                my == first_content_y
-                    && mx >= content_area.x + content_area.width.saturating_sub(10)
-                    && mx < content_area.x + content_area.width
-            });
-            let ts_str = if ts_hovered {
-                ts.format("  %H:%M:%S | %b %d").to_string()
-            } else {
-                ts.format("  %-I:%M %p").to_string()
-            };
-            let ts_width = ts_str.len() as u16;
-            if content_area.width > ts_width + 1 && first_content_y < max_row {
-                let ts_x = content_area.x + content_area.width - ts_width;
-                let ts_style = Style::default().fg(self.theme.gray);
-                buf.set_string_safe(ts_x, first_content_y, &ts_str, ts_style);
-            }
+            timestamp.paint(
+                self.entry,
+                Rect::new(content_area.x, y, content_area.width, 1),
+                buf,
+                self.theme,
+                self.mouse_pos,
+            );
         }
 
         // Post-pass: adjust bullet color based on block state. The running wave is skipped so the entry reads as "paused

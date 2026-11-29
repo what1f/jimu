@@ -1581,7 +1581,9 @@ pub fn compute_paint_window(
         if virtual_y
             .get(prev)
             .zip(layouts.get(prev))
-            .is_some_and(|(&vy, layout)| vy + layout.height as usize > vp_start)
+            .is_some_and(|(&vy, layout)| {
+                vy + layout.height as usize + layout.gap_after as usize > vp_start
+            })
         {
             first_rel -= 1;
         }

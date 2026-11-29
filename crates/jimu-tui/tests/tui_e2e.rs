@@ -3026,3 +3026,60 @@ fn osc7577_spec_vectors_and_tui_resume_lifecycle_e2e() {
     );
     assert!(!eof_reports[0].contains(":clear=1:"));
 }
+
+#[test]
+fn scrollback_timestamps_do_not_take_body_columns_on_narrow_screens() {
+    use chrono::{Local, TimeZone};
+    use jimu_tui::ui::scrollback::{
+        AgentMessageBlock, RenderBlock, ScratchBuffer, ScrollbackEntry, ScrollbackPane,
+        ScrollbackState, UserPromptBlock,
+    };
+    use ratatui::layout::Rect;
+
+    let _ui = UI_TEST.lock().unwrap();
+    let mut state = ScrollbackState::new();
+    for (block, minute) in [
+        (
+            RenderBlock::UserPrompt(UserPromptBlock::new("能帮我看看窄屏下的时间位置吗？")),
+            41,
+        ),
+        (
+            RenderBlock::AgentMessage(AgentMessageBlock::new(
+                "正文可以使用完整宽度，不再为时间戳腾出一列。\n\n| 项目 | 结果 |\n|---|---|\n| 表格 | 不会被时间戳挤窄 |",
+            )),
+            43,
+        ),
+    ] {
+        let mut entry = ScrollbackEntry::new(block);
+        entry.created_at = Local.with_ymd_and_hms(2026, 11, 29, 14, minute, 0).single();
+        state.push(entry);
+    }
+    for width in [42, 100, 42] {
+        let area = Rect::new(0, 0, width, 20);
+        let mut buf = Buffer::empty(area);
+        let frame =
+            ScrollbackPane::new().render(area, &mut buf, &mut state, &mut ScratchBuffer::new());
+        let screen = buffer_text(&buf);
+        let row = |text: &str| {
+            screen
+                .lines()
+                .position(|line| line.replace(' ', "").contains(&text.replace(' ', "")))
+                .unwrap_or_else(|| panic!("missing {text:?}:\n{screen}"))
+        };
+        let second_time = row("2:43 PM");
+        if width == 42 {
+            assert!(!screen.contains("2:41 PM"));
+            assert!(row("能帮我") < row("正文可以"));
+            assert!(row("不会被") < second_time);
+        } else {
+            assert_eq!(row("能帮我"), row("2:41 PM"));
+            assert_eq!(row("正文可以"), second_time);
+        }
+        for block in &frame.output.selection_model.visible_blocks {
+            assert_eq!(
+                block.content_width + if width == 42 { 0 } else { 10 },
+                block.content_area.width
+            );
+        }
+    }
+}

@@ -103,6 +103,7 @@ async fn run_jimu_tui(
 - **极简默认布局（居中单卡启动页 + 默认隐藏顶栏 + 极简底部默认状态栏）**：
   - 全屏启动页采用居中 72 列单卡片输入 Dock（内嵌当前模型/Effort 与 `⏎` 提示）+ 下方单行可点击/键盘聚焦的快捷操作条（`/resume`、`Alt+P`、`/theme`、`?`），彻底移除冗余顶栏与空闲提示行；宿主可通过 `ChromeConfig.welcome_logo`（`WelcomeBrandLogo`）传入内联 PNG（在 Kitty / Ghostty / WezTerm / Warp / Rex、启动探测确认支持 Kitty Graphics 的未知终端，或设置 `JIMU_TUI_GRAPHICS_PROTOCOL=kitty|iterm2` 显式覆盖时渲染高清图标；设置 `JIMU_TUI_GRAPHICS_PROTOCOL=none` 可强制关闭）与/或 Unicode 半块像素画（`PixelArtLogo`，在纯字符终端自动自适应亮/暗色降级）。
   - `ChromeConfig.show_header` 默认为 `false`，将顶部空间留给对话区；底部默认状态栏展示当前模型（对话态）、Effort、`fast` 标记、工作目录与 Git 分支图标、紧凑上下文进度槽（≥ 75% 自动展开精确 token 比值）、人类可读权限徽标（常规询问态隐藏，`acceptEdits` → `● auto-edit`，`bypassPermissions` → `● yolo`，不暴露内部枚举名）与运行中 Spinner。
+  - 正文可用宽度不足 56 列时，不为时间戳保留右栏：已发送的用户消息不显示时间，助手消息将时间放在下方的现有间隔行。输入框不显示时间，宽屏仍在首行右侧显示。
 - **多行输入、外置编辑器与历史持久化**：
   - **多行输入与外置编辑器**：`Shift+Enter` / `Alt+Enter`（`Option+Enter`）/ `Ctrl+J` / `\`+`Enter` 换行；`Ctrl+Enter` 排队 `follow_up`；`Alt+M`（Kitty 终端下也支持 `Ctrl+M`）或 `/multiline` 切换持久多行模式；`Ctrl+G` 或 `/edit` 调用 `$VISUAL`/`$EDITOR` 编辑长 Prompt（`TuiAppConfig::external_editor` 可自定义覆盖）。
   - **历史回溯与跨会话持久化**：`Up`/`Down` 在首行/末行原地回溯历史并暂存当前草稿；`Ctrl+R` 或 `/history` 打开模糊搜索面板；通过 `TuiAppConfig::prompt_history_path` 与 `prompt_history_limit`（默认 `Some(1000)`）启用跨会话 JSONL 持久化历史（库层零品牌目录硬编码，`apps/jimu` 传入 `~/.jimu/history.jsonl`）。

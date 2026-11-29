@@ -10,7 +10,7 @@ use crate::engine::render::SafeBuf;
 use crate::engine::render::color::{blend_color, fade_region};
 use crate::engine::theme::Theme;
 use crate::ui::scrollback::EntryLayoutInfo;
-use crate::ui::scrollback::block::{BlockContent, RenderBlock};
+use crate::ui::scrollback::block::BlockContent;
 use crate::ui::scrollback::entry::ScrollbackEntry;
 use crate::ui::scrollback::layout::HorizontalLayout;
 use crate::ui::scrollback::render::{
@@ -23,6 +23,7 @@ use crate::ui::scrollback::text_selection::{
     ResolvedSelectableLine, ResolvedSelectionBoundaries, ResolvedSelectionModel,
     VisibleBlockGeometry,
 };
+use crate::ui::scrollback::timestamp::Timestamp;
 use crate::ui::scrollback::types::{
     BlockContext, DisplayMode, derive_selection_text, selectable_cols,
 };
@@ -710,18 +711,8 @@ impl ScrollbackPane {
             DisplayMode::Expanded
         };
 
-        // When timestamps are shown on message blocks, reserve right margin in the block's content width
-        // Wrapped text then doesn't collide with the overlaid timestamp (matches EntryRenderer for normal content)
-        let ts_reserved = if appearance.show_timestamps
-            && matches!(
-                &entry.block,
-                RenderBlock::UserPrompt(_) | RenderBlock::AgentMessage(_) | RenderBlock::Btw(_)
-            ) {
-            10
-        } else {
-            0
-        };
-        let content_width_for_block = layout.content_width().saturating_sub(ts_reserved);
+        let timestamp = Timestamp::for_entry(entry, appearance, layout.content_width());
+        let content_width_for_block = layout.content_width().saturating_sub(timestamp.gutter());
 
         let ctx = entry.context_with_mode_and_budget(
             content_width_for_block,
@@ -928,39 +919,17 @@ impl ScrollbackPane {
             y += 1;
         }
 
-        // Overlay timestamp on the first content line for message blocks in sticky headers (pinned/pushed user prompts, agent messages, etc.)
-        // Mirrors the overlay in EntryRenderer but adapted for the header render path and the clip (scratch buffer) case
-        // Hover expansion works for pinned (absolute coords); pushed headers always get the short format
-        if ctx.appearance.show_timestamps
-            && !output.lines.is_empty()
-            && matches!(
-                &entry.block,
-                RenderBlock::UserPrompt(_) | RenderBlock::AgentMessage(_) | RenderBlock::Btw(_)
-            )
-            && let Some(ts) = entry.created_at
-        {
-            let first_content_y = content_area.y + if use_vpad { 1 } else { 0 };
-            let ts_hovered = mouse_pos.is_some_and(|(mx, my)| {
-                my == first_content_y
-                    && mx >= content_area.x + content_area.width.saturating_sub(10)
-                    && mx < content_area.x + content_area.width
-            });
-            let ts_str = if ts_hovered {
-                ts.format("  %H:%M:%S | %b %d").to_string()
-            } else {
-                ts.format("  %-I:%M %p").to_string()
-            };
-            let ts_width = ts_str.len() as u16;
-            if content_area.width > ts_width + 1
-                && first_content_y < content_area.y + content_area.height
-            {
-                let ts_x = content_area.x + content_area.width - ts_width;
-                let ts_style = Style::default().fg(theme.gray);
-                buf.set_string_safe(ts_x, first_content_y, &ts_str, ts_style);
-            }
+        let timestamp = Timestamp::for_entry(entry, &ctx.appearance, content_area.width);
+        let y = content_area.y + u16::from(use_vpad);
+        if timestamp == Timestamp::Gutter && !output.is_empty() && y < content_area.bottom() {
+            timestamp.paint(
+                entry,
+                Rect::new(content_area.x, y, content_area.width, 1),
+                buf,
+                theme,
+                mouse_pos,
+            );
         }
-
-        // vpad bottom is just empty space; no need to track y further
 
         // The accent column is kept for alignment but never painted. Clear it so content from a previous frame cannot bleed through.
         let accent_area = layout.accent;
