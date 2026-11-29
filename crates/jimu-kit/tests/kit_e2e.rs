@@ -561,6 +561,7 @@ for raw in sys.stdin:
                 command: "python3".into(),
                 args: vec!["-u".into(), "-c".into(), py_server.into()],
                 env: Vec::new(),
+                remove_env: Vec::new(),
                 cwd: None,
             })
             .unwrap(),

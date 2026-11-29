@@ -566,6 +566,7 @@ mod stdio {
         pub command: String,
         pub args: Vec<String>,
         pub env: Vec<(String, String)>,
+        pub remove_env: Vec<String>,
         pub cwd: Option<PathBuf>,
     }
 
@@ -575,6 +576,7 @@ mod stdio {
                 command: command.into(),
                 args: Vec::new(),
                 env: Vec::new(),
+                remove_env: Vec::new(),
                 cwd: None,
             }
         }
@@ -807,8 +809,7 @@ mod stdio {
             })?;
 
             let mut cmd = Command::new(&config.command);
-            cmd.env_remove("OSC7577_TOKEN")
-                .args(&config.args)
+            cmd.args(&config.args)
                 .stdin(Stdio::piped())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::null())
@@ -816,6 +817,10 @@ mod stdio {
             for (k, v) in &config.env {
                 cmd.env(k, v);
             }
+            for key in &config.remove_env {
+                cmd.env_remove(key);
+            }
+            cmd.env_remove("OSC7577_TOKEN");
             if let Some(cwd) = &config.cwd {
                 cmd.current_dir(cwd);
             }

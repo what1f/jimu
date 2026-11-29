@@ -14,19 +14,19 @@ struct DocFile {
 const USER_DOCS: &[DocFile] = &[
     DocFile {
         name: "index.md",
-        content: include_str!("../docs/index.md"),
+        content: include_str!("../../docs/index.md"),
     },
     DocFile {
         name: "usage.md",
-        content: include_str!("../docs/usage.md"),
+        content: include_str!("../../docs/usage.md"),
     },
     DocFile {
         name: "models.md",
-        content: include_str!("../docs/models.md"),
+        content: include_str!("../../docs/models.md"),
     },
     DocFile {
         name: "customization.md",
-        content: include_str!("../docs/customization.md"),
+        content: include_str!("../../docs/customization.md"),
     },
 ];
 

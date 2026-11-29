@@ -47,11 +47,9 @@ jimu-http = { path = "crates/jimu-http" }
 jimu-agent = { path = "crates/jimu-agent" }
 jimu-codemode = { path = "crates/jimu-codemode" }
 jimu-session = { path = "crates/jimu-session" }
-jimu-durable = { path = "crates/jimu-durable" }
 jimu-js = { path = "crates/jimu-js" }
 jimu-tools = { path = "crates/jimu-tools" }
 jimu-kit = { path = "crates/jimu-kit", default-features = false }
-jimu-ffi = { path = "crates/jimu-ffi" }
 jimu-testkit = { path = "crates/jimu-testkit" }
 jimu-tui = { path = "crates/jimu-tui", default-features = false }
 ratatui = { version = "0.29", default-features = false, features = ["crossterm", "unstable-widget-ref", "unstable-backend-writer", "scrolling-regions"] }

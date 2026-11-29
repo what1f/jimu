@@ -1,57 +1,60 @@
 //! Interactive terminal UI host (`--features tui`), built on the shared [`HostConfig`]
 //! assembly pipeline used across TUI, ACP, RPC, and one-shot (`-p`) modes.
 
+pub mod status_line;
+pub mod themes;
+pub mod ui_mod;
+use crate::session::HostConnections;
 use crate::{
-    host::{
+    config::save_preference,
+    providers::model_key,
+    session::{
         BuiltWorkspaceTools, HostConfig, LoadedExtensions, SessionFileLock,
-        apply_session_model_on_open, build_auth_provider, build_http_transport,
-        build_instruction_discovery, build_skill_discovery, build_workspace_tools,
-        canonical_jsonl_path, discover_extension_paths, load_js_extensions,
-        make_background_callback, paths_same_dir, reserved_extension_tool_names,
-        resolve_existing_session_cwd, resolve_system_prompt, should_enable_deferred_gateway,
-        validate_extension_tools,
+        apply_session_model_on_open, canonical_jsonl_path, paths_same_dir,
+        resolve_existing_session_cwd,
     },
-    mcp::McpHub,
-    providers::{ProviderStore, model_key},
-    settings::{UserSettings, discover_custom_themes},
-    status_line::{StatusLineRunner, StatusLineSnapshot},
-    ui_mod::UiModBridge,
+    tui::status_line::{StatusLineRunner, StatusLineSnapshot},
+    tui::ui_mod::UiModBridge,
 };
 use jimu_agent::{
     AfterToolCallCtx, AfterToolCallResult, AgentContextSnapshot, AgentMessage, AgentMiddleware,
-    BeforeToolCallCtx, BeforeToolCallResult, FinishTurnCtx, QueueMode, RequestOverride,
-    TurnDecision,
+    BeforeToolCallCtx, BeforeToolCallResult, FinishTurnCtx, RequestOverride, TurnDecision,
 };
-use jimu_ai::{BoxFuture, CancelToken, ContentPart, HttpTransport, Message, Model, StreamProvider};
+use jimu_ai::{BoxFuture, CancelToken, ContentPart, Message};
 use jimu_js::UiComponent;
 #[cfg(not(target_os = "ios"))]
 use jimu_kit::SkillWatcher;
-use jimu_kit::{
-    BackgroundEventSender, CALL_TOOL_NAME, CODEMODE_EXEC_TOOL_NAME, KitSession, KitSessionConfig,
-    KitToolSpec,
-};
+use jimu_kit::{CALL_TOOL_NAME, CODEMODE_EXEC_TOOL_NAME, KitSession};
 use jimu_session::{JsonlSessionStore, SessionEntryPayload, SessionStore};
 #[cfg(not(target_os = "ios"))]
 use jimu_tools::{MonitorManager, ProcessSessionManager};
 use jimu_tui::{
-    app::{ScreenMode, TuiApp, TuiAppConfig},
-    engine::theme::{Theme, ThemeKind, ThemeOverrides},
+    app::{ResumeCommandProvider, ScreenMode, TuiApp, TuiAppConfig},
+    engine::{
+        terminal::osc7577::{ProgramResumeCommand, resolve_executable_arg0},
+        theme::{Theme, ThemeKind, ThemeOverrides},
+    },
     harness::{
         BoxFuture as TuiBoxFuture, ChromeConfig, ChromeSlots, ChromeState, CompletionItem, McpCap,
-        McpServerSummary, NoticeLevel, PermissionModeCap, PermissionModeOption, SessionOption,
-        SlashCommand, SlashContext, SurfaceDecoration, ToolRowView, TuiController,
-        render_default_status_line_with_spinner,
+        McpServerSummary, NoticeLevel, PermissionModeCap, PermissionModeOption, PixelArtLogo,
+        SessionOption, SlashCommand, SlashContext, SurfaceDecoration, ToolRowView, TuiController,
+        WelcomeBrandLogo, render_default_status_line_with_spinner,
     },
     jimu::{JimuApprovalMiddleware, JimuHarness, JimuInteractionSink, JimuSessionController},
 };
-use ratatui::text::{Line, Span};
+use ratatui::{
+    style::Color,
+    text::{Line, Span},
+};
 use std::{
     collections::{BTreeMap, HashSet},
+    ffi::OsString,
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Mutex, OnceLock, RwLock},
+    sync::{Arc, Mutex, RwLock},
     time::{Instant, UNIX_EPOCH},
 };
+use themes::discover_custom_themes;
 use uuid::Uuid;
 
 /// Launch configuration for interactive TUI mode, embedding [`HostConfig`] so TUI, ACP, RPC,
@@ -62,8 +65,38 @@ pub struct TuiLaunchConfig {
     pub session_file: Option<PathBuf>,
     pub continue_last: bool,
     pub open_resume_picker: bool,
-    pub theme: Option<String>,
     pub initial_prompt: Option<String>,
+    pub executable_arg0: Option<OsString>,
+    pub osc7577_token: Option<String>,
+    pub resume_passthrough_args: Vec<String>,
+    pub resume_initial_model_args: Vec<String>,
+}
+
+/// Bundled Retina inline PNG of the finalized `JM` building-block emblem (`assets/logo-inline.png`),
+/// paired with a crisp 4-row half-block lowercase `jimu` fallback for plain/SSH/tmux terminals.
+fn jimu_welcome_logo() -> WelcomeBrandLogo {
+    const LOGO_INLINE_PNG: &[u8] = include_bytes!("../../../../../assets/logo-inline.png");
+    WelcomeBrandLogo {
+        inline_png: Some(Arc::from(LOGO_INLINE_PNG)),
+        inline_size: Some((357, 256)),
+        pixel_art: Some(PixelArtLogo {
+            rows: vec![
+                "...AA..WW..................".into(),
+                "...AA..WW..................".into(),
+                "...........................".into(),
+                "...WW..WW..WWWWWWW...WW..WW".into(),
+                "...WW..WW..WWWWWWWW..WW..WW".into(),
+                "...WW..WW..WW.WW.WW..WW..WW".into(),
+                "WWWWW..WW..WW.WW.WW...WWWWW".into(),
+                "WWWW.......................".into(),
+            ],
+            palette: vec![
+                ('A', Color::Rgb(229, 177, 115), Color::Rgb(186, 118, 48)),
+                ('W', Color::Rgb(241, 238, 232), Color::Rgb(30, 29, 27)),
+            ],
+            replaces_title: true,
+        }),
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,13 +137,10 @@ impl PermissionMode {
     }
 }
 
-struct SharedMcpCap {
-    hub: Arc<McpHub>,
-}
-
-impl McpCap for SharedMcpCap {
+impl McpCap for TuiSessionManager {
     fn list_mcp_servers(&self) -> Vec<McpServerSummary> {
-        self.hub
+        self.connections()
+            .mcp_hub
             .summaries()
             .into_iter()
             .map(|(name, tool_count)| McpServerSummary {
@@ -149,9 +179,12 @@ impl PermissionModeCap for SharedPermissionMode {
     fn set_mode(&self, mode: &str) -> Result<(), String> {
         let parsed = PermissionMode::parse(mode)?;
         *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = parsed;
-        let _ = UserSettings::update(&self.jimu_home, |settings| {
-            settings.default_permission_mode = Some(parsed.label().to_owned());
-        });
+        let _ = save_preference(
+            &self.jimu_home,
+            None,
+            "permission_mode",
+            parsed.label().to_owned(),
+        );
         Ok(())
     }
 }
@@ -199,7 +232,7 @@ struct DynamicChromeSlots {
     transcript_path: Arc<RwLock<Option<PathBuf>>>,
     project_dir: PathBuf,
     started_at: Instant,
-    status_line_runner: Option<Arc<StatusLineRunner>>,
+    status_line_runner: Arc<RwLock<Option<StatusLineRunner>>>,
     ui_mod: Arc<UiModBridge>,
 }
 
@@ -278,7 +311,12 @@ impl ChromeSlots for DynamicChromeSlots {
     }
 
     fn status_line(&self, state: &ChromeState<'_>) -> Option<Vec<Line<'static>>> {
-        let shell_lines = if let Some(runner) = &self.status_line_runner {
+        let shell_lines = if let Some(runner) = self
+            .status_line_runner
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
             runner.update_snapshot(self.build_status_line_snapshot(state));
             runner.current_lines()
         } else {
@@ -422,7 +460,9 @@ struct ReloadCommand {
     ui_mod: Arc<UiModBridge>,
     jimu_home: PathBuf,
     cwd: PathBuf,
-    cli_extensions: Vec<PathBuf>,
+    sessions: Arc<TuiSessionManager>,
+    status_line_runner: Arc<RwLock<Option<StatusLineRunner>>>,
+    on_chrome_update: Arc<dyn Fn() + Send + Sync>,
 }
 
 impl SlashCommand for ReloadCommand {
@@ -436,6 +476,7 @@ impl SlashCommand for ReloadCommand {
 
     fn run(&self, ctx: SlashContext) -> TuiBoxFuture<'_, ()> {
         Box::pin(async move {
+            let _switch = self.sessions.switch_lock.lock().await;
             let session = self
                 .active_session
                 .read()
@@ -491,7 +532,6 @@ impl SlashCommand for ReloadCommand {
                     non_extension_names.insert(def.name);
                 }
             }
-            let forbidden = reserved_extension_tool_names(&non_extension_names);
             let prev_paths = self
                 .loaded_extension_paths
                 .lock()
@@ -504,37 +544,16 @@ impl SlashCommand for ReloadCommand {
                 .as_ref()
                 .map(|ext| Arc::clone(&ext.runtime));
 
-            let ext_home = self.jimu_home.clone();
-            let ext_cwd = self.cwd.clone();
-            let cli_extensions = self.cli_extensions.clone();
+            let mut host = self.sessions.connections().host.clone();
             let reload_result = tokio::task::spawn_blocking(move || {
-                let saved = UserSettings::load(&ext_home);
-                let new_paths = discover_extension_paths(
-                    &ext_home,
-                    &ext_cwd,
-                    &saved.extensions,
-                    &cli_extensions,
-                );
-                if new_paths.is_empty() {
-                    return Ok::<_, String>((new_paths, None));
-                }
-                if new_paths == prev_paths
-                    && let Some(rt) = prev_runtime
-                {
-                    rt.reload_excluding(forbidden)
-                        .map_err(|err| format!("Failed to reload JS extensions: {err}"))?;
-                    let tools = rt.tools();
-                    return Ok((
-                        new_paths,
-                        Some(Arc::new(LoadedExtensions { runtime: rt, tools })),
-                    ));
-                }
-                let loaded = load_js_extensions(&new_paths, &non_extension_names)?;
-                Ok((new_paths, loaded.map(Arc::new)))
+                host.resolve();
+                let (paths, loaded) =
+                    host.reload_extensions(&prev_paths, prev_runtime, &non_extension_names)?;
+                Ok::<_, String>((paths, loaded.map(Arc::new), host))
             })
             .await;
 
-            let (new_paths, new_loaded) = match reload_result {
+            let (new_paths, new_loaded, host) = match reload_result {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
                     ctx.controller.push_notice(NoticeLevel::Error, err);
@@ -551,6 +570,10 @@ impl SlashCommand for ReloadCommand {
                 }
             };
 
+            for warning in &host.warnings {
+                ctx.controller
+                    .push_notice(NoticeLevel::Warning, warning.clone());
+            }
             let new_tools = new_loaded
                 .as_ref()
                 .map(|loaded| loaded.tools.clone())
@@ -601,6 +624,22 @@ impl SlashCommand for ReloadCommand {
                 .unwrap_or_else(|e| e.into_inner()) = new_paths;
             *self.extensions.write().unwrap_or_else(|e| e.into_inner()) = new_loaded.clone();
 
+            *self
+                .status_line_runner
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = host.tui.status_line.clone().map(|cfg| {
+                StatusLineRunner::spawn(
+                    cfg,
+                    host.env.clone(),
+                    host.cwd.clone(),
+                    self.on_chrome_update.clone(),
+                )
+            });
+            *self
+                .sessions
+                .pending_config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()) = Some(host);
             let js_overrides = new_loaded
                 .as_ref()
                 .map(|loaded| loaded.runtime.ui_theme_overrides())
@@ -678,9 +717,7 @@ impl SlashCommand for FastCommand {
             };
             match session.set_fast(next) {
                 Ok(()) => {
-                    let _ = UserSettings::update(&self.jimu_home, |settings| {
-                        settings.fast = Some(next);
-                    });
+                    let _ = save_preference(&self.jimu_home, None, "fast", next);
                     ctx.controller.push_notice(
                         NoticeLevel::Info,
                         if next {
@@ -707,153 +744,85 @@ struct BuiltTuiSession {
 }
 
 struct SessionTemplate {
-    host: HostConfig,
-    transport: Arc<dyn HttpTransport>,
-    provider_store: Arc<ProviderStore>,
-    provider: Arc<dyn StreamProvider>,
-    active_model: Model,
-    explicit_model_override: bool,
     shared_mode: Arc<Mutex<PermissionMode>>,
     sink: JimuInteractionSink,
     extensions: Arc<RwLock<Option<Arc<LoadedExtensions>>>>,
-    mcp_hub: Arc<McpHub>,
 }
 
 impl SessionTemplate {
     async fn build(
         &self,
+        connections: &HostConnections,
         store: Option<Arc<dyn SessionStore>>,
         restore_model: bool,
     ) -> Result<BuiltTuiSession, String> {
-        let host = &self.host;
+        let host = &connections.host;
         let cwd = &host.cwd;
 
-        let mut opts = KitSessionConfig::new(self.active_model.clone());
+        let mut opts = host.session_options(
+            connections
+                .provider_store
+                .startup_model()
+                .unwrap_or_else(|| connections.provider_store.unconfigured_placeholder_model()),
+        );
         opts.store = store;
-        opts.cwd = Some(cwd.to_string_lossy().into_owned());
-        opts.thinking_level = host.thinking;
-        opts.fast = host.fast;
-        opts.enable_codemode = host.enable_codemode;
-        opts.steering_mode = QueueMode::All;
-        opts.compaction.compaction_reserve_tokens = host.compact_tokens;
-        opts.skill_discovery = build_skill_discovery(
-            cwd,
-            &host.jimu_home,
-            host.skill_walk_boundary,
-            &host.skill_dirs,
-            &[],
-        );
-        opts.instruction_discovery = build_instruction_discovery(
-            host.instruction_discovery.as_ref(),
-            cwd,
-            &host.jimu_home,
-            &[],
-        );
-
-        // Each session gets its own dedicated background sender and workspace process/monitor
-        // managers so switching sessions never leaks events or background tasks across sessions.
-        let bg_sender: Arc<OnceLock<BackgroundEventSender>> = Arc::new(OnceLock::new());
-        let bg_slot = Arc::clone(&bg_sender);
-        let bg_callback = make_background_callback(move || bg_slot.get().cloned());
-        let built_tools = build_workspace_tools(
-            cwd,
-            &self.transport,
-            &host.tools,
-            true,
-            Some(bg_callback),
-            None,
-        );
-        let enabled_builtins: Arc<HashSet<String>> = Arc::new(
-            built_tools
-                .tools
-                .iter()
-                .map(|tool| tool.definition().name)
-                .collect(),
-        );
-        opts.tools
-            .extend(built_tools.tools.iter().cloned().map(KitToolSpec::resident));
-
         let current_extensions = self
             .extensions
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let attached_extension_tools = if let Some(loaded) = current_extensions.as_ref() {
-            let existing_names: HashSet<String> = opts
-                .tools
+        let attached_extension_tools = current_extensions
+            .as_ref()
+            .map(|e| e.tools.iter().map(|t| t.definition().name).collect())
+            .unwrap_or_default();
+        let enabled_builtins = Arc::new(
+            crate::tools::ALL_BUILTIN_TOOL_NAMES
                 .iter()
-                .map(|spec| spec.tool.definition().name)
-                .collect();
-            if let Err(err) = validate_extension_tools(&loaded.tools, &existing_names) {
-                built_tools.shutdown().await;
-                return Err(err);
-            }
-            let mut names = Vec::with_capacity(loaded.tools.len());
-            for tool in &loaded.tools {
-                names.push(tool.definition().name);
-                opts.tools.push(KitToolSpec::deferred(Arc::clone(tool)));
-            }
-            names
-        } else {
-            Vec::new()
-        };
-        let has_extension_tools = !attached_extension_tools.is_empty();
-
-        // Install dynamic JS middleware BEFORE approval middleware so /reload activates hooks
-        // seamlessly and user approval always evaluates the final post-hook arguments (matching
-        // ACP middleware ordering). Each session receives its own JimuApprovalMiddleware instance
-        // so "always allow" grants never leak across sessions.
-        opts.middlewares.push(Arc::new(DynamicJsMiddleware {
-            extensions: Arc::clone(&self.extensions),
-        }));
+                .filter(|name| host.tools.is_enabled(name))
+                .map(|s| (*s).to_owned())
+                .collect(),
+        );
         opts.middlewares
             .push(Arc::new(DynamicPermissionMiddleware::new(
-                Arc::clone(&self.shared_mode),
+                self.shared_mode.clone(),
                 enabled_builtins,
                 self.sink.clone(),
             )));
-
-        let has_mcp = !self.mcp_hub.is_empty();
-        opts.enable_deferred_gateway = should_enable_deferred_gateway(
-            &host.tools,
-            host.enable_codemode,
-            has_extension_tools,
-            has_mcp,
-        );
-        let has_tools = !opts.tools.is_empty() || host.enable_codemode || has_mcp;
-        opts.system_prompt = resolve_system_prompt(
-            host.system_prompt.as_deref(),
-            cwd,
-            &host.jimu_home,
-            &host.tools,
-            has_tools,
-        );
-
         let requested_model = opts.model.clone();
-        let session = match KitSession::new(Arc::clone(&self.provider), opts) {
-            Ok(session) => Arc::new(session),
-            Err(err) => {
-                built_tools.shutdown().await;
-                return Err(format!("failed to initialize session: {err}"));
-            }
-        };
-        let _ = bg_sender.set(session.background_sender());
+        let opened = host.open_session(
+            connections.provider.clone(),
+            opts,
+            crate::session::SessionResources {
+                cwd,
+                transport: &connections.transport,
+                additional_directories: &[],
+                web_fetch: None,
+                wrap_tool: None,
+                extensions: current_extensions.as_deref(),
+                extension_middleware: Some(Arc::new(DynamicJsMiddleware {
+                    extensions: self.extensions.clone(),
+                })),
+                has_mcp: !connections.mcp_hub.is_empty(),
+            },
+        )?;
+        let session = Arc::new(opened.session);
+        let built_tools = opened.built_tools;
 
         if let Err(err) = apply_session_model_on_open(
             &session,
-            &self.provider_store,
+            &connections.provider_store,
             &requested_model,
-            restore_model && !self.explicit_model_override,
-            self.host.api.clone(),
-            self.host.base_url.clone(),
-            self.host.context_window,
+            restore_model && host.explicit_model.is_none() && host.provider.is_none(),
+            host.api.clone(),
+            host.base_url.clone(),
+            host.context_window,
         ) {
             built_tools.shutdown().await;
             return Err(err);
         }
 
-        let warnings = if !self.mcp_hub.is_empty() {
-            match self
+        let warnings = if !connections.mcp_hub.is_empty() {
+            match connections
                 .mcp_hub
                 .attach_to_session(&session, CancelToken::new())
                 .await
@@ -887,6 +856,8 @@ struct ActiveSessionState {
 
 struct TuiSessionManager {
     template: SessionTemplate,
+    active_connections: RwLock<Arc<HostConnections>>,
+    pending_config: Mutex<Option<HostConfig>>,
     sessions_dir: Option<PathBuf>,
     cwd: PathBuf,
     active_session: Arc<RwLock<Arc<KitSession>>>,
@@ -899,6 +870,43 @@ struct TuiSessionManager {
 }
 
 impl TuiSessionManager {
+    fn connections(&self) -> Arc<HostConnections> {
+        self.active_connections
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    // Called under switch_lock. Keep the previous connections until the next session opens.
+    async fn build_next(
+        &self,
+        store: Option<Arc<dyn SessionStore>>,
+        restore: bool,
+    ) -> Result<(BuiltTuiSession, Arc<HostConnections>), String> {
+        let pending = self
+            .pending_config
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(host) = pending {
+            let (connections, warnings) = HostConnections::open(host, CancelToken::new()).await?;
+            match self.template.build(&connections, store, restore).await {
+                Ok(mut built) => {
+                    built.warnings.extend(warnings);
+                    Ok((built, Arc::new(connections)))
+                }
+                Err(e) => {
+                    connections.mcp_hub.shutdown().await;
+                    Err(e)
+                }
+            }
+        } else {
+            let connections = self.connections();
+            let built = self.template.build(&connections, store, restore).await?;
+            Ok((built, connections))
+        }
+    }
+
     fn cleanup_empty_session(session: &KitSession, state: &ActiveSessionState) {
         if !state.auto_created {
             return;
@@ -931,12 +939,14 @@ impl TuiSessionManager {
             Arc::clone(&state.built_tools)
         };
         tools.shutdown().await;
+        self.connections().mcp_hub.shutdown().await;
     }
 
     async fn activate(
         &self,
         next_session: Arc<KitSession>,
         next_state: ActiveSessionState,
+        connections: Arc<HostConnections>,
         next_extension_tools: Vec<String>,
     ) {
         // Shut down the outgoing session's background tools BEFORE mutating active state so
@@ -950,6 +960,25 @@ impl TuiSessionManager {
                 .built_tools,
         );
         prev_tools.shutdown().await;
+        let previous = self.connections();
+        if !Arc::ptr_eq(&previous, &connections) {
+            previous.mcp_hub.shutdown().await;
+            if let Ok(mode) = PermissionMode::parse(&connections.host.initial_mode) {
+                *self
+                    .template
+                    .shared_mode
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = mode;
+            }
+            *self
+                .active_connections
+                .write()
+                .unwrap_or_else(|e| e.into_inner()) = connections;
+            self.pending_config
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take();
+        }
 
         let prev_session = {
             let mut slot = self
@@ -1059,7 +1088,7 @@ impl JimuSessionController for TuiSessionManager {
                 ));
             }
             let store: Arc<dyn SessionStore> = Arc::new(JsonlSessionStore::new(&path));
-            let built = self.template.build(Some(store), true).await?;
+            let (built, connections) = self.build_next(Some(store), true).await?;
             for warning in &built.warnings {
                 eprintln!("warning: {warning}");
             }
@@ -1072,6 +1101,7 @@ impl JimuSessionController for TuiSessionManager {
                     _file_lock: Some(file_lock),
                     built_tools: built.built_tools,
                 },
+                connections,
                 built.attached_extension_tools,
             )
             .await;
@@ -1097,7 +1127,7 @@ impl JimuSessionController for TuiSessionManager {
             } else {
                 (None, None, false, None)
             };
-            let built = self.template.build(store, false).await?;
+            let (built, connections) = self.build_next(store, false).await?;
             for warning in &built.warnings {
                 eprintln!("warning: {warning}");
             }
@@ -1110,6 +1140,7 @@ impl JimuSessionController for TuiSessionManager {
                     _file_lock: file_lock,
                     built_tools: built.built_tools,
                 },
+                connections,
                 built.attached_extension_tools,
             )
             .await;
@@ -1282,32 +1313,59 @@ fn find_custom_theme_name(
         .cloned()
 }
 
+fn confirm_project(host: &HostConfig) -> Result<bool, String> {
+    use std::io::{IsTerminal, Write};
+    if !std::io::stdin().is_terminal() || !std::io::stderr().is_terminal() {
+        return Ok(false);
+    }
+    eprint!(
+        "{} ",
+        crate::core::trust::prompt(&host.project_root, &host.pending_trust)
+    );
+    std::io::stderr().flush().map_err(|e| e.to_string())?;
+    let mut answer = String::new();
+    std::io::stdin()
+        .read_line(&mut answer)
+        .map_err(|e| e.to_string())?;
+    Ok(matches!(
+        answer.trim().to_ascii_lowercase().as_str(),
+        "y" | "yes"
+    ))
+}
+
 /// Run the interactive TUI with full shared host capabilities (tools, MCP, extensions, skills).
 pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
-    let host = config.host;
+    let mut host = config.host;
+    if !host.pending_trust.is_empty() && confirm_project(&host)? {
+        crate::core::trust::remember(&host.jimu_home, &host.project_root)
+            .map_err(|e| e.to_string())?;
+        host.resolve();
+    }
     let initial_mode = PermissionMode::parse(&host.initial_mode)?;
     let cwd = host.cwd.clone();
 
-    let (saved_settings, settings_warnings) = UserSettings::load_with_warnings(&host.jimu_home);
+    let saved_settings = host.tui.clone();
+    let settings_warnings = host.warnings.clone();
+    let env = host.env.clone();
     let (custom_themes, theme_warnings) = discover_custom_themes(&host.jimu_home, &cwd);
 
     let mut startup_warnings = settings_warnings;
     startup_warnings.extend(theme_warnings);
 
-    let (theme_kind, initial_custom_theme) = if let Some(raw) = config.theme.as_deref() {
+    let (theme_kind, initial_custom_theme) = if let Some(raw) = saved_settings.theme.as_deref() {
         if let Some(custom_key) = find_custom_theme_name(&custom_themes, raw) {
             (ThemeKind::Auto, Some(custom_key))
         } else if let Some(kind) = ThemeKind::from_name(raw) {
             (kind, None)
         } else {
-            return Err(format!("unknown --theme `{raw}`"));
-        }
-    } else if let Some(raw) = saved_settings.theme.as_deref() {
-        if let Some(custom_key) = find_custom_theme_name(&custom_themes, raw) {
-            (ThemeKind::Auto, Some(custom_key))
-        } else if let Some(kind) = ThemeKind::from_name(raw) {
-            (kind, None)
-        } else {
+            if host
+                .loader
+                .flags
+                .get("tui")
+                .is_some_and(|v| v.get("theme").is_some())
+            {
+                return Err(format!("unknown --theme `{raw}`"));
+            }
             startup_warnings.push(format!(
                 "settings.json `theme` ignored: unknown theme `{raw}`"
             ));
@@ -1317,45 +1375,15 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
         (ThemeKind::Auto, None)
     };
 
-    let transport = build_http_transport(host.transport_override.clone())?;
-    let override_provider = host.provider_override.is_some();
-
-    let provider_store = Arc::new(ProviderStore::new(host.provider_store_config()));
-    provider_store
-        .refresh_catalog(&*transport, jimu_ai::CancelToken::new())
-        .await;
-    startup_warnings.extend(provider_store.warnings());
-    let active_model = provider_store
-        .default_model()
-        .unwrap_or_else(|| provider_store.unconfigured_placeholder_model());
+    let (connections, warnings) = HostConnections::open(host, CancelToken::new()).await?;
+    startup_warnings.extend(warnings);
+    let connections = Arc::new(connections);
+    let host = &connections.host;
+    let mcp_hub = &connections.mcp_hub;
+    let provider_store = &connections.provider_store;
     let selectable_models = provider_store.models();
-    let explicit_model_override = host.provider.is_some() || host.model.is_some();
-
-    let provider = build_auth_provider(
-        Arc::clone(&provider_store),
-        Arc::clone(&transport),
-        host.provider_override.clone(),
-        override_provider,
-        true,
-    );
-
-    let (mcp_entries, mcp_settings_warnings) = host.resolve_mcp_entries(&[])?;
-    startup_warnings.extend(mcp_settings_warnings);
-    let (mcp_hub, mcp_warnings) = McpHub::connect(
-        mcp_entries,
-        &cwd,
-        Arc::clone(&transport),
-        CancelToken::new(),
-    )
-    .await
-    .map_err(|err| err.to_string())?;
-    startup_warnings.extend(mcp_warnings);
-    let mcp_hub = Arc::new(mcp_hub);
-
-    let cli_extensions = host.extensions.clone();
-    let initial_extension_paths = host.resolve_extension_paths(&cwd);
-    let loaded_extensions = match load_js_extensions(&initial_extension_paths, &HashSet::new()) {
-        Ok(loaded) => loaded.map(Arc::new),
+    let (initial_extension_paths, loaded_extensions) = match host.load_extensions() {
+        Ok((paths, loaded)) => (paths, loaded.map(Arc::new)),
         Err(err) => {
             mcp_hub.shutdown().await;
             return Err(err);
@@ -1376,16 +1404,9 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
         .then(|| host.jimu_home.join("sessions"));
 
     let template = SessionTemplate {
-        host,
-        transport,
-        provider_store: Arc::clone(&provider_store),
-        provider,
-        active_model: active_model.clone(),
-        explicit_model_override,
         shared_mode: Arc::clone(&shared_mode),
         sink: sink.clone(),
         extensions: Arc::clone(&live_extensions),
-        mcp_hub: Arc::clone(&mcp_hub),
     };
 
     let (
@@ -1396,7 +1417,7 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
         initial_lock,
         should_restore,
     ) = if let Some(explicit) = config.session_file.clone()
-        && template.host.persist_sessions
+        && host.persist_sessions
     {
         let resolved_explicit = canonical_jsonl_path(&explicit);
         let lock = match SessionFileLock::try_acquire(&resolved_explicit) {
@@ -1480,7 +1501,10 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
         (None, Uuid::now_v7().to_string(), None, false, None, false)
     };
 
-    let initial_built = match template.build(initial_store, should_restore).await {
+    let initial_built = match template
+        .build(&connections, initial_store, should_restore)
+        .await
+    {
         Ok(built) => built,
         Err(err) => {
             mcp_hub.shutdown().await;
@@ -1493,11 +1517,14 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
     #[cfg(not(target_os = "ios"))]
     let initial_watcher = session.watch_skills(|_| {}).ok();
 
+    let initial_session_id = initial_id.clone();
     let active_session = Arc::new(RwLock::new(Arc::clone(&session)));
     let transcript_path = Arc::new(RwLock::new(initial_path.clone()));
     let extension_tool_names = Arc::new(Mutex::new(initial_built.attached_extension_tools));
     let session_manager = Arc::new(TuiSessionManager {
         template,
+        active_connections: RwLock::new(connections.clone()),
+        pending_config: Mutex::default(),
         sessions_dir,
         cwd: cwd.clone(),
         active_session: Arc::clone(&active_session),
@@ -1515,39 +1542,41 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
         switch_lock: tokio::sync::Mutex::new(()),
     });
 
-    let catalog_store = Arc::clone(&provider_store);
-    let resolver_store = Arc::clone(&provider_store);
-    let levels_store = Arc::clone(&provider_store);
+    let catalog = Arc::clone(&session_manager);
+    let resolver = Arc::clone(&session_manager);
+    let levels = Arc::clone(&session_manager);
     let model_home = jimu_home.clone();
     let effort_home = jimu_home.clone();
     let theme_home = jimu_home.clone();
     let harness = JimuHarness::with_interaction_sink(Arc::clone(&session), sink)
         .with_models(selectable_models)
-        .with_model_catalog(Arc::new(move || catalog_store.models()))
+        .with_model_catalog(Arc::new(move || {
+            catalog.connections().provider_store.models()
+        }))
         .with_model_resolver(Arc::new(move |key, current_provider| {
-            resolver_store.select_model(key, current_provider)
+            resolver
+                .connections()
+                .provider_store
+                .select_model(key, current_provider)
         }))
         .with_thinking_levels_resolver(Arc::new(move |provider, id| {
-            levels_store.thinking_levels(provider, id)
+            levels
+                .connections()
+                .provider_store
+                .thinking_levels(provider, id)
         }))
         .with_on_model_change(Arc::new(move |model| {
             let key = model_key(model);
-            let _ = UserSettings::update(&model_home, |settings| {
-                settings.default_model = Some(key);
-            });
+            let _ = save_preference(&model_home, None, "model", key);
         }))
         .with_on_thinking_change(Arc::new(move |level| {
-            let _ = UserSettings::update(&effort_home, |settings| {
-                settings.default_effort = Some(level);
-            });
+            let _ = save_preference(&effort_home, None, "thinking", level);
         }))
         .with_permission_mode(Arc::new(SharedPermissionMode {
             mode: Arc::clone(&shared_mode),
             jimu_home: jimu_home.clone(),
         }))
-        .with_mcp(Arc::new(SharedMcpCap {
-            hub: Arc::clone(&mcp_hub),
-        }))
+        .with_mcp(session_manager.clone())
         .with_session_controller(Arc::clone(&session_manager) as Arc<dyn JimuSessionController>)
         .with_shell_cwd(cwd.clone());
 
@@ -1558,11 +1587,7 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
                 .into(),
         )
     } else if provider_store.authenticated_for(&effective_model) {
-        if effective_model.provider == "openai-codex" {
-            Some("Signed in with ChatGPT / Codex".to_string())
-        } else {
-            Some(format!("Signed in ({})", effective_model.provider))
-        }
+        None
     } else {
         Some(format!(
             "No credentials for {} — set API key or run `jimu login`",
@@ -1588,13 +1613,10 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
         })
     };
 
-    let status_line_runner = saved_settings.status_line.clone().map(|sl_cfg| {
-        Arc::new(StatusLineRunner::spawn(
-            sl_cfg,
-            cwd.clone(),
-            Arc::clone(&on_chrome_update),
-        ))
-    });
+    let status_line_runner =
+        Arc::new(RwLock::new(saved_settings.status_line.clone().map(|cfg| {
+            StatusLineRunner::spawn(cfg, env, cwd.clone(), on_chrome_update.clone())
+        })));
 
     let ui_mod = Arc::new(UiModBridge::with_callbacks(
         js_runtime.clone(),
@@ -1614,17 +1636,19 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
     let chrome = ChromeConfig {
         slots: Arc::new(DynamicChromeSlots {
             active_session: Arc::clone(&active_session),
-            transcript_path,
+            transcript_path: Arc::clone(&transcript_path),
             project_dir: cwd.clone(),
             started_at: Instant::now(),
-            status_line_runner,
+            status_line_runner: status_line_runner.clone(),
             ui_mod: Arc::clone(&ui_mod),
         }),
-        show_header: saved_settings.show_header.unwrap_or(false),
+        show_header: saved_settings.show_header,
         app_name: Some("jimu".into()),
         app_version: Some(env!("CARGO_PKG_VERSION").into()),
+        welcome_logo: Some(jimu_welcome_logo()),
         footer_hint: auth_hint,
         osc7501_enabled: true,
+        osc7577_enabled: true,
         ..ChromeConfig::default()
     };
 
@@ -1641,7 +1665,9 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
             ui_mod,
             jimu_home: jimu_home.clone(),
             cwd: cwd.clone(),
-            cli_extensions,
+            sessions: session_manager.clone(),
+            status_line_runner,
+            on_chrome_update: on_chrome_update.clone(),
         }),
     ];
 
@@ -1649,6 +1675,56 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
         .into_iter()
         .map(|msg| (NoticeLevel::Warning, msg))
         .collect();
+
+    let current_exe = std::env::current_exe().ok();
+    let resolved_arg0 =
+        resolve_executable_arg0(config.executable_arg0.as_deref(), current_exe.as_deref());
+    let resume_cwd = fs::canonicalize(&cwd).unwrap_or_else(|_| cwd.clone());
+    let resume_passthrough = config.resume_passthrough_args;
+    let resume_initial_model = config.resume_initial_model_args;
+    let resume_transcript_path = Arc::clone(&transcript_path);
+    let resume_active_session = Arc::clone(&active_session);
+    let resume_session_manager = Arc::clone(&session_manager);
+    let resume_command: Option<ResumeCommandProvider> = resolved_arg0.map(|arg0| {
+        Arc::new(move || {
+            let mut argv =
+                Vec::with_capacity(3 + resume_passthrough.len() + resume_initial_model.len());
+            argv.push(arg0.clone());
+            argv.extend(resume_passthrough.iter().cloned());
+
+            let active_path = resume_transcript_path
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            if let Some(path) = active_path {
+                let is_untouched_initial = resume_session_manager
+                    .current_session_id()
+                    .is_some_and(|id| id == initial_session_id)
+                    && !resume_active_session
+                        .read()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .entries()
+                        .iter()
+                        .any(|entry| matches!(entry.payload, SessionEntryPayload::Message { .. }));
+                if is_untouched_initial {
+                    argv.extend(resume_initial_model.iter().cloned());
+                }
+                let abs_path = canonical_jsonl_path(&path);
+                let path_str = abs_path.to_str()?;
+                argv.push("--session".to_owned());
+                argv.push(path_str.to_owned());
+            } else {
+                argv.extend(resume_initial_model.iter().cloned());
+                argv.push("--no-session".to_owned());
+            }
+
+            let mut cmd = ProgramResumeCommand::new(argv);
+            if resume_cwd.is_absolute() {
+                cmd = cmd.with_cwd(resume_cwd.clone());
+            }
+            Some(cmd)
+        }) as ResumeCommandProvider
+    });
 
     let tui_cfg = TuiAppConfig {
         screen_mode: ScreenMode::Fullscreen,
@@ -1662,23 +1738,55 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
         initial_notices,
         on_theme_name_change: Some(Arc::new(move |name| {
             let owned = name.to_owned();
-            let _ = UserSettings::update(&theme_home, |settings| {
-                settings.theme = Some(owned);
-            });
+            let _ = save_preference(&theme_home, Some("tui"), "theme", owned);
         })),
         theme_overrides,
         custom_themes,
         initial_custom_theme,
+        resume_command,
+        osc7577_token: config.osc7577_token,
         ..Default::default()
     };
 
     let app = TuiApp::new(Arc::new(harness), tui_cfg);
-    *redraw_handle.write().unwrap_or_else(|e| e.into_inner()) = Some(app.controller());
+    let controller = app.controller();
+    *redraw_handle.write().unwrap_or_else(|e| e.into_inner()) = Some(controller.clone());
+    #[cfg(unix)]
+    let signal_task = {
+        let ctrl = controller.clone();
+        tokio::spawn(async move {
+            use tokio::signal::unix::{SignalKind, signal};
+            let mut sigterm = signal(SignalKind::terminate()).ok();
+            let mut sighup = signal(SignalKind::hangup()).ok();
+            let term = async {
+                if let Some(s) = sigterm.as_mut() {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            let hup = async {
+                if let Some(s) = sighup.as_mut() {
+                    let _ = s.recv().await;
+                } else {
+                    std::future::pending::<()>().await;
+                }
+            };
+            tokio::select! {
+                () = term => {}
+                () = hup => {}
+            }
+            // Terminate gracefully (cleaning up background tool process groups and MCP servers)
+            // without emitting OSC 7577 `clear=1` so the host terminal preserves our resume record.
+            ctrl.terminate();
+        })
+    };
     let result = app.run().await.map_err(|err| err.to_string());
+    #[cfg(unix)]
+    signal_task.abort();
     *redraw_handle.write().unwrap_or_else(|e| e.into_inner()) = None;
 
     session_manager.shutdown_current().await;
-    mcp_hub.shutdown().await;
 
     result
 }

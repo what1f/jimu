@@ -9,7 +9,7 @@
 在仓库根目录编译统一无头二进制（内置 RPC 与 ACP，零 TUI 依赖）：
 
 ```bash
-cargo build --release -p jimu
+cargo build --release -p jimu --no-default-features
 # 产物位于 ./target/release/jimu
 ```
 
@@ -23,7 +23,7 @@ cargo build --release -p jimu
    ```
    登录凭证以 `0600` 权限保存在 `~/.jimu/auth.json`（若本机已通过 Codex CLI 登录过 `~/.codex/auth.json`，也会自动只读复用并在刷新时写入 `~/.jimu/auth.json`）。也可以直接在编辑器面板点击登录按钮触发内置终端登录流程。
 3. **全局服务商与模型配置（`~/.jimu/providers.json`，与 TUI / RPC / `-p` 全模式共享）**：
-   内置预设仅提供接入方式（`api`、`base_url`、`env`）而不再硬编码过时模型列表。通过 `~/.jimu/providers.json` 覆写或禁用内置预设（`api` / `base_url` 均可选，例如 `{"openai": {"disabled": true}}`）、新增自定义服务商，并按模型声明显示名、上下文窗口（`context_window`）、最大输出（`max_output_tokens`）、图片支持（`supports_images`）与可选思考档位（`thinking_levels`）。所有模式的会话文件统一保存在 `~/.jimu/sessions/` 下：
+   内置预设提供协议、端点和密钥变量名。使用 `api_key_env` 可以指定其他密钥变量。通过 `~/.jimu/providers.json` 覆写或禁用内置预设（`api` / `base_url` 均可选，例如 `{"openai": {"disabled": true}}`）、新增自定义服务商，并按模型声明显示名、上下文窗口（`context_window`）、最大输出（`max_output_tokens`）、图片支持（`supports_images`）与可选思考档位（`thinking_levels`）。所有模式的会话文件统一保存在 `~/.jimu/sessions/` 下：
    ```json
    {
      "openai": { "disabled": true },
@@ -36,6 +36,12 @@ cargo build --release -p jimu
    ```
 
 ---
+
+## 编辑器启动参数
+
+在编辑器的 `args` 中传入 `--settings <file|json>`、`--setting-sources user,project,local`、`-e KEY=VALUE`（或 `--env`）。ACP 按会话工作区解析项目和本地设置，优先级为用户、项目、本地、显式设置、CLI 参数。未信任的项目设置和 JS 扩展会跳过并向 stderr 提示。可在 TUI 中信任目录，或传 `--trust-project` 供本次进程使用。共享项目文件中的 `tui` 字段始终忽略。
+
+ACP 与 TUI、RPC、`-p` 默认开启同样的 11 个工具，包括 `exec`、`sleep`、`monitor`。可传 `--tools +apply_patch` 开启补丁工具，或传 `--tools=-exec` 移除脚本编排。完整字段见 [配置手册](../apps/jimu/docs/customization.md)。
 
 ## 2. 主流编辑器与客户端配置
 
@@ -106,8 +112,8 @@ require("codecompanion").setup({
 | **网页访问** | 公网地址直接访问，含解析到 TUN Fake-IP 的公网域名。本地地址通过 `session/request_permission` 审批，记住的许可按协议、主机和端口生效。`bypassPermissions` 直接许可本地来源。公网链接重定向到本地地址、跳转到其他本地来源、以及任何链路本地地址都会被拦截。本地主机名可使用剔除 IPv6 链路本地地址后剩余的地址 |
 | **会话全生命周期持久化** | 完整实现 `session/new`、`session/load`（严格按序回放历史消息、思考、工具卡片与压缩记录）、`session/resume`（免回放秒连）、`session/list`（按工作目录筛选与游标分页）、`session/fork`、`session/delete`、`session/archive`、`session/set_title`（首轮自动生成会话标题） |
 | **流中插话（`_session/steering`）与随时取消** | 兼容 `codex-acp` / `claude-agent-acp` 的 `_session/steering` 扩展（运行中实时注入指令，空闲时支持 `promptRequired`，携带 `"isMeta": true` 时作为仅模型可见的隐藏提醒注入且不在 `session/load` 回放用户气泡）；收到 `session/cancel` 立即中断流式生成、在途终端与审批等待并返回 `cancelled` |
-| **动态面板配置、MCP 与斜杠命令** | 原生暴露模型、思考档位、`fast` 模式与权限模式选择器；统一复用共享宿主 MCP 管线，自动合并 `~/.jimu/settings.json` 中的 `mcp_servers`、CLI `--mcp-config`/`--mcp-server` 与编辑器传入的 `mcpServers`（`stdio` + `http`，同名以编辑器传入覆盖）；自动将 `/compact`、`/plan`、`/reload-skills` 及项目 `.agents/skills` / `.jimu/skills` 注册为编辑器 `/` 快捷命令，并通过跨平台目录监听与回合前自动刷新实时热更新 `/` 命令列表与 `# Skills changed` 增量（兼容软链与中途新建的 Skills 目录） |
-| **可配置 `AGENTS.md`、工具裁剪与默认系统提示词** | 默认加载 `~/.agents` 与工作区层级的 `AGENTS.override.md` / `AGENTS.md`（自动兼容客户端传入的 `additionalDirectories` 并对完全一致的正文自动去重）；未传 `--system-prompt` 时自动附带简洁通用的默认系统提示词与 `<environment>`（工作目录/OS）；支持 `--tools <names>`、`--disable-tools <names>`、`--no-tools`、`--permission-mode <mode>`、`--walk-boundary <project-root\|filesystem-root\|cwd-only>`、`--instruction-max-bytes <bytes\|none>`、`--instruction-file <path>`、`--no-user-instructions`、`--no-instructions`、`--jimu-home <dir>` 按需定制 |
+| **动态面板配置、MCP 与斜杠命令** | 原生暴露模型、思考档位、`fast` 模式与权限模式选择器；统一复用共享宿主 MCP 管线，自动合并各层配置中的 `mcp_servers`、CLI `--mcp-config`/`--mcp-server` 与编辑器传入的 `mcpServers`（`stdio` + `http`，同名以编辑器传入覆盖）；自动将 `/compact`、`/plan`、`/reload-skills` 及项目 `.agents/skills` / `.jimu/skills` 注册为编辑器 `/` 快捷命令，并通过跨平台目录监听与回合前自动刷新实时热更新 `/` 命令列表与 `# Skills changed` 增量（兼容软链与中途新建的 Skills 目录） |
+| **可配置 `AGENTS.md`、工具裁剪与默认系统提示词** | 默认加载 `~/.agents` 与工作区层级的 `AGENTS.override.md` / `AGENTS.md`（自动兼容客户端传入的 `additionalDirectories` 并对完全一致的正文自动去重）；未传 `--system-prompt` 时自动附带简洁通用的默认系统提示词与 `<environment>`（工作目录/OS）；支持可重复的 `--tools <spec>`、`--no-tools`、`--permission-mode <mode>`、`--walk-boundary <project-root\|filesystem-root\|cwd-only>`、`--instruction-max-bytes <bytes\|none>`、`--instruction-file <path>`、`--no-user-instructions`、`--no-instructions`、`--jimu-home <dir>` 按需定制 |
 
 ---
 

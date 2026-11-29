@@ -1,0 +1,1 @@
+Skipped project settings and extensions in {project}. Use --trust-project or trust this directory in the TUI.

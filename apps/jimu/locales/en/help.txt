@@ -1,0 +1,59 @@
+jimu - Interactive Jimu coding agent, non-interactive CLI, JSONL RPC, and ACP v1 server
+
+USAGE:
+  jimu [OPTIONS] [PROMPT]           Start interactive TUI (default)
+  jimu -p [OPTIONS] <PROMPT>        Non-interactive one-shot mode (text or --mode json)
+  jimu rpc [OPTIONS]                Start JSONL RPC server (or `jimu --mode rpc`)
+  jimu acp [OPTIONS]                Start ACP v1 editor server
+  jimu login [OPTIONS]              Sign in with ChatGPT / Codex OAuth
+  jimu logout [OPTIONS]             Remove stored authentication credentials
+
+MODES:
+  -p, --print               Non-interactive mode: run prompt and exit
+  --mode <text|json|rpc>    Non-interactive output or protocol mode
+
+MODEL & PROVIDER OPTIONS:
+  --provider <id>           Provider id (e.g. openai, anthropic, google, deepseek)
+  -m, --model <id>          Model id (e.g. gpt-5.4, claude-sonnet-5-5, deepseek-flash)
+  --api <kind>              Wire protocol: openai-responses | openai-codex-responses | openai-completions |
+                            anthropic-messages | google-generative-ai
+  --base-url <url>          Override provider API base URL
+  --api-key-env <ENV_VAR>   Environment variable name holding the API key
+  --thinking <level>        Thinking level: off | none | minimal | low | medium | high | xhigh | max
+  --fast                    Enable fast mode
+  --context-window <u32>    Override model context window size in tokens
+  --max-output-tokens <u32> Override model max output tokens
+
+SESSION & WORKSPACE OPTIONS:
+  -C, --cwd <dir>           Workspace directory (default: current directory)
+  -c, --continue            Continue the most recent session for the workspace
+  -r, --resume              Open the session picker on startup (TUI)
+  --session <jsonl_path>    Persist/resume append-only JSONL session file
+  --no-session              Run with an ephemeral in-memory session
+  --jimu-home <dir>         Override the data directory
+  --skill-dir <dir>         Skill directory to discover (repeatable)
+  --walk-boundary <project-root|filesystem-root|cwd-only>
+  --instruction-max-bytes <bytes|none>  Maximum instruction bytes (default: 32768)
+  --instruction-file <path> Include an instruction file (repeatable)
+  --no-user-instructions    Skip user instructions
+  --no-instructions         Disable instruction discovery
+  --extension <js_path>     QuickJS extension file or directory (repeatable)
+  --mcp-config <json_path>  Load MCP servers from a JSON file (repeatable)
+  --mcp-server <name>=<spec>
+                            Attach an MCP server (URL, command, or JSON object; repeatable)
+  --settings <path|json>    Overlay a file or inline object after user, project and local settings
+                            (repeatable in order, before CLI flags)
+  --setting-sources <csv>   Read user,project,local files (empty skips all three)
+  -e, --env <KEY=VALUE>     Set a session environment variable (repeatable)
+  --trust-project           Use project settings and extensions for this run
+  --tools <spec>            Comma-separated names replace the set; +name/-name add/remove
+                            (repeatable; 11 enabled by default, apply_patch disabled)
+  --no-tools                Disable all built-in tools
+  --compact-tokens <u32>    Output reserve tokens for auto-compaction threshold
+  --permission-mode <mode>  Initial permission mode: default | acceptEdits | bypassPermissions
+  --system-prompt <text>    Override base system instructions
+  --theme <name>            TUI color theme (built-in or custom JSON theme in ~/.jimu/themes/)
+
+GENERAL:
+  -h, --help                Show this help message
+  -V, --version             Show version

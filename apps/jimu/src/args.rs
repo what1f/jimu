@@ -1,8 +1,10 @@
-use jimu::acp::args::{parse_instruction_max_bytes, parse_walk_boundary};
+use jimu::config::{
+    ConfigLoader, SettingsSource, parse_instruction_max_bytes, parse_walk_boundary,
+};
 use jimu::mcp::{McpServerConfig, parse_cli_mcp_server};
 use jimu::tools::ToolSelection;
 use jimu_ai::{ApiKind, ThinkingLevel};
-use jimu_kit::{InstructionDiscoveryConfig, WalkBoundary};
+use serde_json::json;
 use std::{collections::BTreeMap, path::PathBuf};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +18,7 @@ pub enum CliMode {
 
 #[derive(Debug, Clone)]
 pub struct CliArgs {
+    pub loader: ConfigLoader,
     pub mode: CliMode,
     pub cwd: PathBuf,
     pub jimu_home: Option<PathBuf>,
@@ -29,23 +32,14 @@ pub struct CliArgs {
     pub continue_last: bool,
     #[cfg_attr(not(feature = "tui"), allow(dead_code))]
     pub open_resume_picker: bool,
-    pub skill_dirs: Vec<PathBuf>,
-    pub skill_walk_boundary: WalkBoundary,
-    pub instruction_discovery: InstructionDiscoveryConfig,
-    pub extensions: Vec<PathBuf>,
     pub mcp_configs: Vec<PathBuf>,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
-    pub tools: ToolSelection,
-    pub enable_codemode: bool,
-    pub compact_tokens: Option<u32>,
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
-    pub thinking: Option<ThinkingLevel>,
-    pub fast: Option<bool>,
-    pub permission_mode: Option<String>,
-    pub system_prompt: Option<String>,
     #[cfg_attr(not(feature = "tui"), allow(dead_code))]
-    pub theme: Option<String>,
+    pub resume_passthrough_args: Vec<String>,
+    #[cfg_attr(not(feature = "tui"), allow(dead_code))]
+    pub resume_initial_model_args: Vec<String>,
     pub prompt: Option<String>,
 }
 
@@ -59,67 +53,29 @@ pub enum CliAction {
 }
 
 pub fn help_text() -> &'static str {
-    "\
-jimu - Interactive Jimu coding agent, non-interactive CLI, JSONL RPC, and ACP v1 server
-
-USAGE:
-  jimu [OPTIONS] [PROMPT]           Start interactive TUI (default)
-  jimu -p [OPTIONS] <PROMPT>        Non-interactive one-shot mode (text or --mode json)
-  jimu rpc [OPTIONS]                Start JSONL RPC server (or `jimu --mode rpc`)
-  jimu acp [OPTIONS]                Start ACP v1 editor server
-  jimu login [OPTIONS]              Sign in with ChatGPT / Codex OAuth
-  jimu logout [OPTIONS]             Remove stored authentication credentials
-
-MODES:
-  -p, --print               Non-interactive mode: run prompt and exit
-  --mode <text|json|rpc>    Non-interactive output or protocol mode
-
-MODEL & PROVIDER OPTIONS:
-  --provider <id>           Provider id (e.g. openai, anthropic, google, deepseek)
-  -m, --model <id>          Model id (e.g. gpt-5.4, claude-sonnet-5-5, deepseek-flash)
-  --api <kind>              Wire protocol: openai-responses | openai-completions |
-                            anthropic-messages | google-generative-ai
-  --base-url <url>          Override provider API base URL
-  --api-key-env <ENV_VAR>   Environment variable name holding the API key
-  --thinking <level>        Thinking level: off | minimal | low | medium | high | xhigh | max
-  --fast                    Enable fast mode
-  --context-window <u32>    Override model context window size in tokens
-  --max-output-tokens <u32> Override model max output tokens (ACP mode)
-
-SESSION & WORKSPACE OPTIONS:
-  -C, --cwd <dir>           Workspace directory (default: current directory)
-  -c, --continue            Continue the most recent session for the workspace
-  -r, --resume              Open the session picker on startup (TUI)
-  --session <jsonl_path>    Persist/resume append-only JSONL session file
-  --no-session              Run with an ephemeral in-memory session
-  --jimu-home <dir>        Override the data directory
-  --skill-dir <dir>         Skill directory to discover (repeatable)
-  --walk-boundary <project-root|filesystem-root|cwd-only>
-  --instruction-max-bytes <bytes|none>  Maximum instruction bytes (default: 32768)
-  --instruction-file <path> Include an instruction file (repeatable)
-  --no-user-instructions    Skip user instructions
-  --no-instructions         Disable instruction discovery
-  --extension <js_path>     QuickJS extension file or directory (repeatable)
-  --mcp-config <json_path>  Load MCP servers from a JSON file (repeatable)
-  --mcp-server <name>=<spec>
-                            Attach an MCP server (URL, command, or JSON object; repeatable)
-  --tools <names>           Enable only the listed comma-separated built-in tools (repeatable)
-  --disable-tools <names>   Disable the listed comma-separated built-in tools (repeatable)
-  --no-tools                Disable all built-in workspace tools
-  --enable-codemode         Enable QuickJS codemode `exec` tool
-  --compact-tokens <u32>    Output reserve tokens for auto-compaction threshold
-  --permission-mode <mode>  Initial permission mode: default | acceptEdits | bypassPermissions
-  --system-prompt <text>    Override base system instructions
-  --theme <name>            TUI color theme (built-in or custom JSON theme in ~/.jimu/themes/)
-
-GENERAL:
-  -h, --help                Show this help message
-  -V, --version             Show version
-"
+    jimu::core::localized(
+        include_str!("../locales/en/help.txt"),
+        include_str!("../locales/zh/help.txt"),
+    )
 }
 
 pub fn version_text() -> String {
     format!("jimu {}", env!("CARGO_PKG_VERSION"))
+}
+
+fn resolve_resume_path(base_cwd: Option<&std::path::Path>, raw: &str) -> String {
+    let path = PathBuf::from(raw);
+    let abs = if path.is_absolute() {
+        path
+    } else if let Some(base) = base_cwd {
+        base.join(path)
+    } else {
+        path
+    };
+    std::fs::canonicalize(&abs)
+        .unwrap_or(abs)
+        .to_string_lossy()
+        .into_owned()
 }
 
 pub fn parse_api_kind(raw: &str) -> Result<ApiKind, String> {
@@ -151,6 +107,13 @@ pub fn parse_thinking_level(raw: &str) -> Result<ThinkingLevel, String> {
     }
 }
 
+fn push_path(field: &mut serde_json::Value, path: String) {
+    if field.is_null() {
+        *field = json!([]);
+    }
+    field.as_array_mut().unwrap().push(json!(path));
+}
+
 pub fn parse_args<I>(iter: I) -> Result<CliAction, String>
 where
     I: IntoIterator<Item = String>,
@@ -178,24 +141,18 @@ where
     let mut no_session = false;
     let mut continue_last = false;
     let mut open_resume_picker = false;
-    let mut skill_dirs: Vec<PathBuf> = Vec::new();
-    let mut instructions = InstructionDiscoveryConfig::default();
-    let mut instructions_enabled = true;
-    let mut extensions: Vec<PathBuf> = Vec::new();
+    let mut flags = json!({});
+    let mut loader = ConfigLoader::default();
     let mut mcp_configs: Vec<PathBuf> = Vec::new();
     let mut mcp_servers: BTreeMap<String, McpServerConfig> = BTreeMap::new();
     let mut no_tools = false;
-    let mut allow_tools: Vec<String> = Vec::new();
-    let mut disable_tools: Vec<String> = Vec::new();
-    let mut enable_codemode = false;
-    let mut compact_tokens: Option<u32> = None;
     let mut context_window: Option<u32> = None;
     let mut max_output_tokens: Option<u32> = None;
-    let mut thinking: Option<ThinkingLevel> = None;
-    let mut fast: Option<bool> = None;
-    let mut permission_mode: Option<String> = None;
-    let mut system_prompt: Option<String> = None;
-    let mut theme: Option<String> = None;
+    let mut permission_mode = None;
+    let mut resume_passthrough_args: Vec<String> = Vec::new();
+    let mut resume_initial_model_args: Vec<String> = Vec::new();
+    let mut resource_args = Vec::new();
+    let launch_cwd = std::env::current_dir().ok();
     let mut positionals: Vec<String> = Vec::new();
 
     let mut i = 0usize;
@@ -297,20 +254,34 @@ where
             }
             "-C" | "--cwd" => {
                 let val = take_value(flag, inline_val, &mut i, &raw)?;
+                resume_passthrough_args.push("-C".to_string());
+                resume_passthrough_args.push(resolve_resume_path(launch_cwd.as_deref(), &val));
                 cwd = Some(PathBuf::from(val));
             }
             "--jimu-home" => {
-                jimu_home = Some(PathBuf::from(take_value(flag, inline_val, &mut i, &raw)?));
+                let val = take_value(flag, inline_val, &mut i, &raw)?;
+                resume_passthrough_args.push("--jimu-home".to_string());
+                resume_passthrough_args.push(resolve_resume_path(launch_cwd.as_deref(), &val));
+                jimu_home = Some(PathBuf::from(val));
             }
             "--provider" => {
-                provider = Some(take_value(flag, inline_val, &mut i, &raw)?);
+                let val = take_value(flag, inline_val, &mut i, &raw)?;
+                resume_initial_model_args.push("--provider".to_string());
+                resume_initial_model_args.push(val.clone());
+                provider = Some(val);
             }
             "-m" | "--model" => {
-                model = Some(take_value(flag, inline_val, &mut i, &raw)?);
+                let val = take_value(flag, inline_val, &mut i, &raw)?;
+                resume_initial_model_args.push("--model".to_string());
+                resume_initial_model_args.push(val.clone());
+                flags["model"] = json!(val);
+                model = Some(val);
             }
             "--api" => {
                 let val = take_value(flag, inline_val, &mut i, &raw)?;
                 api = Some(parse_api_kind(&val)?);
+                resume_passthrough_args.push("--api".to_string());
+                resume_passthrough_args.push(val);
             }
             "--base-url" => {
                 let val = take_value(flag, inline_val, &mut i, &raw)?;
@@ -320,10 +291,15 @@ where
                             .to_string(),
                     );
                 }
+                resume_passthrough_args.push("--base-url".to_string());
+                resume_passthrough_args.push(val.clone());
                 base_url = Some(val);
             }
             "--api-key-env" => {
-                api_key_env = Some(take_value(flag, inline_val, &mut i, &raw)?);
+                let val = take_value(flag, inline_val, &mut i, &raw)?;
+                resume_passthrough_args.push("--api-key-env".to_string());
+                resume_passthrough_args.push(val.clone());
+                api_key_env = Some(val);
             }
             "-c" | "--continue" => {
                 if inline_val.is_some() {
@@ -349,74 +325,153 @@ where
             }
             "--skill-dir" => {
                 let val = take_value(flag, inline_val, &mut i, &raw)?;
-                skill_dirs.push(PathBuf::from(val));
+                resume_passthrough_args.push("--skill-dir".to_string());
+                resource_args.push((resume_passthrough_args.len(), true));
+                resume_passthrough_args.push(val.clone());
+                push_path(&mut flags["skills"]["dirs"], val);
             }
             "--walk-boundary" => {
-                instructions.walk_boundary =
-                    parse_walk_boundary(&take_value(flag, inline_val, &mut i, &raw)?)?;
+                let val = take_value(flag, inline_val, &mut i, &raw)?;
+                parse_walk_boundary(&val)?;
+                flags["instructions"]["walk_boundary"] = json!(val);
+                flags["skills"]["walk_boundary"] = json!(val);
+                resume_passthrough_args.push("--walk-boundary".to_string());
+                resume_passthrough_args.push(val);
             }
             "--instruction-max-bytes" => {
-                instructions.max_bytes =
-                    parse_instruction_max_bytes(&take_value(flag, inline_val, &mut i, &raw)?)?;
+                let val = take_value(flag, inline_val, &mut i, &raw)?;
+                flags["instructions"]["max_bytes"] = json!(parse_instruction_max_bytes(&val)?);
+                resume_passthrough_args.push("--instruction-max-bytes".to_string());
+                resume_passthrough_args.push(val);
             }
             "--instruction-file" => {
-                instructions
-                    .extra_files
-                    .push(PathBuf::from(take_value(flag, inline_val, &mut i, &raw)?));
+                let val = take_value(flag, inline_val, &mut i, &raw)?;
+                resume_passthrough_args.push("--instruction-file".to_string());
+                resource_args.push((resume_passthrough_args.len(), true));
+                resume_passthrough_args.push(val.clone());
+                push_path(&mut flags["instructions"]["files"], val);
             }
             "--no-user-instructions" | "--no-instructions" => {
                 if inline_val.is_some() {
                     return Err(format!("`{flag}` does not take a value"));
                 }
+                resume_passthrough_args.push(flag.to_string());
                 if flag == "--no-user-instructions" {
-                    instructions.include_user_instructions = false;
+                    flags["instructions"]["include_user"] = json!(false);
                 } else {
-                    instructions_enabled = false;
+                    flags["instructions"]["enabled"] = json!(false);
                 }
             }
             "--extension" => {
                 let val = take_value(flag, inline_val, &mut i, &raw)?;
-                extensions.push(PathBuf::from(val));
+                resume_passthrough_args.push("--extension".to_string());
+                resource_args.push((resume_passthrough_args.len(), true));
+                resume_passthrough_args.push(val.clone());
+                push_path(&mut flags["extensions"], val);
             }
             "--mcp-config" => {
                 let val = take_value(flag, inline_val, &mut i, &raw)?;
+                resume_passthrough_args.push("--mcp-config".to_string());
+                resource_args.push((resume_passthrough_args.len(), false));
+                resume_passthrough_args.push(val.clone());
                 mcp_configs.push(PathBuf::from(val));
             }
             "--mcp-server" => {
                 let val = take_value(flag, inline_val, &mut i, &raw)?;
                 let (name, cfg) = parse_cli_mcp_server(&val)?;
                 mcp_servers.insert(name, cfg);
+                resume_passthrough_args.push("--mcp-server".to_string());
+                resume_passthrough_args.push(val);
             }
             "--tools" => {
-                allow_tools.push(take_value(flag, inline_val, &mut i, &raw)?);
+                let val = take_value(flag, inline_val, &mut i, &raw)?;
+                resume_passthrough_args.push("--tools".to_string());
+                resume_passthrough_args.push(val.clone());
+                let names: Vec<_> = val.split(',').map(str::trim).collect();
+                ToolSelection::none().apply(&names)?;
+                loader
+                    .tool_specs
+                    .push(names.into_iter().map(str::to_owned).collect());
             }
-            "--disable-tools" => {
-                disable_tools.push(take_value(flag, inline_val, &mut i, &raw)?);
+            "--settings" | "--setting-sources" | "-e" | "--env" => {
+                let val = take_value(flag, inline_val, &mut i, &raw)?;
+
+                let mut resume_value = val.clone();
+                match flag {
+                    "--settings" => {
+                        if val.trim_start().starts_with('{') {
+                            let object = serde_json::from_str::<
+                                serde_json::Map<String, serde_json::Value>,
+                            >(&val)
+                            .map_err(|e| e.to_string());
+                            if let Ok(obj) = &object {
+                                // OSC resume arguments must be free of literal control characters.
+                                resume_value =
+                                    serde_json::to_string(obj).map_err(|e| e.to_string())?;
+                            }
+                            loader.settings.push(SettingsSource::Inline(object));
+                        } else {
+                            resource_args.push((resume_passthrough_args.len() + 1, false));
+                            loader
+                                .settings
+                                .push(SettingsSource::File(PathBuf::from(&val)));
+                        }
+                    }
+                    "--setting-sources" => {
+                        let sources: Vec<_> = val
+                            .split(',')
+                            .map(str::trim)
+                            .filter(|v| !v.is_empty())
+                            .collect();
+                        if sources
+                            .iter()
+                            .any(|s| !matches!(*s, "user" | "project" | "local"))
+                        {
+                            return Err("expected user,project,local for --setting-sources".into());
+                        }
+                        loader.setting_sources =
+                            Some(sources.into_iter().map(str::to_owned).collect());
+                    }
+                    _ => {
+                        let (key, value) = val
+                            .split_once('=')
+                            .filter(|(k, _)| !k.is_empty())
+                            .ok_or("expected KEY=VALUE for --env")?;
+                        flags["env"][key] = json!(value);
+                    }
+                }
+                resume_passthrough_args.extend([flag.to_owned(), resume_value]);
+            }
+            "--trust-project" => {
+                if inline_val.is_some() {
+                    return Err("--trust-project does not take a value".into());
+                }
+                loader.trust_project = true;
+                resume_passthrough_args.push(flag.into());
             }
             "--no-tools" => {
                 if inline_val.is_some() {
                     return Err("`--no-tools` does not take a value".to_string());
                 }
+                resume_passthrough_args.push("--no-tools".to_string());
                 no_tools = true;
-            }
-            "--enable-codemode" => {
-                if inline_val.is_some() {
-                    return Err("`--enable-codemode` does not take a value".to_string());
-                }
-                enable_codemode = true;
             }
             "--compact-tokens" => {
                 let val = take_value(flag, inline_val, &mut i, &raw)?;
                 let parsed: u32 = val
                     .parse()
                     .map_err(|_| format!("invalid --compact-tokens `{val}` (expected u32)"))?;
-                compact_tokens = Some(parsed);
+                resume_passthrough_args.push("--compact-tokens".to_string());
+                resume_passthrough_args.push(val);
+                flags["compaction"]["reserve_tokens"] = json!(parsed);
             }
             "--context-window" => {
                 let val = take_value(flag, inline_val, &mut i, &raw)?;
                 let parsed: u32 = val
                     .parse()
                     .map_err(|_| format!("invalid --context-window `{val}` (expected u32)"))?;
+                resume_passthrough_args.push("--context-window".to_string());
+                resume_passthrough_args.push(val);
                 context_window = Some(parsed);
             }
             "--max-output-tokens" => {
@@ -424,26 +479,47 @@ where
                 let parsed: u32 = val
                     .parse()
                     .map_err(|_| format!("invalid --max-output-tokens `{val}` (expected u32)"))?;
+                resume_passthrough_args.push("--max-output-tokens".to_string());
+                resume_passthrough_args.push(val);
                 max_output_tokens = Some(parsed);
             }
             "--thinking" => {
                 let val = take_value(flag, inline_val, &mut i, &raw)?;
-                thinking = Some(parse_thinking_level(&val)?);
+                flags["thinking"] = json!(parse_thinking_level(&val)?);
+                resume_passthrough_args.push("--thinking".to_string());
+                resume_passthrough_args.push(val);
             }
             "--fast" => {
                 if inline_val.is_some() {
                     return Err("`--fast` does not take a value".to_string());
                 }
-                fast = Some(true);
+                resume_passthrough_args.push("--fast".to_string());
+                flags["fast"] = json!(true);
             }
             "--permission-mode" => {
-                permission_mode = Some(take_value(flag, inline_val, &mut i, &raw)?);
+                let val = take_value(flag, inline_val, &mut i, &raw)?;
+                resume_passthrough_args.push("--permission-mode".to_string());
+                resume_passthrough_args.push(val.clone());
+                if !matches!(
+                    val.as_str(),
+                    "default" | "acceptEdits" | "bypassPermissions"
+                ) {
+                    return Err("unknown permission mode".into());
+                }
+                flags["permission_mode"] = json!(val);
+                permission_mode = Some(val);
             }
             "--system-prompt" => {
-                system_prompt = Some(take_value(flag, inline_val, &mut i, &raw)?);
+                let val = take_value(flag, inline_val, &mut i, &raw)?;
+                resume_passthrough_args.push("--system-prompt".to_string());
+                resume_passthrough_args.push(val.clone());
+                flags["system_prompt"] = json!(val);
             }
             "--theme" => {
-                theme = Some(take_value(flag, inline_val, &mut i, &raw)?);
+                let val = take_value(flag, inline_val, &mut i, &raw)?;
+                resume_passthrough_args.push("--theme".to_string());
+                resume_passthrough_args.push(val.clone());
+                flags["tui"]["theme"] = json!(val);
             }
             unknown => {
                 return Err(format!("unknown flag `{unknown}` (run `jimu --help`)"));
@@ -466,7 +542,13 @@ where
         );
     }
 
-    let tools = ToolSelection::from_cli(no_tools, &allow_tools, &disable_tools)?;
+    if no_tools {
+        if !loader.tool_specs.is_empty() {
+            return Err("cannot combine --no-tools and --tools".into());
+        }
+        loader.tool_specs.push(Vec::new());
+    }
+    loader.flags = flags.as_object().unwrap().clone();
 
     let resolved_cwd = match cwd {
         Some(path) => path,
@@ -474,8 +556,26 @@ where
             .map_err(|err| format!("failed to determine current directory: {err}"))?,
     };
 
-    if !instructions_enabled {
-        instructions.max_bytes = Some(0);
+    let resolved_cwd = std::path::absolute(resolved_cwd).map_err(|e| e.to_string())?;
+    loader.base_dir = resolved_cwd.clone();
+    for path in &mut mcp_configs {
+        *path = resolved_cwd.join(&*path);
+    }
+    for (index, allow_exclusion) in resource_args {
+        let arg = &mut resume_passthrough_args[index];
+        let (prefix, path) = if allow_exclusion && let Some(path) = arg.strip_prefix('-') {
+            ("-", path)
+        } else {
+            ("", arg.as_str())
+        };
+        let expanded = path
+            .strip_prefix("~/")
+            .and_then(|rest| std::env::home_dir().map(|p| p.join(rest)));
+        let value = expanded.as_ref().and_then(|p| p.to_str()).unwrap_or(path);
+        *arg = format!(
+            "{prefix}{}",
+            resolve_resume_path(Some(&resolved_cwd), value)
+        );
     }
 
     let has_session = session.is_some();
@@ -495,22 +595,13 @@ where
             no_session,
             continue_last,
             open_resume_picker,
-            skill_dirs,
-            skill_walk_boundary: instructions.walk_boundary,
-            instruction_discovery: instructions,
-            extensions,
+            loader,
             mcp_configs,
             mcp_servers,
-            tools,
-            enable_codemode,
-            compact_tokens,
             context_window,
             max_output_tokens,
-            thinking,
-            fast,
-            permission_mode,
-            system_prompt,
-            theme,
+            resume_passthrough_args,
+            resume_initial_model_args,
             prompt,
         })
     };
@@ -583,7 +674,7 @@ where
         && pm.trim() != "bypassPermissions"
     {
         return Err(format!(
-            "`--permission-mode {}` requires an interactive host (TUI or ACP); in headless mode omit it, pass `bypassPermissions`, or restrict tools with `--tools`/`--disable-tools`",
+            "`--permission-mode {}` requires an interactive host (TUI or ACP); in headless mode omit it, pass `bypassPermissions`, or restrict tools with `--tools`",
             pm.trim()
         ));
     }

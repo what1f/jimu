@@ -1,19 +1,11 @@
 //! Unified Jimu CLI: interactive TUI (default), one-shot `-p` CLI, JSONL RPC server, and ACP v1 server.
 
-pub mod acp;
-pub mod docs;
-pub mod host;
-pub mod mcp;
-pub mod prompt;
-pub mod providers;
-pub mod settings;
+pub mod core;
+pub mod modes;
+pub use core::{config, docs, mcp, prompt, providers, session, tools};
+pub use modes::acp;
 #[cfg(feature = "tui")]
-pub mod status_line;
-pub mod tools;
-#[cfg(feature = "tui")]
-pub mod tui;
-#[cfg(feature = "tui")]
-pub mod ui_mod;
+pub use modes::tui;
 
 use jimu_session::{JsonlSessionStore, SessionEntryPayload, SessionStore};
 use std::{

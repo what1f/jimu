@@ -1,4 +1,5 @@
-use crate::acp::{AcpConfig, AcpServer, auth::Auth, schema::v1 as acp, server::Connection};
+use crate::acp::{AcpServer, auth::Auth, schema::v1 as acp, server::Connection};
+use crate::session::HostConfig;
 use jimu_ai::CancelToken;
 use serde::{Serialize, de::DeserializeOwned};
 use serde_json::{Value, json};
@@ -457,7 +458,7 @@ where
 }
 
 /// Serve ACP on stdin and stdout until the client disconnects.
-pub async fn serve_stdio(config: AcpConfig) -> std::result::Result<(), String> {
+pub async fn serve_stdio(config: HostConfig) -> std::result::Result<(), String> {
     serve_io(
         Arc::new(AcpServer::new(config)?),
         BufReader::new(tokio::io::stdin()),

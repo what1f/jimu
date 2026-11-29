@@ -1,13 +1,16 @@
 #![cfg(feature = "tui")]
 
 use jimu::{
-    host::{
+    config::{ConfigLoader, StatusLineConfig},
+    session::{
         HostConfig, discover_extension_paths, load_js_extensions, should_enable_deferred_gateway,
     },
-    settings::{StatusLineConfig, UserSettings, discover_custom_themes},
-    status_line::{StatusLineRunner, StatusLineSnapshot, parse_ansi_lines, run_command_once},
     tools::ToolSelection,
-    ui_mod::{MAX_RENDERED_UI_LINES, UiModBridge, render_node_to_decoration, render_node_to_lines},
+    tui::status_line::{StatusLineRunner, StatusLineSnapshot, parse_ansi_lines, run_command_once},
+    tui::themes::discover_custom_themes,
+    tui::ui_mod::{
+        MAX_RENDERED_UI_LINES, UiModBridge, render_node_to_decoration, render_node_to_lines,
+    },
 };
 use jimu_agent::AgentTool;
 use jimu_ai::CancelToken;
@@ -23,7 +26,7 @@ use serde_json::json;
 use std::{
     collections::HashSet,
     fs,
-    path::{Path, PathBuf},
+    path::Path,
     sync::{
         Arc,
         atomic::{AtomicUsize, Ordering},
@@ -70,7 +73,7 @@ async fn status_line_stdin_json_ansi_parsing_and_timeout_pgid_cleanup() {
 
     // 1. Direct ANSI + stdin JSON command execution (verifies TrueColor, 256-color, bold, OSC strip).
     let cmd = r#"input=$(cat); case "$input" in *'"display_name":"GPT-5.4"'*'"git_branch":"main"'*) printf '\033]8;;https://example.com\007\033[1;38;2;12;34;56mGPT-5.4\033[0m \033[38;5;208mmain\033[0m\033]8;;\007\n' ;; *) echo "BAD_JSON"; exit 1 ;; esac"#;
-    let lines = run_command_once(cmd, dir.path(), &payload, 2_000)
+    let lines = run_command_once(cmd, &Default::default(), dir.path(), &payload, 2_000)
         .await
         .expect("status_line command should succeed");
     assert_eq!(lines.len(), 1);
@@ -102,6 +105,7 @@ async fn status_line_stdin_json_ansi_parsing_and_timeout_pgid_cleanup() {
             refresh_ms: None,
             timeout_ms: Some(2_000),
         },
+        Default::default(),
         dir.path().to_path_buf(),
         Arc::new(move || updated_cb.notify_one()),
     );
@@ -157,7 +161,7 @@ async fn status_line_stdin_json_ansi_parsing_and_timeout_pgid_cleanup() {
             "(printf 'a' >&3; exec sleep 30) </dev/null >/dev/null 2>&1 3>'{}' & wait",
             timeout_fifo.display(),
         );
-        let err = run_command_once(&slow_cmd, dir.path(), &payload, 400)
+        let err = run_command_once(&slow_cmd, &Default::default(), dir.path(), &payload, 400)
             .await
             .expect_err("slow status_line command should time out");
         assert!(err.contains("timed out"), "unexpected error: {err}");
@@ -185,9 +189,15 @@ async fn status_line_stdin_json_ansi_parsing_and_timeout_pgid_cleanup() {
             normal_fifo.display(),
             ready_fifo.display(),
         );
-        let ok_lines = run_command_once(&normal_cmd, dir.path(), &payload, 2_000)
-            .await
-            .expect("normal status_line command should succeed");
+        let ok_lines = run_command_once(
+            &normal_cmd,
+            &Default::default(),
+            dir.path(),
+            &payload,
+            2_000,
+        )
+        .await
+        .expect("normal status_line command should succeed");
         assert_eq!(ok_lines.len(), 1);
         assert_eq!(ok_lines[0].spans[0].content.as_ref(), "OK");
         let normal_bytes = tokio::time::timeout(Duration::from_secs(2), normal_watcher)
@@ -283,24 +293,25 @@ fn custom_theme_discovery_project_overrides_user_and_skips_invalid_json() {
 
     // UserSettings accepts custom theme names, status_line, show_header, and extensions.
     fs::write(
-        UserSettings::path(home.path()),
+        home.path().join("settings.json"),
         r#"{
-            "theme": "Ocean",
+            "tui": {"theme": "Ocean",
             "show_header": true,
-            "status_line": { "command": "echo hi", "refresh_ms": 2000, "timeout_ms": 1000 },
+            "status_line": { "command": "echo hi", "refresh_ms": 2000, "timeout_ms": 1000 }},
             "extensions": ["./ext/custom.js"]
         }"#,
     )
     .unwrap();
-    let (settings, settings_warnings) = UserSettings::load_with_warnings(home.path());
+    let settings = ConfigLoader::default().resolve(home.path(), cwd.path());
+    let settings_warnings = &settings.warnings;
     assert!(
         settings_warnings.is_empty(),
         "unexpected warnings: {settings_warnings:?}"
     );
-    assert_eq!(settings.theme.as_deref(), Some("Ocean"));
-    assert_eq!(settings.show_header, Some(true));
+    assert_eq!(settings.tui.theme.as_deref(), Some("Ocean"));
+    assert!(settings.tui.show_header);
     assert_eq!(
-        settings.status_line,
+        settings.tui.status_line,
         Some(StatusLineConfig {
             command: "echo hi".into(),
             refresh_ms: Some(2000),
@@ -565,7 +576,7 @@ export default function (jimu) {
     )
     .unwrap();
 
-    let discovered = discover_extension_paths(home.path(), cwd.path(), &[], &[]);
+    let discovered = discover_extension_paths(home.path(), Some(cwd.path()), &[]);
     assert_eq!(discovered.len(), 1);
     assert!(discovered[0].starts_with(&proj_ext_dir));
 
@@ -621,9 +632,12 @@ export default function (jimu) {
 
     let deduped = discover_extension_paths(
         home.path(),
-        cwd.path(),
-        &[PathBuf::from("./custom-exts/ui-only.js")],
-        &[proj_ext_dir.clone(), home_custom_dir.clone()],
+        Some(cwd.path()),
+        &[
+            home_custom_dir.join("ui-only.js"),
+            proj_ext_dir.clone(),
+            home_custom_dir.clone(),
+        ],
     );
     assert_eq!(
         deduped.len(),
@@ -640,7 +654,6 @@ export default function (jimu) {
     assert!(ui_only_loaded.tools.is_empty());
     assert!(!should_enable_deferred_gateway(
         &ToolSelection::none(),
-        false,
         !ui_only_loaded.tools.is_empty(),
         false,
     ));
@@ -657,9 +670,15 @@ export default function (jimu) {
     let host_cfg = HostConfig {
         cwd: cwd.path().to_path_buf(),
         jimu_home: home.path().to_path_buf(),
+        loader: ConfigLoader {
+            trust_project: true,
+            ..Default::default()
+        },
         ..HostConfig::default()
     };
-    let resolved_other = host_cfg.resolve_extension_paths(other_cwd.path());
+    let resolved_other = host_cfg
+        .for_workspace(other_cwd.path())
+        .resolve_extension_paths();
     assert!(resolved_other.iter().any(|p| p.ends_with("other-only.js")));
     assert!(
         !resolved_other.iter().any(|p| p.starts_with(&proj_ext_dir)),

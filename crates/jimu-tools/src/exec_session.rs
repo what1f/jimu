@@ -1221,6 +1221,10 @@ pub(crate) async fn prepare_shell(
         if let Some(provider) = &workspace.env_provider {
             process.envs(provider().await);
         }
+        for key in &workspace.remove_env {
+            process.env_remove(key);
+        }
+        process.env_remove("OSC7577_TOKEN");
         Ok(process)
     };
     let process = tokio::select! {

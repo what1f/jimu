@@ -2,7 +2,7 @@ use crate::acp::{
     edits::{self, Change},
     rpc::{CLIENT_TIMEOUT, Peer},
     schema::v1 as acp,
-    session::Mode,
+    session::{Metadata, Mode},
     turn::content_block,
 };
 use jimu_agent::{
@@ -44,6 +44,7 @@ pub(crate) struct Bridge {
     pub(crate) peer: Arc<Peer>,
     pub(crate) mode: Mutex<Mode>,
     web_fetch: Option<Arc<WebFetchTool>>,
+    env: crate::core::env::ResolvedEnv,
     roots: Vec<PathBuf>,
     skills: Mutex<SkillCatalog>,
     permissions: Mutex<HashMap<Permission, bool>>,
@@ -55,27 +56,26 @@ pub(crate) struct Bridge {
 
 impl Bridge {
     pub(crate) fn new(
-        id: acp::SessionId,
-        cwd: PathBuf,
-        additional: &[PathBuf],
-        mode: Mode,
+        meta: &Metadata,
+        env: crate::core::env::ResolvedEnv,
         capabilities: acp::ClientCapabilities,
         peer: Arc<Peer>,
         web_fetch: Option<Arc<WebFetchTool>>,
     ) -> Self {
-        let roots = std::iter::once(&cwd)
-            .chain(additional)
+        let roots = std::iter::once(&meta.cwd)
+            .chain(&meta.additional_directories)
             .filter_map(|root| std::fs::canonicalize(root).ok())
             .collect();
         Self {
-            id,
-            cwd,
+            id: meta.session_id.clone().into(),
+            cwd: meta.cwd.clone(),
+            env,
             capabilities,
             peer,
             web_fetch,
             roots,
             skills: Mutex::default(),
-            mode: Mutex::new(mode),
+            mode: Mutex::new(meta.mode),
             permissions: Mutex::default(),
             calls: Mutex::default(),
             builtins: Mutex::default(),
@@ -515,6 +515,10 @@ impl Bridge {
             return Err("Operation cancelled.".into());
         }
         let create = acp::CreateTerminalRequest::new(self.id.clone(), shell.program)
+            .env(vec![acp::EnvVariable::new(
+                "AI_AGENT",
+                self.env.get("AI_AGENT").unwrap_or("jimu"),
+            )])
             .args(vec![shell.flag.into(), command.into()])
             .cwd(cwd)
             .output_byte_limit(1_048_576);
@@ -837,6 +841,7 @@ impl AgentTool for IdeTool {
                 }
                 "exec_command"
                     if self.bridge.capabilities.terminal
+                        && !self.bridge.env.requires_host_shell()
                         && !args["tty"].as_bool().unwrap_or(false)
                         && !args["background"].as_bool().unwrap_or(false)
                         && args.get("yield_time_ms").is_none() =>

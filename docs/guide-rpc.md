@@ -20,7 +20,8 @@ jimu --mode rpc \
   - `"type": "response"`：对应某条输入命令的同步确认或查询结果（原样回传 `"id"`、`"command"`、`"success"`、`"data"` / `"error"`）；
   - 流式会话事件：回合执行期间实时推送的 `agent_start`、`message_update`（含 `text_delta` / `thinking_delta` / `toolcall_delta`）、`tool_execution_start`、`tool_execution_end`、`agent_end`、`compaction_start` / `compaction_end` 等事件。
 - **单次命令行模式与全局配置**：若只需跑一轮非交互任务，可直接用 `jimu -p "你的问题"`（或配合 `--mode json` 输出 JSONL 事件流；失败或报错时向 `stderr` 输出原因并以非 0 状态码退出）。`jimu -p`、`--mode text|json` 与 `jimu rpc` 统一读取全局 `~/.jimu/providers.json`（`base_url`、`api`、`api_key_env`、`models`）与 `~/.jimu/auth.json`，优先级为 `CLI 参数 > providers.json > 内置接入预设`。
-- **默认系统提示词、细粒度工具裁剪与统一 MCP / 延迟网关**：未传 `--system-prompt` 时默认注入简洁通用的系统提示词与 `<environment>`（工作目录与 OS）；支持通过 `--tools <csv>`（白名单）、`--disable-tools <csv>`（黑名单）或 `--no-tools` 精细控制启用的内置工具（可选名：`read`、`write`、`edit`、`apply_patch`、`find`、`grep`、`exec_command`、`write_stdin`、`monitor`、`sleep`、`web_fetch`）；与 TUI / ACP 共享同一套 `KitSession`、延迟工具网关（`tool_search` / `call_tool`，仅纯 `--no-tools` 且无扩展/MCP/Codemode 时关闭）及 MCP 配置面（读取 `~/.jimu/settings.json` 的 `mcp_servers`，并支持 `--mcp-config <path>` 与 `--mcp-server <name>=<url|command|json>`）。
+- RPC 和单次执行依次读取用户、项目、本地和显式 `--settings <file|json>`。CLI 参数优先级最高。`--setting-sources` 过滤前三层，`-e/--env KEY=VALUE` 覆盖会话环境。未信任时跳过项目和本地设置及项目 JS 扩展，警告写到 stderr。可传 `--trust-project` 单次加载。见 [配置手册](../apps/jimu/docs/customization.md)。
+- 四个模式默认开启 11 个工具，包括 `exec`、`sleep` 和 `monitor`。用 `--tools +apply_patch` 开启补丁工具，`--tools=-exec` 移除脚本编排，普通名替换工具集，`--no-tools` 清空内置工具。内置工具、扩展工具或 MCP 启用时还会注册 `tool_search` 和 `call_tool`。MCP 支持各层 `mcp_servers` 及 `--mcp-config`、`--mcp-server`。
 - **Skills 自动热加载**：每轮 `prompt` 与 `jimu -p` 前自动重扫 Skills 目录（支持软链以及 `$skill` / `/skill` 显式引用），中途增删、移动或软链重定向时自动追加 `# Skills changed` 增量而不破坏前缀缓存。
 - **网页访问**：RPC 会话中的 `web_fetch` 逐跳检查目标。符合公网域名规则的名称可解析到 `198.18.0.0/15` TUN Fake-IP。工具拦截该网段的 IP 字面量、本地地址和链路本地地址。
 

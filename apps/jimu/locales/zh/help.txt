@@ -1,0 +1,57 @@
+jimu - 交互式终端助手、单次执行、JSONL RPC 和 ACP v1 服务
+
+用法
+  jimu [选项] [提示词]        启动交互界面
+  jimu -p [选项] <提示词>     执行一次并退出
+  jimu rpc [选项]             启动 JSONL RPC 服务，也可用 jimu --mode rpc
+  jimu acp [选项]             启动 ACP v1 编辑器服务
+  jimu login [选项]           登录 ChatGPT / Codex
+  jimu logout [选项]          删除已保存的登录凭据
+
+运行模式
+  -p, --print                执行一次并输出结果
+  --mode <text|json|rpc>     选择输出格式或 RPC 模式
+
+模型与服务商
+  --provider <id>            服务商 ID
+  -m, --model <id>           模型 ID
+  --api <协议>               openai-responses、openai-codex-responses、openai-completions、
+                             anthropic-messages 或 google-generative-ai
+  --base-url <url>           服务商 API 地址
+  --api-key-env <变量名>     存储 API 密钥的环境变量名
+  --thinking <档位>          off、none、minimal、low、medium、high、xhigh 或 max
+  --fast                     开启快速模式
+  --context-window <数量>    模型上下文窗口大小（token）
+  --max-output-tokens <数量> 模型输出上限（token）
+
+会话与工作区
+  -C, --cwd <目录>           工作目录，默认使用当前目录
+  -c, --continue             继续工作区最近一次会话
+  -r, --resume               启动时选择会话（TUI）
+  --session <文件>           保存或恢复 JSONL 会话
+  --no-session               使用临时会话
+  --jimu-home <目录>         用户数据目录
+  --skill-dir <目录>         添加技能目录，可重复
+  --walk-boundary <范围>     project-root、filesystem-root 或 cwd-only
+  --instruction-max-bytes <字节数|none>  指令大小上限，默认 32768
+  --instruction-file <文件>  添加指令文件，可重复
+  --no-user-instructions     跳过用户指令
+  --no-instructions          关闭指令发现
+  --extension <路径>         添加 JS 扩展文件或目录，可重复
+  --mcp-config <文件>        从 JSON 文件读取 MCP 服务，可重复
+  --mcp-server <名称>=<配置> 添加 MCP 服务，可用 URL、命令或 JSON 对象，可重复
+  --settings <文件|JSON>     在用户、项目和本地设置之后按顺序加载，可重复。命令行选项优先。
+  --setting-sources <列表>   选择自动加载的 user、project、local 层，用逗号分隔。空值跳过三层。
+  -e, --env <名称=值>        设置会话环境变量，可重复
+  --trust-project            本次运行加载项目设置和扩展
+  --tools <列表>             普通名称替换工具集，+名称 添加，-名称 移除。逗号分隔，可重复。
+                             默认开启 11 个工具，apply_patch 默认关闭。
+  --no-tools                 关闭所有内置工具
+  --compact-tokens <数量>    自动压缩时预留的输出 token 数
+  --permission-mode <模式>   default、acceptEdits 或 bypassPermissions
+  --system-prompt <文本>     指定系统指令
+  --theme <名称>             选择终端主题
+
+其他
+  -h, --help                 显示帮助
+  -V, --version              显示版本

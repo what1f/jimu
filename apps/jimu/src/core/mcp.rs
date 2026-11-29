@@ -1,8 +1,7 @@
 //! Unified MCP configuration, validation, connection, and lifecycle management shared across
 //! TUI, ACP, RPC, and one-shot (`-p`) modes.
 
-use crate::settings::UserSettings;
-use agent_client_protocol_schema::v1 as acp;
+use super::env::ResolvedEnv;
 use futures_util::future::join_all;
 use jimu_ai::{CancelToken, HttpTransport};
 use jimu_kit::{KitSession, McpClient, McpToolRegistrationMode, StdioMcpConfig, StdioMcpTransport};
@@ -77,54 +76,6 @@ pub struct McpServerConfig {
     /// Optional registration policy (`auto`, `deferred`, or `resident`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<McpRegistrationPolicy>,
-}
-
-impl McpServerConfig {
-    /// Convert an ACP `McpServer` descriptor into the shared [`McpServerConfig`].
-    pub fn from_acp(descriptor: &acp::McpServer) -> Result<(String, Self), &'static str> {
-        match descriptor {
-            acp::McpServer::Stdio(spec) => {
-                if !spec.command.is_absolute() {
-                    return Err("MCP stdio command path must be absolute.");
-                }
-                let command = spec
-                    .command
-                    .to_str()
-                    .ok_or("Invalid MCP command path.")?
-                    .to_owned();
-                let env = spec
-                    .env
-                    .iter()
-                    .map(|item| (item.name.clone(), item.value.clone()))
-                    .collect();
-                Ok((
-                    spec.name.clone(),
-                    Self {
-                        command: Some(command),
-                        args: spec.args.clone(),
-                        env,
-                        ..Self::default()
-                    },
-                ))
-            }
-            acp::McpServer::Http(spec) => {
-                let headers = spec
-                    .headers
-                    .iter()
-                    .map(|header| (header.name.clone(), header.value.clone()))
-                    .collect();
-                Ok((
-                    spec.name.clone(),
-                    Self {
-                        url: Some(spec.url.clone()),
-                        headers,
-                        ..Self::default()
-                    },
-                ))
-            }
-            _ => Err("Unsupported MCP transport."),
-        }
-    }
 }
 
 /// Standalone JSON file schema accepted by `--mcp-config <path>`.
@@ -241,18 +192,16 @@ pub fn has_cwd_dependent_stdio(entries: &[McpServerEntry]) -> bool {
 
 /// Merge MCP servers across layers in ascending priority order:
 /// `settings.json` < `--mcp-config` files < `--mcp-server` flags < explicit protocol overrides (ACP).
-/// Returns `(entries, settings_warnings)`.
 pub fn resolve_mcp_entries(
-    jimu_home: &Path,
+    settings: &BTreeMap<String, McpServerConfig>,
     cli_config_files: &[PathBuf],
     cli_servers: &BTreeMap<String, McpServerConfig>,
     extra_explicit: &[(String, McpServerConfig)],
-) -> Result<(Vec<McpServerEntry>, Vec<String>), String> {
-    let (settings, settings_warnings) = UserSettings::load_with_warnings(jimu_home);
+) -> Result<Vec<McpServerEntry>, String> {
     let mut merged: BTreeMap<String, (McpServerConfig, McpServerSource)> = BTreeMap::new();
 
-    for (name, config) in settings.mcp_servers {
-        merged.insert(name, (config, McpServerSource::Settings));
+    for (name, config) in settings {
+        merged.insert(name.clone(), (config.clone(), McpServerSource::Settings));
     }
     for path in cli_config_files {
         for (name, config) in load_mcp_config_file(path)? {
@@ -275,7 +224,7 @@ pub fn resolve_mcp_entries(
             source,
         })
         .collect();
-    Ok((entries, settings_warnings))
+    Ok(entries)
 }
 
 pub fn sanitize_mcp_prefix(name: &str) -> String {
@@ -296,7 +245,10 @@ struct ValidatedServer {
     mode: McpToolRegistrationMode,
 }
 
-fn validate_server(name: &str, config: &McpServerConfig) -> Result<String, McpConnectError> {
+pub(super) fn validate_server(
+    name: &str,
+    config: &McpServerConfig,
+) -> Result<String, McpConnectError> {
     let has_command = config
         .command
         .as_deref()
@@ -386,6 +338,7 @@ impl McpHub {
     /// - `Settings` entries emit warnings and are skipped individually if invalid or unreachable.
     pub async fn connect(
         entries: Vec<McpServerEntry>,
+        env: &ResolvedEnv,
         default_cwd: &Path,
         transport: Arc<dyn HttpTransport>,
         cancel: CancelToken,
@@ -440,7 +393,7 @@ impl McpHub {
                 return Err(McpConnectError::Cancelled);
             }
 
-            let client = match build_mcp_client(&item.entry.config, default_cwd, &transport) {
+            let client = match build_mcp_client(&item.entry.config, env, default_cwd, &transport) {
                 Ok(client) => Arc::new(client),
                 Err(err) => match item.entry.source {
                     McpServerSource::Explicit => {
@@ -656,16 +609,18 @@ impl McpHub {
 
 fn build_mcp_client(
     config: &McpServerConfig,
+    env: &ResolvedEnv,
     default_cwd: &Path,
     transport: &Arc<dyn HttpTransport>,
 ) -> Result<McpClient, String> {
     if let Some(command) = config.command.as_deref() {
         let mut stdio = StdioMcpConfig::new(command);
         stdio.args.clone_from(&config.args);
-        stdio.env = config
-            .env
-            .iter()
-            .map(|(k, v)| (k.clone(), v.clone()))
+        stdio.env = env.values().chain(config.env.clone()).collect();
+        stdio.remove_env = env
+            .removed()
+            .filter(|k| !config.env.contains_key(*k))
+            .cloned()
             .collect();
         stdio.cwd = Some(
             config

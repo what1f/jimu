@@ -3,6 +3,7 @@ name = "jimu"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+repository.workspace = true
 rust-version.workspace = true
 
 [lib]
@@ -55,6 +56,9 @@ uuid.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
+
+[target.'cfg(unix)'.dev-dependencies]
+rexpect = "0.6"
 
 [dev-dependencies]
 # The reference SDK revision uses schema 1.21.0. The published 5.4.0 pins 1.19.0.

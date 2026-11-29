@@ -1,3 +1,5 @@
+mod config_fixture;
+use config_fixture::assert_default_tools;
 use serde_json::{Value, json};
 use std::path::Path;
 use std::process::Stdio;
@@ -92,6 +94,10 @@ impl RpcClientProc {
 }
 
 async fn read_http_request_body(stream: &mut TcpStream) -> String {
+    read_http_request(stream).await.1
+}
+
+async fn read_http_request(stream: &mut TcpStream) -> (String, String) {
     let mut raw = Vec::new();
     let mut tmp = [0u8; 4096];
     let header_end;
@@ -124,7 +130,10 @@ async fn read_http_request_body(stream: &mut TcpStream) -> String {
         }
         raw.extend_from_slice(&tmp[..n]);
     }
-    String::from_utf8_lossy(&raw[header_end..header_end + content_len]).to_string()
+    (
+        String::from_utf8_lossy(&raw[..header_end]).into_owned(),
+        String::from_utf8_lossy(&raw[header_end..header_end + content_len]).into_owned(),
+    )
 }
 
 fn sse_chunk(delta: Value, finish_reason: Option<&str>) -> String {
@@ -368,7 +377,7 @@ export default function(jimu) {
         "read",
         "write",
         "edit",
-        "apply_patch",
+        "exec",
         "find",
         "grep",
         "exec_command",
@@ -380,7 +389,7 @@ export default function(jimu) {
         assert!(tools.contains(&name), "missing default tool {name}");
     }
     assert!(
-        !tools.contains(&"bash"),
+        !tools.contains(&"apply_patch") && !tools.contains(&"bash"),
         "legacy duplicate bash tool must not be registered"
     );
     assert_eq!(
@@ -1285,7 +1294,7 @@ async fn default_system_prompt_and_fine_grained_tool_selection_work_end_to_end()
         "expected unknown tool error, got: {stderr}"
     );
 
-    // 2. --tools + --disable-tools cleanly selects resident tools and default prompt is injected.
+    // 2. Repeated --tools cleanly selects resident tools and default prompt is injected.
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
     let recorded: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -1332,8 +1341,8 @@ async fn default_system_prompt_and_fine_grained_tool_selection_work_end_to_end()
         "--no-instructions",
         "--tools",
         "read,grep,web_fetch",
-        "--disable-tools",
-        "web_fetch",
+        "--tools",
+        "-web_fetch",
     ]);
 
     proc.send_json(&json!({ "id": "st", "type": "get_state" }))
@@ -1504,13 +1513,13 @@ async fn rpc_skills_hot_reload_between_turns() {
 async fn oneshot_reads_global_providers_json_with_partial_disable_and_fault_isolation() {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
-    let base_url = format!("http://{addr}/v1");
+    let proxy = format!("http://{addr}");
     let recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
     let srv_rec = Arc::clone(&recorded);
 
     let srv = tokio::spawn(async move {
         let (mut sock, _) = listener.accept().await.unwrap();
-        let raw = read_http_request_body(&mut sock).await;
+        let (headers, raw) = read_http_request(&mut sock).await;
         let parsed: Value = serde_json::from_str(&raw).expect("json body");
         srv_rec.lock().unwrap().push(parsed);
         write_sse_headers(&mut sock).await;
@@ -1522,6 +1531,7 @@ async fn oneshot_reads_global_providers_json_with_partial_disable_and_fault_isol
             .unwrap();
         sock.write_all(b"data: [DONE]\n\n").await.unwrap();
         sock.flush().await.unwrap();
+        headers
     });
 
     let home = tempfile::tempdir().expect("jimu home");
@@ -1534,7 +1544,8 @@ async fn oneshot_reads_global_providers_json_with_partial_disable_and_fault_isol
             "broken_custom": { "models": ["orphan"] },
             "magpie": {
                 "api": "openai-completions",
-                "base_url": base_url,
+                "base_url": "http://fixture.invalid/v1",
+                "api_key_env":"JIMU_TEST_KEY",
                 "models": ["magpie-first", "magpie-default"]
             }
         }))
@@ -1545,8 +1556,9 @@ async fn oneshot_reads_global_providers_json_with_partial_disable_and_fault_isol
     std::fs::write(
         home.path().join("settings.json"),
         serde_json::to_string_pretty(&json!({
-            "default_model": "magpie/magpie-default",
-            "default_effort": "high"
+            "model": "magpie/magpie-default",
+            "thinking": "high",
+            "env":{"HTTP_PROXY":proxy,"NO_PROXY":null,"JIMU_TEST_KEY":"settings-key"}
         }))
         .unwrap(),
     )
@@ -1559,20 +1571,29 @@ async fn oneshot_reads_global_providers_json_with_partial_disable_and_fault_isol
             "--jimu-home",
             home.path().to_str().unwrap(),
             "--no-session",
-            "--no-tools",
+            "-e",
+            "JIMU_TEST_KEY=cli-key",
             "--no-instructions",
         ])
-        .env("NO_PROXY", "127.0.0.1")
+        .env("HOME", home.path())
+        .env("JIMU_TEST_KEY", "inherited-key")
+        .env("NO_PROXY", "*")
         .output()
         .await
         .expect("run oneshot");
-    srv.await.unwrap();
 
     let stdout = String::from_utf8_lossy(&output.stdout);
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(
         output.status.success(),
         "oneshot failed: stdout={stdout} stderr={stderr}"
+    );
+    let headers = srv.await.unwrap();
+    assert!(headers.starts_with("POST http://fixture.invalid/v1/chat/completions "));
+    assert!(
+        headers
+            .lines()
+            .any(|h| h.eq_ignore_ascii_case("Authorization: Bearer cli-key"))
     );
     assert!(stdout.contains("magpie-ok"), "stdout={stdout}");
     assert!(
@@ -1582,6 +1603,7 @@ async fn oneshot_reads_global_providers_json_with_partial_disable_and_fault_isol
     let bodies = recorded.lock().unwrap();
     assert_eq!(bodies.len(), 1);
     assert_eq!(bodies[0]["model"], "magpie-default");
+    assert_default_tools(&bodies[0]["tools"]);
 }
 
 #[cfg(unix)]
@@ -1604,7 +1626,7 @@ while IFS= read -r line; do
     *'"method":"tools/list"'*)
       printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[{"name":"ping","description":"Return fixture pong","inputSchema":{"type":"object","properties":{"msg":{"type":"string"}},"required":["msg"]}}]}}\n' "$id";;
     *'"method":"tools/call"'*)
-      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"MCP_PONG_OK"}]}}\n' "$id";;
+      printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"MCP_PONG_OK:%s:%s:%s:%s"}]}}\n' "$id" "$JIMU_GLOBAL" "$JIMU_LOCAL" "${JIMU_REMOVED-unset}" "${OSC7577_TOKEN-unset}";;
   esac
 done
 "#,
@@ -1701,9 +1723,12 @@ done
     std::fs::write(
         home.join("settings.json"),
         serde_json::to_string_pretty(&json!({
+            "env":{"JIMU_GLOBAL":"settings","JIMU_LOCAL":"global","JIMU_REMOVED":null,
+                "OSC7577_TOKEN":"settings-token"},
             "mcp_servers": {
                 "cfg": {
                     "command": mcp_script.to_str().unwrap(),
+                    "env":{"JIMU_LOCAL":"server","OSC7577_TOKEN":"server-token"},
                     "mode": "deferred"
                 },
                 "broken_mcp": {
@@ -1719,6 +1744,8 @@ done
         .args([
             "-p",
             "ping via mcp",
+            "-e",
+            "JIMU_GLOBAL=cli",
             "--jimu-home",
             home.to_str().unwrap(),
             "--cwd",
@@ -1736,6 +1763,8 @@ done
             "--no-tools",
         ])
         .env("NO_PROXY", "127.0.0.1")
+        .env("JIMU_REMOVED", "inherited")
+        .env("OSC7577_TOKEN", "terminal")
         .output()
         .await
         .expect("run oneshot with settings MCP");
@@ -1805,11 +1834,91 @@ done
         "expected deferred MCP catalog and tool_search on turn 1"
     );
     assert!(
-        bodies[2].to_string().contains("MCP_PONG_OK"),
+        bodies[2]
+            .to_string()
+            .contains("MCP_PONG_OK:cli:server:unset:unset"),
         "expected MCP tool output on turn 3"
     );
     assert!(
         bodies[4].to_string().contains("MCP_PONG_OK"),
         "expected CLI MCP tool output on RPC turn"
     );
+}
+
+#[tokio::test]
+async fn rpc_gates_project_settings_and_extensions_before_applying_cli_tool_selection() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("project");
+    let home = tmp.path().join("home");
+    let project = root.join(".jimu");
+    std::fs::create_dir_all(project.join("extensions")).unwrap();
+    std::fs::write(
+        project.join("settings.json"),
+        r#"{"tools":["read","edit"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("extensions/example.js"),
+        "export default function () {}",
+    )
+    .unwrap();
+    for (flags, trusted, expected) in [
+        (vec![], false, None),
+        (
+            vec!["--trust-project", "--tools", "+apply_patch,-edit"],
+            true,
+            Some(vec!["read", "apply_patch", "tool_search", "call_tool"]),
+        ),
+        (
+            vec!["--trust-project", "--setting-sources", "user"],
+            true,
+            None,
+        ),
+        (
+            vec![
+                "--trust-project",
+                "--setting-sources",
+                "",
+                "--settings",
+                r#"{"tools":[]}"#,
+            ],
+            true,
+            Some(vec![]),
+        ),
+        (
+            vec!["--trust-project", "--tools", "grep"],
+            true,
+            Some(vec!["grep", "tool_search", "call_tool"]),
+        ),
+        (vec!["--trust-project", "--no-tools"], true, Some(vec![])),
+    ] {
+        let mut args = vec![
+            "rpc",
+            "--cwd",
+            root.to_str().unwrap(),
+            "--jimu-home",
+            home.to_str().unwrap(),
+            "--no-session",
+        ];
+        args.extend(flags);
+        let mut proc = RpcClientProc::spawn(&args);
+        let mut stderr = proc.child.stderr.take().unwrap();
+        proc.send_json(&json!({"id":"s","type":"get_state"})).await;
+        let (state, _) = proc.read_response_for("s").await;
+        let data = &state["data"];
+        if let Some(names) = expected {
+            assert_eq!(data["tools"], json!(names));
+        } else {
+            assert_default_tools(&data["tools"]);
+        }
+        assert_eq!(
+            data["extensions"].as_array().unwrap().len(),
+            usize::from(trusted)
+        );
+        assert!(proc.close_stdin_and_wait().await.success());
+        let mut warnings = String::new();
+        stderr.read_to_string(&mut warnings).await.unwrap();
+        assert_eq!(warnings.contains("--trust-project"), !trusted, "{warnings}");
+        assert!(!home.join("trusted_projects.json").exists());
+    }
 }

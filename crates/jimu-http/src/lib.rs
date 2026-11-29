@@ -19,6 +19,39 @@ const TRUNCATED_SUFFIX: &str = "...[truncated]";
 const MANUAL_REDIRECT_HEADER: &str = "x-no-redirect";
 const RESOLVE_ADDRS_HEADER: &str = "x-resolve-addrs";
 
+/// An explicit proxy policy. Empty fields disable automatic system and environment proxies.
+#[derive(Clone, Default)]
+pub struct ProxyConfig {
+    pub http_proxy: Option<String>,
+    pub https_proxy: Option<String>,
+    pub all_proxy: Option<String>,
+    pub no_proxy: Option<String>,
+}
+
+impl ProxyConfig {
+    fn apply(
+        &self,
+        mut builder: reqwest::ClientBuilder,
+    ) -> Result<reqwest::ClientBuilder, reqwest::Error> {
+        builder = builder.no_proxy();
+        let exclusions = self
+            .no_proxy
+            .as_deref()
+            .and_then(reqwest::NoProxy::from_string);
+        for proxy in [
+            self.http_proxy.as_ref().map(reqwest::Proxy::http),
+            self.https_proxy.as_ref().map(reqwest::Proxy::https),
+            self.all_proxy.as_ref().map(reqwest::Proxy::all),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            builder = builder.proxy(proxy?.no_proxy(exclusions.clone()));
+        }
+        Ok(builder)
+    }
+}
+
 fn has_proxy_env() -> bool {
     [
         "HTTP_PROXY",
@@ -29,7 +62,7 @@ fn has_proxy_env() -> bool {
         "all_proxy",
     ]
     .iter()
-    .any(|name| std::env::var_os(name).is_some_and(|value| !value.is_empty()))
+    .any(|key| std::env::var_os(key).is_some_and(|val| !val.is_empty()))
 }
 
 fn parse_resolve_addrs(headers: &[(String, String)]) -> Vec<SocketAddr> {
@@ -66,23 +99,6 @@ fn domain_host_for_pinning(url: &str) -> Option<String> {
     Some(host.to_string())
 }
 
-fn build_pinned_client(
-    host: &str,
-    addrs: &[SocketAddr],
-) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .redirect(reqwest::redirect::Policy::none())
-        .resolve_to_addrs(host, addrs)
-        .build()
-        .or_else(|_| {
-            reqwest::Client::builder()
-                .tls_built_in_native_certs(false)
-                .redirect(reqwest::redirect::Policy::none())
-                .resolve_to_addrs(host, addrs)
-                .build()
-        })
-}
-
 fn decode_capped_utf8(bytes: &[u8]) -> String {
     match std::str::from_utf8(bytes) {
         Ok(s) => s.to_string(),
@@ -94,9 +110,10 @@ fn decode_capped_utf8(bytes: &[u8]) -> String {
 }
 
 /// Native HTTP streaming transport backed by `reqwest` + `rustls` with no disk cache.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
+    proxy: Option<ProxyConfig>,
     manual: Option<Arc<OnceLock<Result<reqwest::Client, String>>>>,
 }
 
@@ -104,6 +121,14 @@ impl ReqwestTransport {
     /// Use native and public WebPKI roots, system proxies, and same-origin redirects.
     /// Requests carrying `x-no-redirect` receive the redirect response directly.
     pub fn new() -> Result<Self, reqwest::Error> {
+        Self::build(None)
+    }
+
+    pub fn with_proxy_config(proxy: ProxyConfig) -> Result<Self, reqwest::Error> {
+        Self::build(Some(proxy))
+    }
+
+    fn build(proxy: Option<ProxyConfig>) -> Result<Self, reqwest::Error> {
         let policy = || {
             reqwest::redirect::Policy::custom(|attempt| {
                 if attempt.previous().len() >= 10 {
@@ -122,9 +147,12 @@ impl ReqwestTransport {
                 attempt.follow()
             })
         };
-        let client = build_client(policy)?;
+        let client = build_client(proxy.as_ref(), || {
+            reqwest::Client::builder().redirect(policy())
+        })?;
         Ok(Self {
             client,
+            proxy,
             manual: Some(Arc::new(OnceLock::new())),
         })
     }
@@ -134,6 +162,7 @@ impl ReqwestTransport {
     pub fn from_client(client: reqwest::Client) -> Self {
         Self {
             client,
+            proxy: None,
             manual: None,
         }
     }
@@ -143,18 +172,23 @@ impl ReqwestTransport {
     }
 }
 
+impl std::fmt::Debug for ReqwestTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ReqwestTransport").finish_non_exhaustive()
+    }
+}
+
 fn build_client(
-    policy: impl Fn() -> reqwest::redirect::Policy,
+    proxy: Option<&ProxyConfig>,
+    builder: impl Fn() -> reqwest::ClientBuilder,
 ) -> Result<reqwest::Client, reqwest::Error> {
-    reqwest::Client::builder()
-        .redirect(policy())
+    let configured = || match proxy {
+        Some(config) => config.apply(builder()),
+        None => Ok(builder()),
+    };
+    configured()?
         .build()
-        .or_else(|_| {
-            reqwest::Client::builder()
-                .tls_built_in_native_certs(false)
-                .redirect(policy())
-                .build()
-        })
+        .or_else(|_| configured()?.tls_built_in_native_certs(false).build())
 }
 
 struct CancellableByteStream {
@@ -216,25 +250,34 @@ impl HttpTransport for ReqwestTransport {
                 .iter()
                 .any(|(name, _)| name.eq_ignore_ascii_case(MANUAL_REDIRECT_HEADER));
             let resolve_addrs = parse_resolve_addrs(&request.headers);
-            let pinned_client = if !resolve_addrs.is_empty() && !has_proxy_env() {
-                if let Some(host) = domain_host_for_pinning(&request.url) {
-                    Some(
-                        build_pinned_client(&host, &resolve_addrs)
+            let pinned_client =
+                if !resolve_addrs.is_empty() && (self.proxy.is_some() || !has_proxy_env()) {
+                    if let Some(host) = domain_host_for_pinning(&request.url) {
+                        Some(
+                            build_client(self.proxy.as_ref(), || {
+                                reqwest::Client::builder()
+                                    .redirect(reqwest::redirect::Policy::none())
+                                    .resolve_to_addrs(&host, &resolve_addrs)
+                            })
                             .map_err(|e| TransportError::Network(e.to_string()))?,
-                    )
+                        )
+                    } else {
+                        None
+                    }
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
             let client = if let Some(pinned) = pinned_client.as_ref() {
                 pinned
             } else {
                 match (&self.manual, manual) {
                     (Some(client), true) => client
                         .get_or_init(|| {
-                            build_client(reqwest::redirect::Policy::none).map_err(|e| e.to_string())
+                            build_client(self.proxy.as_ref(), || {
+                                reqwest::Client::builder()
+                                    .redirect(reqwest::redirect::Policy::none())
+                            })
+                            .map_err(|e| e.to_string())
                         })
                         .as_ref()
                         .map_err(|e| TransportError::Network(e.clone()))?,

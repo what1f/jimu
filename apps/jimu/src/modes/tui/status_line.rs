@@ -5,7 +5,7 @@
 //! timeout/output bounds, and Unix process-group isolation so timed-out or dropped commands never
 //! leak orphan processes.
 
-use crate::settings::StatusLineConfig;
+use crate::config::StatusLineConfig;
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -148,6 +148,7 @@ impl StatusLineRunner {
     /// changes so the TUI can schedule a redraw.
     pub fn spawn(
         config: StatusLineConfig,
+        env: crate::core::env::ResolvedEnv,
         cwd: PathBuf,
         on_update: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
@@ -198,7 +199,7 @@ impl StatusLineRunner {
                                         if let Some(prev) = last_snapshot.clone() {
                                             let fp = prev.fingerprint();
                                             execute_and_cache(
-                                                &config.command,
+                                                &config.command, &env,
                                                 &cwd,
                                                 &prev,
                                                 timeout_ms,
@@ -235,6 +236,7 @@ impl StatusLineRunner {
 
                 execute_and_cache(
                     &config.command,
+                    &env,
                     &cwd,
                     &snap,
                     timeout_ms,
@@ -300,6 +302,7 @@ fn take_pending(
 
 async fn execute_and_cache(
     command: &str,
+    env: &crate::core::env::ResolvedEnv,
     cwd: &Path,
     snapshot: &StatusLineSnapshot,
     timeout_ms: u64,
@@ -307,7 +310,7 @@ async fn execute_and_cache(
     on_update: &Arc<dyn Fn() + Send + Sync>,
 ) {
     let payload = snapshot.to_json();
-    if let Ok(lines) = run_command_once(command, cwd, &payload, timeout_ms).await {
+    if let Ok(lines) = run_command_once(command, env, cwd, &payload, timeout_ms).await {
         let is_blank = lines
             .iter()
             .all(|line| line.spans.iter().all(|s| s.content.trim().is_empty()));
@@ -371,6 +374,7 @@ impl Drop for ProcessGroupGuard {
 /// timeout, and process-group cleanup on timeout or cancellation.
 pub async fn run_command_once(
     command: &str,
+    env: &crate::core::env::ResolvedEnv,
     cwd: &Path,
     input_json: &Value,
     timeout_ms: u64,
@@ -393,7 +397,12 @@ pub async fn run_command_once(
         }
     };
 
-    cmd.current_dir(cwd)
+    cmd.envs(env.values());
+    for key in env.removed() {
+        cmd.env_remove(key);
+    }
+    cmd.env_remove("OSC7577_TOKEN")
+        .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

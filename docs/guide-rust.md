@@ -30,6 +30,8 @@ jimu-kit = { path = "../jimu/crates/jimu-kit" }
 jimu-tools = { path = "../jimu/crates/jimu-tools", default-features = false, features = ["fs", "patch", "search", "shell", "monitor", "sleep", "web-fetch"] }
 ```
 
+`ReqwestTransport::new()` 使用默认代理发现。要指定代理，调用 `ReqwestTransport::with_proxy_config(proxy)`。参数 `jimu_http::ProxyConfig` 有四个可选字符串字段：`http_proxy`、`https_proxy`、`all_proxy`、`no_proxy`。传入 `ProxyConfig::default()` 会关闭该传输的自动代理。
+
 创建带持久化、内置工具与流式输出的会话：
 
 ```rust

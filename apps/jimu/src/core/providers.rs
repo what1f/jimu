@@ -111,6 +111,8 @@ pub fn preset(id: &str) -> Option<&'static ProviderPreset> {
 
 #[derive(Clone)]
 pub struct ProviderStoreConfig {
+    pub env: crate::core::env::ResolvedEnv,
+    pub settings_model: Option<String>,
     pub jimu_home: PathBuf,
     pub provider: Option<String>,
     pub model: Option<String>,
@@ -120,22 +122,6 @@ pub struct ProviderStoreConfig {
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
     pub provider_override: bool,
-}
-
-impl From<&crate::acp::AcpConfig> for ProviderStoreConfig {
-    fn from(cfg: &crate::acp::AcpConfig) -> Self {
-        Self {
-            jimu_home: cfg.jimu_home.clone(),
-            provider: cfg.provider.clone(),
-            model: cfg.model.clone(),
-            api: cfg.api.clone(),
-            base_url: cfg.base_url.clone(),
-            api_key_env: cfg.api_key_env.clone(),
-            context_window: cfg.context_window,
-            max_output_tokens: cfg.max_output_tokens,
-            provider_override: cfg.provider_override.is_some(),
-        }
-    }
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
@@ -279,10 +265,12 @@ fn lock_credentials(home: &Path) -> std::io::Result<File> {
     Ok(lock)
 }
 
-fn codex_fallback() -> Option<CodexCredentials> {
-    let home = std::env::var_os("CODEX_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::home_dir().map(|home| home.join(".codex")))?;
+fn codex_fallback(env: &crate::core::env::ResolvedEnv) -> Option<CodexCredentials> {
+    let home = env.get("CODEX_HOME").map(PathBuf::from).or_else(|| {
+        env.get("HOME")
+            .or_else(|| env.get("USERPROFILE"))
+            .map(|home| Path::new(home).join(".codex"))
+    })?;
     let value: Value = read_optional(&home.join("auth.json")).ok()??;
     serde_json::from_value::<CodexCredentials>(value.get("tokens").unwrap_or(&value).clone())
         .ok()?
@@ -290,14 +278,17 @@ fn codex_fallback() -> Option<CodexCredentials> {
         .ok()
 }
 
-pub(crate) fn usable_codex(secrets: &Secrets) -> Option<CodexCredentials> {
+pub(crate) fn usable_codex(
+    secrets: &Secrets,
+    env: &crate::core::env::ResolvedEnv,
+) -> Option<CodexCredentials> {
     if let Some(creds) = &secrets.codex {
         return (!creds.access_token.is_empty()
             && (!creds.is_expiring_within(now_ms(), 0) || creds.refresh_token.is_some()))
         .then(|| creds.clone());
     }
     (!secrets.codex_signed_out)
-        .then(codex_fallback)
+        .then(|| codex_fallback(env))
         .flatten()
         .filter(|creds| !creds.access_token.is_empty() && !creds.is_expiring_within(now_ms(), 0))
 }
@@ -348,12 +339,6 @@ pub fn model_key(model: &Model) -> String {
     format!("{}/{}", model.provider, model.id)
 }
 
-fn env_value(name: &str) -> Option<String> {
-    std::env::var(name)
-        .ok()
-        .filter(|value| !value.trim().is_empty())
-}
-
 fn dynamic_env_name(provider: &str) -> String {
     format!(
         "{}_API_KEY",
@@ -372,18 +357,27 @@ fn dynamic_env_name(provider: &str) -> String {
 
 pub struct ProviderStore {
     config: ProviderStoreConfig,
-    refresh: Mutex<()>,
-    catalog_refresh: Mutex<()>,
-    redactions: std::sync::RwLock<Vec<String>>,
+    refresh: Arc<Mutex<()>>,
+    catalog_refresh: Arc<Mutex<()>>,
+    redactions: Arc<std::sync::RwLock<Vec<String>>>,
 }
 
 impl ProviderStore {
     pub fn new(config: ProviderStoreConfig) -> Self {
         Self {
             config,
-            refresh: Mutex::new(()),
-            catalog_refresh: Mutex::new(()),
-            redactions: std::sync::RwLock::default(),
+            refresh: Default::default(),
+            catalog_refresh: Default::default(),
+            redactions: Default::default(),
+        }
+    }
+
+    pub(crate) fn with_config(&self, config: ProviderStoreConfig) -> Self {
+        Self {
+            config,
+            refresh: self.refresh.clone(),
+            catalog_refresh: self.catalog_refresh.clone(),
+            redactions: self.redactions.clone(),
         }
     }
 
@@ -534,7 +528,14 @@ impl ProviderStore {
     }
 
     fn cli_provider(&self) -> Option<&str> {
-        self.config.provider.as_deref()
+        self.config.provider.as_deref().or_else(|| {
+            self.config
+                .model
+                .as_deref()
+                .or(self.config.settings_model.as_deref())?
+                .split_once('/')
+                .map(|(provider, _)| provider)
+        })
     }
 
     fn cli_matches_provider(&self, id: &str) -> bool {
@@ -563,6 +564,13 @@ impl ProviderStore {
     }
 
     fn env_candidate(&self, id: &str, routes: &BTreeMap<String, ResolvedRoute>) -> Option<String> {
+        let env_value = |name: &str| {
+            self.config
+                .env
+                .get(name)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned)
+        };
         if self.cli_matches_provider(id)
             && let Some(name) = &self.config.api_key_env
         {
@@ -620,7 +628,7 @@ impl ProviderStore {
             }
         }
         self.env_key(id, routes).is_some()
-            || (id == "openai-codex" && usable_codex(secrets).is_some())
+            || (id == "openai-codex" && usable_codex(secrets, &self.config.env).is_some())
     }
 
     pub fn authenticated_for(&self, model: &Model) -> bool {
@@ -641,7 +649,7 @@ impl ProviderStore {
             && self.env_candidate(&resolved.provider, &routes).is_some())
             || (resolved.provider == "openai-codex"
                 && same_origin(&resolved.base_url, oauth::CODEX_DEFAULT_BASE_URL)
-                && usable_codex(&self.secrets()).is_some())
+                && usable_codex(&self.secrets(), &self.config.env).is_some())
     }
 
     pub fn redact(&self, value: &mut Value) {
@@ -658,7 +666,7 @@ impl ProviderStore {
             .iter()
             .filter_map(|id| self.env_key(id, routes))
             .collect();
-        if let Some(creds) = usable_codex(secrets) {
+        if let Some(creds) = usable_codex(secrets, &self.config.env) {
             values.push(creds.access_token);
             values.extend(creds.refresh_token);
             values.extend(creds.id_token);
@@ -692,7 +700,7 @@ impl ProviderStore {
     ///
     /// Returns `None` when neither CLI `-m` nor any enabled provider in `providers.json` declares a
     /// model (no hardcoded legacy model fallback).
-    pub fn default_model(&self) -> Option<Model> {
+    pub fn startup_model(&self) -> Option<Model> {
         let routes = self.routes();
         let secrets = self.secrets();
 
@@ -730,6 +738,17 @@ impl ProviderStore {
         }
 
         if let Some(provider) = self.config.provider.as_deref() {
+            if let Some((p, id)) = self
+                .config
+                .settings_model
+                .as_deref()
+                .and_then(|k| k.split_once('/'))
+                && provider == p
+                && !id.is_empty()
+                && !routes.get(p).is_some_and(|r| r.disabled)
+            {
+                return Some(self.build_model(p, id, preset(p), routes.get(p)));
+            }
             let route = routes.get(provider).filter(|r| !r.disabled)?;
             let first = route.models.first()?;
             return Some(self.build_model(provider, first.id(), preset(provider), Some(route)));
@@ -738,8 +757,7 @@ impl ProviderStore {
         // No CLI model/provider: honor saved user default in `~/.jimu/settings.json` when still
         // valid and enabled, otherwise fall back to the first enabled provider with configured
         // models (preferring one with active credentials).
-        let settings = crate::settings::UserSettings::load(&self.config.jimu_home);
-        if let Some(saved_key) = settings.default_model.as_deref()
+        if let Some(saved_key) = self.config.settings_model.as_deref()
             && let Some(model) = self.select_model_in_routes(&routes, saved_key, None)
             && !routes
                 .get(&model.provider)
@@ -822,7 +840,7 @@ impl ProviderStore {
     pub fn models(&self) -> Vec<Model> {
         let routes = self.routes();
         let mut models = self.models_from_routes(&routes);
-        if let Some(default) = self.default_model()
+        if let Some(default) = self.startup_model()
             && !default.id.is_empty()
             && !routes
                 .get(&default.provider)
@@ -1065,7 +1083,7 @@ impl ProviderStore {
         // Only Jimu's own persisted Codex login may be refreshed; external ~/.codex/auth.json
         // tokens are used read-only while unexpired so we never rotate/clobber external CLI state.
         if secrets.codex.is_none() {
-            return usable_codex(&secrets).map(|creds| creds.access_token);
+            return usable_codex(&secrets, &self.config.env).map(|creds| creds.access_token);
         }
         let _refresh = tokio::select! {
             guard = self.refresh.lock() => guard,
@@ -1082,7 +1100,7 @@ impl ProviderStore {
             !creds.access_token.is_empty()
                 && (!creds.is_expiring_within(now_ms(), 0) || creds.refresh_token.is_some())
         }) else {
-            return usable_codex(&current).map(|creds| creds.access_token);
+            return usable_codex(&current, &self.config.env).map(|creds| creds.access_token);
         };
         if !creds.is_expiring_within(now_ms(), 60_000) || creds.refresh_token.is_none() {
             self.remember_secrets(&routes, &current);
@@ -1344,7 +1362,7 @@ fn redact_value(value: &mut Value, secrets: &[String], freeform: bool) {
     }
 }
 
-pub async fn login(home: &Path) -> Result<(), String> {
+pub async fn login(home: &Path, http: &ReqwestTransport) -> Result<(), String> {
     let auth = oauth::start_codex_authorization(None).map_err(|_| "Could not start sign-in.")?;
     let listener = TcpListener::bind(("127.0.0.1", 1455)).await.ok();
     eprintln!("Open this link to sign in with ChatGPT:\n{}", auth.url);
@@ -1367,10 +1385,10 @@ pub async fn login(home: &Path) -> Result<(), String> {
     })
     .await
     .map_err(|_| "Sign-in timed out.")?;
-    let http = ReqwestTransport::new().map_err(|_| "Could not start sign-in.")?;
+
     let exchange = tokio::time::timeout(
         Duration::from_secs(30),
-        oauth::exchange_codex_code(&http, &auth, input.trim(), CancelToken::new()),
+        oauth::exchange_codex_code(http, &auth, input.trim(), CancelToken::new()),
     )
     .await;
     let result = match exchange {

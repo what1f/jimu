@@ -23,6 +23,17 @@ jimu --no-session
 jimu -C /path/to/project
 ```
 
+## Startup settings
+
+Jimu reads user, project, and local settings, then each `--settings <file|json>` in order. CLI flags apply last.
+
+```bash
+jimu --setting-sources user --settings ./profiles/review.json --tools read,find,grep
+jimu --settings '{"tools":["+apply_patch"]}' -e BUILD_PROFILE=debug
+```
+
+Use `--trust-project` to load project and local settings and project extensions for this run. The TUI can also remember your choice. See [Customizing Jimu](customization.md) for the settings schema and merge rules.
+
 ## Non-Interactive (One-Shot) Mode
 
 Use `-p` / `--print` to run a single prompt and exit—ideal for scripts, pipelines, and quick questions:
@@ -65,7 +76,7 @@ jimu -p -c "Now write a commit message for those changes"
 ## Layout & Bottom Status Bar
 
 - By default, Jimu hides the top header bar to keep the transcript uncluttered and renders a compact single-line status bar at the bottom (model, effort, fast mode, directory & Git branch, context usage, permission mode, and active spinner).
-- To re-enable the 1-row top header bar, set `"show_header": true` in `~/.jimu/settings.json`.
+- To re-enable the 1-row top header bar, set `{"tui":{"show_header":true}}` in `~/.jimu/settings.json`.
 - To replace the bottom status bar with your own shell script or JS UI mod, see `customization.md`.
 
 ## Slash Commands

@@ -37,6 +37,8 @@ export ANTHROPIC_API_KEY="sk-ant-..."
 jimu --provider anthropic -m claude-sonnet-4-6
 ```
 
+API keys use the session environment. Settings in `env` override inherited variables. Use `null` to remove a variable and `-e KEY=VALUE` for a one-run override. Model requests honor `HTTP_PROXY`, `HTTPS_PROXY`, `ALL_PROXY`, and `NO_PROXY` from these settings.
+
 If your key lives in a custom environment variable, pass `--api-key-env` (or set `api_key_env` in `providers.json`).
 
 ## 3. Selecting Model, Thinking, and Fast Mode
@@ -53,9 +55,9 @@ Inside an interactive TUI session:
 - Switch thinking level: `/effort` or `Alt+T`
 - Toggle fast mode: `/fast` (or `/fast on` / `/fast off`)
 
-Switching model, effort, permission mode, theme, or fast mode in TUI automatically saves your defaults to `~/.jimu/settings.json`, which are reused on the next launch (overridden by explicit CLI flags or resumed session state).
+The TUI saves each changed preference (`model`, `thinking`, `permission_mode`, `tui.theme`, or `fast`) to the user settings file. Higher settings layers and CLI flags can override it on startup. Resumed sessions can also restore saved model state.
 
-Supported `--thinking` levels: `off`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
+Supported `--thinking` levels: `off`, `none`, `minimal`, `low`, `medium`, `high`, `xhigh`, `max`.
 
 ## 4. Global Provider & Model Config (`~/.jimu/providers.json`)
 

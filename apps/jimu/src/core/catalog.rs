@@ -45,7 +45,7 @@ impl ProviderStore {
         if !same_origin(base, oauth::CODEX_DEFAULT_BASE_URL) {
             return None;
         }
-        let credentials = usable_codex(&self.secrets())?;
+        let credentials = usable_codex(&self.secrets(), &self.config.env)?;
         let account = credentials
             .account_id
             .clone()

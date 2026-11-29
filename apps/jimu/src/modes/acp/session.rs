@@ -8,20 +8,17 @@ use crate::{
         tools_bridge::Bridge,
         turn::{Compaction, ModelStream, TurnSlot},
     },
-    host::{
-        BuiltWorkspaceTools, HostConfig, SessionFileLock, SessionLockError,
-        attach_extensions_to_config, build_instruction_discovery, build_skill_discovery,
-        build_workspace_tools, load_js_extensions, make_background_callback, resolve_system_prompt,
-        restore_branch_model, restore_branch_preferences, set_model_atomic,
-        should_enable_deferred_gateway,
-    },
     mcp::{McpConnectError, McpHub, McpServerConfig, sanitize_mcp_prefix},
+    session::{
+        BuiltWorkspaceTools, SessionFileLock, SessionLockError, restore_branch_model,
+        restore_branch_preferences, set_model_atomic,
+    },
 };
 use jimu_agent::AgentMiddleware;
 use jimu_ai::{ApiKind, CancelToken, Model, ThinkingLevel};
 #[cfg(not(target_os = "ios"))]
 use jimu_kit::SkillWatcher;
-use jimu_kit::{KitSession, KitSessionConfig, KitToolSpec, SkillCatalog};
+use jimu_kit::{KitSession, SkillCatalog};
 use jimu_session::{
     CURRENT_SESSION_VERSION, JsonlSessionStore, MemorySessionStore, SessionEntry, SessionHeader,
     SessionModelMetadata, SessionStore,
@@ -112,7 +109,7 @@ impl Metadata {
         cwd: PathBuf,
         additional_directories: Vec<PathBuf>,
     ) -> Self {
-        let model = server.auth.default_model();
+        let model = server.auth.startup_model();
         let mut thinking_level = server.config.thinking;
         if let Some(allowed) = server.auth.thinking_levels(&model.provider, &model.id)
             && !allowed.contains(&thinking_level)
@@ -490,7 +487,7 @@ impl Sessions {
                 }
                 let active_branch = branch(entries);
                 let prefs = restore_branch_preferences(Some(&header), &active_branch, auth.store());
-                let resolved = prefs.model.unwrap_or_else(|| auth.default_model());
+                let resolved = prefs.model.unwrap_or_else(|| auth.startup_model());
                 let (thinking_level, fast) =
                     prefs.thinking.unwrap_or((default_thinking, default_fast));
                 let mut title = None;
@@ -783,7 +780,56 @@ pub(crate) type SteeringOrder = (
     tokio::sync::oneshot::Sender<()>,
 );
 
+/// Convert an ACP `McpServer` descriptor into the shared [`McpServerConfig`].
+fn mcp_descriptor(
+    descriptor: &acp::McpServer,
+) -> std::result::Result<(String, McpServerConfig), &'static str> {
+    match descriptor {
+        acp::McpServer::Stdio(spec) => {
+            if !spec.command.is_absolute() {
+                return Err("MCP stdio command path must be absolute.");
+            }
+            let command = spec
+                .command
+                .to_str()
+                .ok_or("Invalid MCP command path.")?
+                .to_owned();
+            let env = spec
+                .env
+                .iter()
+                .map(|item| (item.name.clone(), item.value.clone()))
+                .collect();
+            Ok((
+                spec.name.clone(),
+                McpServerConfig {
+                    command: Some(command),
+                    args: spec.args.clone(),
+                    env,
+                    ..McpServerConfig::default()
+                },
+            ))
+        }
+        acp::McpServer::Http(spec) => {
+            let headers = spec
+                .headers
+                .iter()
+                .map(|header| (header.name.clone(), header.value.clone()))
+                .collect();
+            Ok((
+                spec.name.clone(),
+                McpServerConfig {
+                    url: Some(spec.url.clone()),
+                    headers,
+                    ..McpServerConfig::default()
+                },
+            ))
+        }
+        _ => Err("Unsupported MCP transport."),
+    }
+}
+
 pub(crate) struct Session {
+    pub(crate) workspace: Arc<AcpServer>,
     pub(crate) record: Arc<Record>,
     pub(crate) kit: KitSession,
     pub(crate) bridge: Arc<Bridge>,
@@ -804,6 +850,7 @@ impl Session {
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn open(
         connection: &Connection,
+        workspace: Arc<AcpServer>,
         capabilities: acp::ClientCapabilities,
         record: Arc<Record>,
         meta: &Metadata,
@@ -812,27 +859,23 @@ impl Session {
         explicit: ExplicitOptions,
         cancel: &CancelToken,
     ) -> Result<Self> {
-        let server = &connection.server;
+        let server = &workspace;
         let cfg = &server.config;
-        let host_cfg = HostConfig::from(cfg);
 
         // Convert and pre-check ACP-supplied MCP servers for uniqueness before session creation.
         let mut acp_mcp_servers = Vec::with_capacity(mcp_config.len());
         let mut acp_prefixes = HashSet::new();
         for descriptor in &mcp_config {
-            let (name, spec) = McpServerConfig::from_acp(descriptor).map_err(invalid)?;
+            let (name, spec) = mcp_descriptor(descriptor).map_err(invalid)?;
             let prefix = sanitize_mcp_prefix(&name);
             if prefix.is_empty() || !acp_prefixes.insert(prefix) {
                 return Err(invalid("MCP server names must be unique."));
             }
             acp_mcp_servers.push((name, spec));
         }
-        let (mcp_entries, mcp_settings_warnings) = host_cfg
+        let mcp_entries = cfg
             .resolve_mcp_entries(&acp_mcp_servers)
             .map_err(|err| invalid(&err))?;
-        for warning in mcp_settings_warnings {
-            eprintln!("warning: {warning}");
-        }
         let has_mcp = !mcp_entries.is_empty();
 
         let web_fetch = cfg.tools.is_enabled("web_fetch").then(|| {
@@ -842,10 +885,8 @@ impl Session {
             ))
         });
         let bridge = Arc::new(Bridge::new(
-            meta.session_id.clone().into(),
-            meta.cwd.clone(),
-            &meta.additional_directories,
-            meta.mode,
+            meta,
+            cfg.env.clone(),
             capabilities,
             connection.peer.clone(),
             web_fetch.clone(),
@@ -890,80 +931,11 @@ impl Session {
         };
         let requested_model = model.clone();
 
-        let mut opts = KitSessionConfig::new(model);
+        let mut opts = cfg.session_options(model);
         opts.store = Some(record.store.clone());
-        opts.cwd = Some(meta.cwd.to_string_lossy().into_owned());
         opts.thinking_level = meta.thinking_level;
         opts.fast = meta.fast;
-        opts.enable_codemode = cfg.enable_codemode;
-        opts.steering_mode = jimu_agent::QueueMode::All;
-        opts.skill_discovery = build_skill_discovery(
-            &meta.cwd,
-            &cfg.jimu_home,
-            cfg.skill_walk_boundary,
-            &cfg.skill_dirs,
-            &meta.additional_directories,
-        );
-        opts.instruction_discovery = build_instruction_discovery(
-            cfg.instruction_discovery.as_ref(),
-            &meta.cwd,
-            &cfg.jimu_home,
-            &meta.additional_directories,
-        );
-        opts.compaction.compaction_reserve_tokens = cfg.compact_tokens;
         opts.compaction_strategy = Some(compaction.clone());
-
-        let bg_sender: Arc<std::sync::OnceLock<jimu_kit::BackgroundEventSender>> =
-            Arc::new(std::sync::OnceLock::new());
-        let bg_slot = Arc::clone(&bg_sender);
-        let bg_callback = make_background_callback(move || bg_slot.get().cloned());
-
-        let built_tools = build_workspace_tools(
-            &meta.cwd,
-            &server.transport,
-            &cfg.tools,
-            cfg.tools.is_explicit_allow(),
-            Some(bg_callback),
-            web_fetch,
-        );
-        opts.tools.extend(
-            built_tools
-                .tools
-                .iter()
-                .cloned()
-                .map(|tool| KitToolSpec::resident(bridge.wrap(tool))),
-        );
-
-        let existing_names: HashSet<String> = opts
-            .tools
-            .iter()
-            .map(|spec| spec.tool.definition().name)
-            .collect();
-        let extension_paths = host_cfg.resolve_extension_paths(&meta.cwd);
-        let has_extension_tools = if let Some(loaded) =
-            load_js_extensions(&extension_paths, &existing_names).map_err(|err| failed(&err))?
-        {
-            attach_extensions_to_config(&mut opts, &loaded).map_err(|err| failed(&err))?;
-            !loaded.tools.is_empty()
-        } else {
-            false
-        };
-
-        opts.enable_deferred_gateway = should_enable_deferred_gateway(
-            &cfg.tools,
-            cfg.enable_codemode,
-            has_extension_tools,
-            has_mcp,
-        );
-        let has_tools = !opts.tools.is_empty() || cfg.enable_codemode || has_mcp;
-        let base_system_prompt = resolve_system_prompt(
-            cfg.system_prompt.as_deref(),
-            &meta.cwd,
-            &cfg.jimu_home,
-            &cfg.tools,
-            has_tools,
-        );
-        opts.system_prompt = base_system_prompt.clone();
         opts.middlewares
             .push(bridge.clone() as Arc<dyn AgentMiddleware>);
         let model_stream = Arc::new(ModelStream::new(
@@ -972,8 +944,26 @@ impl Session {
             turn.clone(),
             compaction.clone(),
         ));
-        let kit = KitSession::new(model_stream, opts)
-            .map_err(|_| failed("Could not open the session."))?;
+        let (_, extensions) = cfg.load_extensions().map_err(|e| failed(&e))?;
+        let opened = cfg
+            .open_session(
+                model_stream,
+                opts,
+                crate::session::SessionResources {
+                    cwd: &meta.cwd,
+                    transport: &server.transport,
+                    additional_directories: &meta.additional_directories,
+                    wrap_tool: Some(&|tool| bridge.wrap(tool)),
+                    web_fetch,
+                    extensions: extensions.as_ref(),
+                    extension_middleware: None,
+                    has_mcp,
+                },
+            )
+            .map_err(|e| failed(&e))?;
+        let kit = opened.session;
+        let built_tools = opened.built_tools;
+        let base_system_prompt = opened.system_prompt;
         bridge.update_skills(kit.skills());
         #[cfg(not(target_os = "ios"))]
         let skill_watcher = {
@@ -984,9 +974,9 @@ impl Session {
             })
             .ok()
         };
-        let _ = bg_sender.set(kit.background_sender());
 
         let mut session = Self {
+            workspace: workspace.clone(),
             record,
             kit,
             bridge,
@@ -1019,6 +1009,7 @@ impl Session {
         let setup = async {
             let (hub, connect_warnings) = McpHub::connect(
                 mcp_entries,
+                &cfg.env,
                 &session.bridge.cwd,
                 server.transport.clone(),
                 combined_cancel.clone(),

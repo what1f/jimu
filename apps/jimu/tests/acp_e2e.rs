@@ -1,3 +1,4 @@
+mod config_fixture;
 use agent_client_protocol::{
     AcpAgent, AcpAgentConfig, Agent, Client,
     schema::ProtocolVersion,
@@ -8,90 +9,11 @@ use std::{
     path::Path,
     sync::{Arc, Mutex},
 };
-use tokio::{
-    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
-    net::TcpListener,
-    task::JoinHandle,
-};
-
-fn tool(id: &str, name: &str, args: Value) -> Vec<Value> {
-    vec![json!({"tool_calls":[{"index":0,"id":id,"type":"function",
-        "function":{"name":name,"arguments":args.to_string()}}]})]
-}
-fn text(text: &str) -> Vec<Value> {
-    vec![json!({"content":text})]
-}
-
-struct ModelFixture {
-    url: String,
-    requests: Arc<Mutex<Vec<Value>>>,
-    server: JoinHandle<()>,
-}
+#[path = "config_fixture/model.rs"]
+mod model_fixture;
+use model_fixture::{ModelFixture, text, tool};
 
 impl ModelFixture {
-    async fn start(replies: Vec<Vec<Value>>) -> Self {
-        let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
-        let url = format!("http://{}/v1", listener.local_addr().unwrap());
-        let requests = Arc::new(Mutex::new(Vec::new()));
-        let log = requests.clone();
-        let server = tokio::spawn(async move {
-            for deltas in replies {
-                let (mut stream, _) = listener.accept().await.unwrap();
-                let mut reader = BufReader::new(&mut stream);
-                let mut line = String::new();
-                assert!(reader.read_line(&mut line).await.unwrap() > 0);
-                let get = line.starts_with("GET ");
-                let mut length = None;
-                loop {
-                    let mut line = String::new();
-                    assert!(reader.read_line(&mut line).await.unwrap() > 0);
-                    if line == "\r\n" {
-                        break;
-                    }
-                    if let Some((header, value)) = line.split_once(':')
-                        && header.eq_ignore_ascii_case("content-length")
-                    {
-                        length = Some(value.trim().parse().unwrap());
-                    }
-                }
-                let mut body = vec![0; if get { 0 } else { length.unwrap() }];
-                reader.read_exact(&mut body).await.unwrap();
-                log.lock().unwrap().push(if get {
-                    Value::Null
-                } else {
-                    serde_json::from_slice(&body).unwrap()
-                });
-
-                let has_tool = deltas.iter().any(|delta| delta.get("tool_calls").is_some());
-                let mut body = String::new();
-                for delta in deltas {
-                    body += &format!(
-                        "data: {}\n\n",
-                        json!({"id":"fixture","choices":[{"index":0,"delta":delta}]})
-                    );
-                }
-                body += &format!(
-                    "data: {}\n\ndata: [DONE]\n\n",
-                    json!({
-                        "id":"fixture",
-                        "choices":[{"index":0,"delta":{},"finish_reason":if has_tool {"tool_calls"} else {"stop"}}],
-                        "usage":{"prompt_tokens":42,"completion_tokens":8,"total_tokens":50}
-                    })
-                );
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\nContent-Length: {}\r\n\r\n{body}",
-                    body.len()
-                );
-                let _ = stream.write_all(response.as_bytes()).await;
-            }
-        });
-        Self {
-            url,
-            requests,
-            server,
-        }
-    }
-
     fn agent(&self, home: &Path, ephemeral: bool) -> AcpAgent {
         let config = AcpAgentConfig::new(env!("CARGO_BIN_EXE_jimu"))
             .args([
@@ -119,14 +41,6 @@ impl ModelFixture {
             config
         };
         AcpAgent::new(config)
-    }
-
-    async fn finish(self) -> Vec<Value> {
-        self.server.await.unwrap();
-        Arc::try_unwrap(self.requests)
-            .unwrap()
-            .into_inner()
-            .unwrap()
     }
 }
 
@@ -178,6 +92,11 @@ async fn official_client_drives_the_ide_workflow_over_stdio() {
     std::fs::write(
         skill.join("SKILL.md"),
         "---\nname: check-buffer\ndescription: Check a buffer\n---\n",
+    )
+    .unwrap();
+    std::fs::write(
+        home.path().join("settings.json"),
+        r#"{"tools":["+apply_patch"]}"#,
     )
     .unwrap();
     let updates = Updates::default();
@@ -472,7 +391,7 @@ async fn official_client_drives_the_ide_workflow_over_stdio() {
     #[cfg(not(target_os = "ios"))]
     assert!(tool_names.contains(&"monitor"));
     assert!(
-        !tool_names.contains(&"sleep") && !tool_names.iter().any(|name| name.contains("skill")),
+        tool_names.contains(&"sleep") && !tool_names.iter().any(|name| name.contains("skill")),
         "unexpected ACP tools: {tool_names:?}"
     );
     let first_req = requests[0].to_string();
@@ -546,6 +465,7 @@ async fn additional_workspace_instructions_follow_new_load_and_resume() {
         .await
         .unwrap();
     for (request, scope) in model.finish().await.iter().zip(["new", "load", "resume"]) {
+        config_fixture::assert_default_tools(&request["tools"]);
         let latest = request["messages"]
             .as_array()
             .unwrap()
@@ -1397,8 +1317,8 @@ async fn acp_default_system_prompt_and_tool_selection_apply_end_to_end() {
                 "--no-instructions",
                 "--tools",
                 "read,grep,web_fetch",
-                "--disable-tools",
-                "web_fetch",
+                "--tools",
+                "-web_fetch",
             ])
             .env("JIMU_E2E_KEY", "fixture-key")
             .env("HOME", home.path().to_str().unwrap())
@@ -1658,18 +1578,15 @@ done
 
 #[tokio::test]
 async fn codex_catalog_merges_overrides_and_isolates_accounts() {
-    use jimu::{
-        acp::AcpConfig,
-        providers::{ProviderStore, ProviderStoreConfig},
-    };
+    use jimu::{providers::ProviderStore, session::HostConfig};
     use jimu_ai::CancelToken;
     use jimu_testkit::FauxTransport;
     let home = tempfile::tempdir().unwrap();
-    let config = AcpConfig {
+    let config = HostConfig {
         jimu_home: home.path().into(),
         ..Default::default()
     };
-    let store = ProviderStore::new(ProviderStoreConfig::from(&config));
+    let store = ProviderStore::new(config.provider_store_config());
     let sign_in = |account: &str| {
         std::fs::write(
             home.path().join("auth.json"),

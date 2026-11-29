@@ -53,9 +53,16 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
 | `jimu-kit` | 高阶无头会话组装（可扩展 `SkillCatalog` + 回合前自动刷新与可选跨平台 `SkillWatcher`、增量 Diff、BM25 `tool_search`、MCP、后台唤醒收件箱） | 默认关 `stdio` 时零 `tokio`；`watch` feature 仅在非 Wasm / 非 iOS 平台引入 `notify` |
 | `jimu-tui` | 源自 Grok Build 原版引擎的 Inline / Fullscreen 双屏终端 UI 框架（默认零 `jimu-*` 依赖，含 `[Image #N]` 图片粘贴、默认隐藏顶栏 + 底部默认状态栏、`ThemeOverrides`、`ChromeSlots` 装饰钩子；可选 `jimu` feature 原生直连 `KitSession`） | 默认不含 `jimu-*` 依赖；重型媒体能力（`clipboard-image`/`inline-image`/`mermaid`）按 feature 可选；`syntect` 走纯 Rust `default-fancy`；隔离 iOS，严禁被 `jimu-ffi` 引用，在 `apps/jimu` 中仅允许通过可选 `tui` feature 引入 |
 | `jimu-ffi` | C-ABI 桥接层（供 Swift `JimuKit` 等原生 SDK 链接） | **严禁**引入 `jimu-http` / `reqwest` / `rustls` / `jimu-tui` |
-| `apps/jimu` (`jimu`) | 统一 CLI 与宿主入口（所有模式通过共享 `host` + `mcp` + `KitSession` 装配层共用认证、`providers.json`、`settings.json` 含 `mcp_servers`/`status_line`/`show_header`/`extensions`、`--mcp-config`/`--mcp-server`、工具裁剪、延迟网关、Codemode、JS 扩展自动发现、Skills 与 `AGENTS.md`；默认启动可选 `tui` feature 交互界面 `jimu [PROMPT]` 并集成外部 JSON 主题、独立 `status_line` 命令与 `UiModBridge` 异步桥接，同时提供 `-p` 单次非交互、`jimu rpc` / `--mode rpc` JSONL RPC、`jimu acp` ACP v1、`jimu login/logout`） | `stdout` 在 RPC/ACP 模式下仅输出协议 JSON 报文；`--no-default-features` 无头构建必须保持零 `jimu-tui` 依赖 |
+| `apps/jimu` (`jimu`) | `src/core/` 负责配置、信任、环境、认证、工具、MCP 与会话装配。`src/modes/` 提供 TUI、ACP、RPC 和单次执行入口。四个模式共用工具选择与 `KitSession`。 | RPC/ACP 的 `stdout` 只输出协议 JSON；`--no-default-features` 无头构建保持零 `jimu-tui` 依赖。 |
 
 ---
+
+### CLI 配置约定
+
+- 配置按用户 `settings.json`、项目 `.jimu/settings.json`、项目 `.jimu/settings.local.json`、各次 `--settings <file|json>`、专用 CLI 参数的顺序合并。`--setting-sources` 只筛选前三个来源。文件中的资源路径相对文件目录，内联配置和 CLI 资源路径相对 CLI 工作目录。
+- 项目配置、本地配置和项目 JS 扩展需要项目信任。TUI 同意后保存规范路径，`--trust-project` 仅对本次运行生效。未信任时跳过这些来源并提示。项目共享配置中的整个 `tui` 对象始终忽略并提示。TUI 偏好每次只修改用户文件中的对应字段。
+- 四个模式默认开启 11 个工具，包括 `exec`、`sleep`、`monitor`，默认关闭 `apply_patch`。配置 `tools` 和可重复的 `--tools` 共用规则，普通名称替换集合，`+name` / `-name` 增删，空数组或 `--no-tools` 清空内置集合。
+- `ResolvedEnv` 依次应用进程环境、各层 `env`、`-e/--env`。`null` 删除变量，子进程始终剥离 `OSC7577_TOKEN`。模型密钥、代理、Shell、stdio MCP 与 `tui.status_line` 使用同一份会话配置。代理设置通过库中立的 `jimu_http::ProxyConfig` 和 `ReqwestTransport::with_proxy_config` 传入。
 
 ## 4. Prompt Cache 前缀稳定与核心不变量（铁律）
 
@@ -84,7 +91,7 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
 ## 5. 测试、代码风格与提交规范
 
 - **永久禁止单元测试**：**严禁**在任何 `src/` 文件中出现 `#[cfg(test)]`（合入前必跑 `! rg -n "#\[cfg\(test\)\]" crates/*/src apps/*/src`）。
-- **只写极简核心业务 E2E 测试**：统一放在 `crates/<crate>/tests/*_e2e.rs` 或 `swift/Tests/`，每个核心能力 1~3 条端到端主干用例，新增测试代码不超过产品代码的一半。
+- **只写极简核心业务 E2E 测试**：统一放在 `crates/<crate>/tests/*_e2e.rs`、`apps/<app>/tests/*_e2e.rs` 或 `swift/Tests/`，每个核心能力 1~3 条端到端主干用例，新增测试代码不超过产品代码的一半。
 - **测试零时间依赖**：**严禁**在测试里用 `sleep` 轮询或硬编码耗时阈值，一律使用通道、事件通知或确定性 Mock Transport。
 - **零告警门禁**：
   - `cargo fmt --all --check`

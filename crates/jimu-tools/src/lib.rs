@@ -261,6 +261,7 @@ pub struct WorkspaceToolsConfig {
     pub tool_overrides: HashMap<BuiltinToolKind, ToolDefinitionOverride>,
     /// Optional dynamic environment provider for shell subprocesses (e.g. login-shell PATH injection).
     pub env_provider: Option<EnvProvider>,
+    pub remove_env: Vec<String>,
     /// Maximum model-facing UTF-8 output bytes for tools with variable-length output (default 50 KiB).
     pub max_output_bytes: usize,
     /// Maximum model-facing output lines for tools with variable-length output (default 2,000).
@@ -297,6 +298,7 @@ impl WorkspaceToolsConfig {
             enabled_tools: BuiltinToolSet::default(),
             tool_overrides: HashMap::new(),
             env_provider: None,
+            remove_env: Vec::new(),
             max_output_bytes: DEFAULT_MAX_OUTPUT_BYTES,
             max_output_lines: DEFAULT_MAX_OUTPUT_LINES,
             shell: None,

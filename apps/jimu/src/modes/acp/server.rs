@@ -1,14 +1,14 @@
 use crate::acp::{
-    AcpConfig, args,
+    args,
     auth::Auth,
     rpc::{Peer, Result, encode, failed, invalid, params},
     schema::v1 as acp,
     session::{self, Metadata, Mode, Session, Sessions, branch},
     turn,
 };
+use crate::session::HostConfig;
 use base64::Engine;
 use jimu_ai::{CancelToken, Client, HttpTransport, StreamProvider};
-use jimu_http::ReqwestTransport;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -19,17 +19,17 @@ use std::{
 
 /// Shared configuration and session catalog for ACP connections.
 pub struct AcpServer {
-    pub(crate) config: AcpConfig,
+    pub(crate) config: HostConfig,
     pub(crate) auth: Arc<Auth>,
     pub(crate) mode: Mode,
-    pub(crate) sessions: Sessions,
+    pub(crate) sessions: Arc<Sessions>,
     pub(crate) transport: Arc<dyn HttpTransport>,
     pub(crate) provider: Arc<dyn StreamProvider>,
 }
 
 impl AcpServer {
     /// Open the session catalog and configure the model transport.
-    pub fn new(config: AcpConfig) -> std::result::Result<Self, String> {
+    pub fn new(config: HostConfig) -> std::result::Result<Self, String> {
         if !config.cwd.is_absolute() {
             return Err("The workspace directory must be an absolute path.".into());
         }
@@ -40,28 +40,44 @@ impl AcpServer {
         {
             return Err("Enter a base URL without credentials, query, or fragment.".into());
         }
+        Self::from_config(config, None, None)
+    }
+
+    fn workspace(self: &Arc<Self>, cwd: &std::path::Path) -> Result<Arc<Self>> {
+        if crate::core::trust::project_root(cwd) == self.config.project_root {
+            return Ok(self.clone());
+        }
+        let config = self.config.for_workspace(cwd);
+        Self::from_config(config, Some(self.sessions.clone()), Some(&self.auth))
+            .map(Arc::new)
+            .map_err(|e| failed(&e))
+    }
+
+    fn from_config(
+        config: HostConfig,
+        shared_sessions: Option<Arc<Sessions>>,
+        parent_auth: Option<&Auth>,
+    ) -> std::result::Result<Self, String> {
         let mode = Mode::parse(&config.initial_mode).ok_or("Unknown session mode.")?;
-        let transport: Arc<dyn HttpTransport> = match &config.transport_override {
-            Some(transport) => transport.clone(),
-            None => Arc::new(
-                ReqwestTransport::new()
-                    .map_err(|_| "Could not configure the network connection.")?,
-            ),
-        };
+        let transport =
+            crate::session::build_http_transport(config.transport_override.clone(), &config.env)?;
         let provider = config
             .provider_override
             .clone()
             .unwrap_or_else(|| Arc::new(Client::new(transport.clone())));
-        let auth = Arc::new(Auth::new(config.clone()));
-        let sessions = Sessions::new(
-            config
-                .persist_sessions
-                .then(|| config.jimu_home.join("sessions")),
-            &auth,
-            mode,
-            config.thinking,
-            config.fast,
-        )?;
+        let auth = Arc::new(Auth::new(&config, parent_auth));
+        let sessions = match shared_sessions {
+            Some(shared) => shared,
+            None => Arc::new(Sessions::new(
+                config
+                    .persist_sessions
+                    .then(|| config.jimu_home.join("sessions")),
+                &auth,
+                mode,
+                config.thinking,
+                config.fast,
+            )?),
+        };
         Ok(Self {
             auth,
             config,
@@ -302,7 +318,7 @@ impl Connection {
                 encode(
                     acp::NewSessionResponse::new(session.bridge.id.clone())
                         .modes(meta.mode.state())
-                        .config_options(meta.options(&self.server.auth, &caps)),
+                        .config_options(meta.options(&session.workspace.auth, &caps)),
                 )
             }
             "session/load" => {
@@ -314,13 +330,14 @@ impl Connection {
                     prompt: req.system_prompt,
                     options: req.config_options,
                 };
-                let meta = self
+                let session = self
                     .reopen(req.session_id.0.as_ref(), request, &caps, true, cancel)
                     .await?;
+                let meta = session.metadata();
                 encode(
                     acp::LoadSessionResponse::new()
                         .modes(meta.mode.state())
-                        .config_options(meta.options(&self.server.auth, &caps)),
+                        .config_options(meta.options(&session.workspace.auth, &caps)),
                 )
             }
             "session/resume" => {
@@ -332,13 +349,14 @@ impl Connection {
                     prompt: req.system_prompt,
                     options: req.config_options,
                 };
-                let meta = self
+                let session = self
                     .reopen(req.session_id.0.as_ref(), request, &caps, false, cancel)
                     .await?;
+                let meta = session.metadata();
                 encode(
                     acp::ResumeSessionResponse::new()
                         .modes(meta.mode.state())
-                        .config_options(meta.options(&self.server.auth, &caps)),
+                        .config_options(meta.options(&session.workspace.auth, &caps)),
                 )
             }
             "session/fork" => {
@@ -360,12 +378,13 @@ impl Connection {
                 encode(
                     acp::ForkSessionResponse::new(session.bridge.id.clone())
                         .modes(meta.mode.state())
-                        .config_options(meta.options(&self.server.auth, &caps)),
+                        .config_options(meta.options(&session.workspace.auth, &caps)),
                 )
             }
             "session/options" => {
                 let req: acp::SessionOptionsRequest = params(payload)?;
                 session::validate_roots(&req.cwd, &req.additional_directories)?;
+                let workspace = self.server.workspace(&req.cwd)?;
                 let meta = if let Some(id) = req.session_id {
                     self.server
                         .sessions
@@ -375,12 +394,12 @@ impl Connection {
                         .unwrap()
                         .clone()
                 } else {
-                    Metadata::new(&self.server, req.cwd, req.additional_directories)
+                    Metadata::new(&workspace, req.cwd, req.additional_directories)
                 };
                 encode(
                     acp::SessionOptionsResponse::new()
                         .modes(meta.mode.state())
-                        .config_options(meta.options(&self.server.auth, &caps)),
+                        .config_options(meta.options(&workspace.auth, &caps)),
                 )
             }
             "session/list" => self.list(params(payload)?),
@@ -495,7 +514,7 @@ impl Connection {
                 let is_meta = is_meta_prompt(&req);
                 encode(
                     turn::prompt(
-                        &self.server,
+                        &session.workspace,
                         &session,
                         guard,
                         req.prompt,
@@ -525,10 +544,11 @@ impl Connection {
         session::validate_prompt(req.prompt.as_ref())?;
         let _operation = self.lifecycle.lock().await;
         check_cancel(cancel, &self.peer)?;
-        self.server
+        let workspace = self.server.workspace(&req.cwd)?;
+        workspace
             .auth
             .store()
-            .refresh_catalog(&*self.server.transport, cancel.clone())
+            .refresh_catalog(&*workspace.transport, cancel.clone())
             .await;
         let (mut meta, entries, inherited_header) = if let Some(id) = parent {
             let source = self.server.sessions.get(id)?;
@@ -574,15 +594,15 @@ impl Connection {
             (meta, entries, parent_header)
         } else {
             (
-                Metadata::new(&self.server, req.cwd, req.additional),
+                Metadata::new(&workspace, req.cwd, req.additional),
                 Vec::new(),
                 None,
             )
         };
-        let explicit = session::initial_options(&mut meta, &self.server.auth, caps, &req.options)?;
+        let explicit = session::initial_options(&mut meta, &workspace.auth, caps, &req.options)?;
         check_cancel(cancel, &self.peer)?;
         let lease = Arc::new(Sessions::claim(&self.server, &meta.session_id)?);
-        let mut initial_model = self.server.auth.model(&meta.provider, &meta.model_id);
+        let mut initial_model = workspace.auth.model(&meta.provider, &meta.model_id);
         initial_model.api.clone_from(&meta.api);
         initial_model.base_url.clone_from(&meta.base_url);
         let record = self.server.sessions.prepare(
@@ -594,6 +614,7 @@ impl Connection {
         )?;
         let opened = Session::open(
             self,
+            workspace.clone(),
             caps.clone(),
             record.clone(),
             &meta,
@@ -638,7 +659,7 @@ impl Connection {
         caps: &acp::ClientCapabilities,
         replay: bool,
         cancel: &CancelToken,
-    ) -> Result<Metadata> {
+    ) -> Result<Arc<Session>> {
         session::validate_roots(&req.cwd, &req.additional)?;
         session::validate_prompt(req.prompt.as_ref())?;
         let _operation = self.lifecycle.lock().await;
@@ -661,15 +682,16 @@ impl Connection {
                 "Use the original workspace directory to reopen the session.",
             ));
         }
-        self.server
+        let workspace = self.server.workspace(&req.cwd)?;
+        workspace
             .auth
             .store()
-            .refresh_catalog(&*self.server.transport, cancel.clone())
+            .refresh_catalog(&*workspace.transport, cancel.clone())
             .await;
         let mut next = old.clone();
         next.cwd = req.cwd;
         next.additional_directories = req.additional;
-        let explicit = session::initial_options(&mut next, &self.server.auth, caps, &req.options)?;
+        let explicit = session::initial_options(&mut next, &workspace.auth, caps, &req.options)?;
         if let Some(session) = &current
             && old.cwd == next.cwd
             && old.additional_directories == next.additional_directories
@@ -677,14 +699,14 @@ impl Connection {
         {
             session.apply_prompt(req.prompt)?;
             if !req.options.is_empty() {
-                session.apply_metadata(&self.server, &next)?;
+                session.apply_metadata(&session.workspace, &next)?;
             }
             session.kit.reload_instructions();
             session.sync_skills(false);
             if replay {
                 turn::replay(session, cancel).await?;
             }
-            return Ok(session.metadata());
+            return Ok(session.clone());
         }
         let lease = match &current {
             Some(session) => session.lease(),
@@ -692,6 +714,7 @@ impl Connection {
         };
         let opened = Session::open(
             self,
+            workspace.clone(),
             caps.clone(),
             record.clone(),
             &next,
@@ -717,15 +740,13 @@ impl Connection {
         }
         .await;
         match setup {
-            Ok(next) => {
+            Ok(_) => {
                 if let Some(current) = &current {
                     current.shutdown().await;
                 }
-                self.live
-                    .lock()
-                    .unwrap()
-                    .insert(id.into(), Arc::new(opened));
-                Ok(next)
+                let opened = Arc::new(opened);
+                self.live.lock().unwrap().insert(id.into(), opened.clone());
+                Ok(opened)
             }
             Err(error) => {
                 if current.is_none() {
@@ -826,11 +847,16 @@ impl Connection {
         }
         let mut next = session.metadata();
         let mode = next.mode;
-        if !next.set_option(&self.server.auth, &session.bridge.capabilities, key, &value) {
+        if !next.set_option(
+            &session.workspace.auth,
+            &session.bridge.capabilities,
+            key,
+            &value,
+        ) {
             return Err(invalid("The option or value is unavailable."));
         }
-        session.apply_metadata(&self.server, &next)?;
-        Ok(session.notify_options(&self.server, mode != next.mode))
+        session.apply_metadata(&session.workspace, &next)?;
+        Ok(session.notify_options(&session.workspace, mode != next.mode))
     }
 
     async fn steer(&self, req: acp::PromptRequest, cancel: &CancelToken) -> Result<Value> {
@@ -851,7 +877,7 @@ impl Connection {
         };
         check_cancel(cancel, &self.peer)?;
         let is_meta = is_meta_prompt(&req);
-        let parts = turn::convert(&self.server, &session, req.prompt, cancel).await?;
+        let parts = turn::convert(&session.workspace, &session, req.prompt, cancel).await?;
         if let Some(state) = session.turn.current() {
             if state.running.load(std::sync::atomic::Ordering::Acquire)
                 && session.kit.is_running()
@@ -870,12 +896,16 @@ impl Connection {
         if prompt_required {
             return Ok(json!({"outcome":"promptRequired","reason":"noRunningTurn"}));
         }
-        if !self.server.auth.authenticated_for(&session.kit.model()) {
+        if !session
+            .workspace
+            .auth
+            .authenticated_for(&session.kit.model())
+        {
             return Err(acp::Error::auth_required());
         }
         let guard = session.turn.begin()?;
         drop(operation);
-        let server = self.server.clone();
+        let server = session.workspace.clone();
         let (started, running) = tokio::sync::oneshot::channel();
         tokio::spawn(async move {
             let _guard = guard;

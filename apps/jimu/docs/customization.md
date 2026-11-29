@@ -1,5 +1,37 @@
 # Customizing and Integrating Jimu
 
+## Settings files
+
+All four modes read these settings in order. Later values take priority.
+
+| Layer | Location |
+| --- | --- |
+| User | `~/.jimu/settings.json` (under `--jimu-home` if supplied) |
+| Project | `<project>/.jimu/settings.json` |
+| Local | `<project>/.jimu/settings.local.json` |
+| Explicit | Each `--settings <file|json>`, in command-line order |
+
+CLI flags apply last. Use `--setting-sources user,local` to select automatic files or `--setting-sources ''` to skip all three. Explicit settings and flags still apply. The project root is the nearest ancestor containing `.git`, starting at the working directory. Without one, Jimu uses the working directory.
+
+On first use of project settings, local settings, or project JavaScript extensions, the TUI asks whether to trust the directory. Accept to save its canonical path in `~/.jimu/trusted_projects.json` (Unix mode `0600`). Decline to continue without those sources. ACP, RPC, and one-shot runs skip untrusted sources with a warning. Pass `--trust-project` to load them for one run. Even in a trusted project, Jimu skips the project file's entire `tui` section with a warning. Use the user, local, or explicit layer for TUI settings.
+
+| Settings | Values |
+| --- | --- |
+| `model`, `thinking`, `fast` | Model ID (prefer `provider/model`), thinking level, and fast-mode boolean |
+| `permission_mode`, `system_prompt` | Initial mode (`default`, `acceptEdits`, or `bypassPermissions`) and optional system instructions |
+| `env` | Variable names mapped to strings or `null` |
+| `tools` | Array of tool names and edits, described below |
+| `compaction` | `reserve_tokens` sets the output reserve |
+| `instructions` | `enabled`, `include_user`, `walk_boundary`, `max_bytes` (integer or `null` for unlimited), and `files` |
+| `skills` | `walk_boundary` and `dirs` |
+| `extensions` | Array of JavaScript file or directory paths |
+| `mcp_servers` | Servers keyed by name. A later entry replaces the server. Use `null` to remove it. |
+| `tui` | `theme`, `show_header`, and `status_line` (see below) |
+
+Use nested JSON objects, for example `{"compaction":{"reserve_tokens":8192}}`. Both walk boundaries accept `project-root`, `filesystem-root`, or `cwd-only`. Relative entries in `extensions`, `skills.dirs`, and `instructions.files` start in the directory of the declaring file. Inline JSON and CLI paths start in the CLI workspace (`--cwd`). Lists accumulate unique paths. Prefix a path with `-` to remove an earlier list entry.
+
+Session variables start with the process environment. Each settings layer can override a value or remove it with `null`. Repeat `-e KEY=VALUE` (or `--env KEY=VALUE`) for final overrides. Provider keys, HTTP proxy selection, shell tools, stdio MCP, and the status line use this environment. A stdio server's own `env` takes precedence for its process. Jimu strips `OSC7577_TOKEN` from child processes.
+
 ## 1. Project and Personal Instructions (`AGENTS.md`)
 
 Jimu automatically loads instruction files so you do not have to repeat project rules in every conversation:
@@ -43,25 +75,17 @@ description: Verify formatting, tests, and changelog before tagging a release
 
 ## 3. Built-In Tools
 
-Jimu includes 11 built-in tools:
+TUI, ACP, RPC, and one-shot mode enable the same 11 tools by default: `read`, `write`, `edit`, `find`, `grep`, `exec_command`, `write_stdin`, `monitor`, `sleep`, `web_fetch`, and `exec` (scripted tool calls). Enable `apply_patch` explicitly.
 
-`read`, `write`, `edit`, `apply_patch`, `find`, `grep`, `exec_command`, `write_stdin`, `monitor`, `sleep`, `web_fetch`.
-
-Customize which tools are active for a run:
+A list with plain names replaces the previous selection with those names. Jimu then applies `+name` and `-name` in order. A list containing only edits changes the current selection. Settings layers apply first, followed by each `--tools` flag in order.
 
 ```bash
-# Read-only session
 jimu --tools read,find,grep
-
-# Disable shell execution and web access
-jimu --disable-tools exec_command,write_stdin,monitor,web_fetch
-
-# Chat only (no tools)
+jimu --settings '{"tools":["+apply_patch"]}' --tools=-exec
 jimu --no-tools
-
-# Enable scripted multi-tool execution (`exec`)
-jimu --enable-codemode
 ```
+
+`"tools":[]` and `--no-tools` clear the built-in selection. Extension and MCP tools can still be available. With any built-in, extension tool, or MCP server, Jimu also enables the `tool_search` and `call_tool` gateways.
 
 ## 4. MCP Servers (Shared Across TUI, `-p`, RPC, and ACP)
 
@@ -101,11 +125,13 @@ Customize the TUI chrome in `~/.jimu/settings.json`:
 
 ```json
 {
-  "show_header": false,
-  "status_line": {
-    "command": "~/.jimu/status-line.sh",
-    "refresh_ms": 5000,
-    "timeout_ms": 1500
+  "tui": {
+    "show_header": false,
+    "status_line": {
+      "command": "~/.jimu/status-line.sh",
+      "refresh_ms": 5000,
+      "timeout_ms": 1500
+    }
   }
 }
 ```
@@ -182,9 +208,9 @@ Create personal themes in `~/.jimu/themes/<name>.json` or project-specific theme
 Jimu automatically discovers `.js` extensions across all modes (TUI, `-p`, RPC, ACP) from:
 
 - Personal: `~/.jimu/extensions/*.js`
-- Project: `<project>/.jimu/extensions/*.js` (overrides a same-named personal extension)
-- Explicit entries in `~/.jimu/settings.json` (`"extensions": ["./my-ext.js"]`; relative paths resolve against `~/.jimu/`)
-- CLI flags: `--extension <path>` (file or directory, repeatable; relative paths resolve against the current working directory)
+- Trusted project: `<project>/.jimu/extensions/*.js` (overrides a same-named personal extension)
+- Explicit `extensions` entries in any loaded settings file, relative to that file
+- CLI flags: `--extension <path>` (file or directory, repeatable; relative paths resolve against the CLI workspace)
 
 ```bash
 jimu --extension ./extensions/my-tools.js

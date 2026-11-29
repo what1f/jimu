@@ -89,7 +89,7 @@ flowchart TD
 
 ---
 
-`jimu-tui` 默认零 `jimu-*` 依赖，由四层组成。`engine` 提供主题、流式 Markdown、输入器和终端原语。`harness` 定义 `TuiHarness` 及其可选能力。`ui` 渲染对话滚屏、输入框和弹窗。`app` 管理鼠标和键盘输入、全屏与行内切换、终端恢复及 OSC 7501 状态。启用 `feature = "jimu"` 后激活 `jimu_tui::jimu` 原生直连 `KitSession`（零 ACP 序列化）。iOS 与 Swift FFI 保持完全隔离。
+`jimu-tui` 默认零 `jimu-*` 依赖，由四层组成。`engine` 提供主题、流式 Markdown、输入器和终端原语。`harness` 定义 `TuiHarness` 及其可选能力。`ui` 渲染对话滚屏、输入框和弹窗。`app` 管理鼠标和键盘输入、全屏与行内切换、终端恢复、OSC 7501 状态与 OSC 7577 重启恢复协议。启用 `feature = "jimu"` 后激活 `jimu_tui::jimu` 原生直连 `KitSession`（零 ACP 序列化）。iOS 与 Swift FFI 保持完全隔离。
 
 ## 3. 四大关键架构机制
 
@@ -125,7 +125,15 @@ flowchart TD
 交互定制采用严格分层，避免把终端库拉进内核或阻塞 TUI 绘制：
 - **`jimu-js` 只产纯数据 `UiNode`**：`jimu.on("ui.render", (e, next) => ...)` 与 `jimu.ui.theme(...)` 仅处理纯 JSON 结构（`Native`/`Text`/`Box`/`Divider`），零 `ratatui`/终端依赖；无头模式（`-p`/RPC/ACP/服务端）加载同一份扩展零副作用。
 - **`apps/jimu` 宿主异步缓存桥接（`UiModBridge`）**：仅在 `#[cfg(feature = "tui")]` 下存在；仅当 `runtime.has_ui_render()` 为真时起后台任务以 Latest-Only 合并执行 `render_ui`，并把洋葱链 `UiNode` 翻译为 `ratatui` `Line` 或 `SurfaceDecoration`（保留原生高亮与 `[Image #N]` 芯片），`ChromeSlots` 渲染热路径永远 O(1) 读内存缓存。
-- **独立外部 `status_line` 命令（`StatusLineRunner`）**：归属于 `apps/jimu` 宿主配置（`settings.json`），不侵入 `jimu-tui` 或 `jimu-js`；子进程以独立进程组在后台执行（stdin 喂标准状态 JSON、stdout 完整解析 ANSI SGR、超时/退出强制 `SIGKILL` 回收整个进程组），与 `UiModBridge` 自然叠加（可被 JS `StatusLine` 拦截器包裹，两者均未配置时平滑回退 `jimu-tui` 默认底部状态栏）。
+- **独立外部 `status_line` 命令（`StatusLineRunner`）**：归属于 `apps/jimu` 宿主配置（`tui.status_line`），不侵入 `jimu-tui` 或 `jimu-js`；子进程以独立进程组在后台执行（stdin 喂标准状态 JSON、stdout 完整解析 ANSI SGR、超时/退出强制 `SIGKILL` 回收整个进程组），与 `UiModBridge` 自然叠加（可被 JS `StatusLine` 拦截器包裹，两者均未配置时平滑回退 `jimu-tui` 默认底部状态栏）。
+
+### 3.7 CLI 宿主配置
+
+`apps/jimu/src/core/` 负责配置合并、项目信任、环境、服务商、工具和会话装配。`src/modes/{tui,acp,rpc,print}/` 将同一套宿主能力接到对应界面或协议。CLI 的四个模式默认开启 11 个工具，含 `exec`、`sleep` 和 `monitor`，只有 `apply_patch` 需要手动开启。注册选择在创建会话时生效。
+
+`ConfigLoader` 从低到高读取 user、project、local、显式 `--settings` 四层，最后应用专用 CLI 参数。`--setting-sources` 可筛选前三层。项目根为最近含 `.git` 的目录，找不到时用工作目录。项目和本地配置及项目 JS 扩展按规范路径检查信任。TUI 接受后将路径原子写入用户目录下的 `trusted_projects.json`，Unix 权限为 `0600`。非交互模式跳过未信任的来源并向 stderr 提示。`--trust-project` 允许单次加载。即使已信任，共享项目配置也不能设置 `tui`。
+
+`ResolvedEnv` 按进程环境、各层 `env`、`-e/--env` 合并，保留显式删除的键，供密钥解析与子进程启动使用。stdio MCP 的服务器变量可覆盖会话变量，子进程均剥离 `OSC7577_TOKEN`。未修改代理变量时，HTTP 使用 `ReqwestTransport::new()`。会话修改任一代理变量后，宿主将 HTTP、HTTPS、通用代理与排除列表传给 `ReqwestTransport::with_proxy_config(ProxyConfig)`；显式空配置关闭自动代理。配置字段与资源路径示例见 [CLI 配置手册](../apps/jimu/docs/customization.md)。
 
 ### 服务端工具与模型目录
 

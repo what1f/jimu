@@ -12,7 +12,6 @@ use crate::{
 };
 use jimu_agent::{AgentMiddleware, AgentTool};
 use jimu_ai::{ApiKind, Client, HttpTransport, Model, StreamProvider, ThinkingLevel};
-use jimu_http::ReqwestTransport;
 use jimu_js::{JsExtensionConfig, JsExtensionRuntime};
 use jimu_kit::{
     BackgroundEventSender, BackgroundNotification, InstructionDiscoveryConfig, KitSession,
@@ -45,26 +44,17 @@ pub struct HostConfig {
     pub cwd: PathBuf,
     pub jimu_home: PathBuf,
     pub provider: Option<String>,
-    pub model: Option<String>,
+    pub explicit_model: Option<String>,
     pub api: Option<ApiKind>,
     pub base_url: Option<String>,
     pub api_key_env: Option<String>,
     pub persist_sessions: bool,
-    pub skill_dirs: Vec<PathBuf>,
-    pub skill_walk_boundary: WalkBoundary,
-    pub instruction_discovery: Option<InstructionDiscoveryConfig>,
-    pub extensions: Vec<PathBuf>,
-    pub tools: ToolSelection,
-    pub enable_codemode: bool,
-    pub compact_tokens: Option<u32>,
+    pub loader: super::config::ConfigLoader,
+    pub resolved: super::config::ResolvedConfig,
     pub context_window: Option<u32>,
     pub max_output_tokens: Option<u32>,
-    pub thinking: ThinkingLevel,
-    pub fast: bool,
-    pub initial_mode: String,
-    pub system_prompt: Option<String>,
     pub mcp_configs: Vec<PathBuf>,
-    pub mcp_servers: BTreeMap<String, McpServerConfig>,
+    pub cli_servers: BTreeMap<String, McpServerConfig>,
     pub provider_override: Option<Arc<dyn StreamProvider>>,
     pub transport_override: Option<Arc<dyn HttpTransport>>,
 }
@@ -78,38 +68,81 @@ impl Default for HostConfig {
             jimu_home: std::env::var_os("JIMU_HOME")
                 .map_or_else(|| home.join(".jimu"), PathBuf::from),
             provider: None,
-            model: None,
+            explicit_model: None,
             api: None,
             base_url: None,
             api_key_env: None,
             persist_sessions: true,
-            skill_dirs: Vec::new(),
-            skill_walk_boundary: WalkBoundary::default(),
-            instruction_discovery: Some(InstructionDiscoveryConfig::default()),
-            extensions: Vec::new(),
-            tools: ToolSelection::all(),
-            enable_codemode: false,
-            compact_tokens: None,
+            loader: Default::default(),
+            resolved: Default::default(),
             context_window: None,
             max_output_tokens: None,
-            thinking: ThinkingLevel::Off,
-            fast: false,
-            initial_mode: "default".into(),
-            system_prompt: None,
             mcp_configs: Vec::new(),
-            mcp_servers: BTreeMap::new(),
+            cli_servers: BTreeMap::new(),
             provider_override: None,
             transport_override: None,
         }
     }
 }
 
+impl std::ops::Deref for HostConfig {
+    type Target = super::config::ResolvedConfig;
+    fn deref(&self) -> &Self::Target {
+        &self.resolved
+    }
+}
+
 impl HostConfig {
+    pub fn resolve(&mut self) {
+        self.resolved = self.loader.resolve(&self.jimu_home, &self.cwd);
+    }
+
+    pub fn for_workspace(&self, cwd: &Path) -> Self {
+        let mut host = self.clone();
+        host.cwd = cwd.to_owned();
+        if super::trust::project_root(cwd) != self.project_root {
+            host.resolve();
+            for warning in &host.warnings {
+                eprintln!("warning: {warning}");
+            }
+        }
+        host
+    }
+
+    pub fn load_extensions(&self) -> Result<(Vec<PathBuf>, Option<LoadedExtensions>), String> {
+        self.reload_extensions(&[], None, &HashSet::new())
+    }
+
+    pub fn reload_extensions(
+        &self,
+        old_paths: &[PathBuf],
+        runtime: Option<Arc<JsExtensionRuntime>>,
+        existing: &HashSet<String>,
+    ) -> Result<(Vec<PathBuf>, Option<LoadedExtensions>), String> {
+        let paths = self.resolve_extension_paths();
+        let loaded = if paths == old_paths
+            && let Some(runtime) = runtime
+        {
+            runtime
+                .reload_excluding(reserved_extension_tool_names(existing))
+                .map_err(|e| e.to_string())?;
+            Some(LoadedExtensions {
+                tools: runtime.tools(),
+                runtime,
+            })
+        } else {
+            load_js_extensions(&paths, existing)?
+        };
+        Ok((paths, loaded))
+    }
+
     pub fn provider_store_config(&self) -> ProviderStoreConfig {
         ProviderStoreConfig {
+            env: self.env.clone(),
+            settings_model: self.resolved.model.clone(),
             jimu_home: self.jimu_home.clone(),
             provider: self.provider.clone(),
-            model: self.model.clone(),
+            model: self.explicit_model.clone(),
             api: self.api.clone(),
             base_url: self.base_url.clone(),
             api_key_env: self.api_key_env.clone(),
@@ -122,22 +155,42 @@ impl HostConfig {
     pub fn resolve_mcp_entries(
         &self,
         extra_explicit: &[(String, McpServerConfig)],
-    ) -> Result<(Vec<McpServerEntry>, Vec<String>), String> {
+    ) -> Result<Vec<McpServerEntry>, String> {
         resolve_mcp_entries(
-            &self.jimu_home,
+            &self.resolved.mcp_servers,
             &self.mcp_configs,
-            &self.mcp_servers,
+            &self.cli_servers,
             extra_explicit,
         )
     }
 
     /// Resolve the full ordered list of QuickJS extension files for a specific workspace `cwd`,
-    /// combining auto-discovered user/project extensions, `settings.json` entries (resolved
-    /// relative to `jimu_home`), and explicit CLI/caller `--extension` paths.
-    pub fn resolve_extension_paths(&self, cwd: &Path) -> Vec<PathBuf> {
-        let saved = crate::settings::UserSettings::load(&self.jimu_home);
-        discover_extension_paths(&self.jimu_home, cwd, &saved.extensions, &self.extensions)
+    /// combining auto-discovered user/trusted-project extensions with resolved settings and CLI paths.
+    pub fn resolve_extension_paths(&self) -> Vec<PathBuf> {
+        discover_extension_paths(
+            &self.jimu_home,
+            self.project_trusted.then_some(self.project_root.as_path()),
+            &self.extensions,
+        )
     }
+}
+
+pub async fn login(config: &HostConfig) -> Result<(), String> {
+    let http = config.env.transport()?;
+    crate::providers::login(&config.jimu_home, &http).await?;
+    let store = ProviderStore::new(config.provider_store_config());
+    store
+        .refresh_catalog(&http, jimu_ai::CancelToken::new())
+        .await;
+    Ok(())
+}
+
+pub async fn logout(config: &HostConfig) -> Result<(), String> {
+    ProviderStore::new(config.provider_store_config())
+        .logout()
+        .await?;
+    eprintln!("Signed out of ChatGPT.");
+    Ok(())
 }
 
 /// Active-branch preferences restored from a persisted JSONL session.
@@ -486,12 +539,11 @@ pub fn apply_session_model_on_open(
 /// Build the shared HTTP transport (or reuse an injected test override).
 pub fn build_http_transport(
     override_transport: Option<Arc<dyn HttpTransport>>,
+    env: &super::env::ResolvedEnv,
 ) -> Result<Arc<dyn HttpTransport>, String> {
     match override_transport {
         Some(transport) => Ok(transport),
-        None => Ok(Arc::new(ReqwestTransport::new().map_err(|err| {
-            format!("failed to initialize HTTP transport: {err}")
-        })?)),
+        None => Ok(Arc::new(env.transport()?)),
     }
 }
 
@@ -631,7 +683,7 @@ pub fn build_workspace_tools(
     cwd: &Path,
     transport: &Arc<dyn HttpTransport>,
     selection: &ToolSelection,
-    include_sleep: bool,
+    env: &super::env::ResolvedEnv,
     #[cfg_attr(target_os = "ios", allow(unused_variables))] bg_callback: Option<
         BackgroundEventCallback,
     >,
@@ -642,17 +694,17 @@ pub fn build_workspace_tools(
     }
 
     let enabled = selection.workspace_tool_set();
-    let workspace = WorkspaceToolsConfig::new(cwd)
+    let mut child_values: Vec<_> = env.values().collect();
+    if env.get("AI_AGENT").is_none() && !env.removed().any(|key| key == "AI_AGENT") {
+        child_values.push(("AI_AGENT".into(), "jimu".into()));
+    }
+    let mut workspace = WorkspaceToolsConfig::new(cwd)
         .with_enabled_tools(enabled.clone())
-        .with_env_provider(Arc::new(|| {
-            Box::pin(async {
-                if std::env::var_os("AI_AGENT").is_none() {
-                    vec![("AI_AGENT".to_string(), "jimu".to_string())]
-                } else {
-                    Vec::new()
-                }
-            })
+        .with_env_provider(Arc::new(move || {
+            let values = child_values.clone();
+            Box::pin(async move { values })
         }));
+    workspace.remove_env = env.removed().cloned().collect();
 
     let mut tools: Vec<Arc<dyn AgentTool>> = if enabled == BuiltinToolSet::empty() {
         Vec::new()
@@ -692,7 +744,7 @@ pub fn build_workspace_tools(
         }
     }
 
-    if include_sleep && selection.is_enabled("sleep") {
+    if selection.is_enabled("sleep") {
         tools.push(Arc::new(SleepTool::new(wake_gate)));
     }
 
@@ -722,10 +774,10 @@ pub struct LoadedExtensions {
 }
 
 /// Reserved names that QuickJS extensions may never claim (gateway tools + all built-in tools,
-/// even when a built-in tool is disabled via `--disable-tools`).
+/// even when a built-in tool is disabled via `--tools`).
 pub fn reserved_extension_tool_names(extra_existing: &HashSet<String>) -> HashSet<String> {
     let mut forbidden = extra_existing.clone();
-    forbidden.extend(["exec", "call_tool", "tool_search"].map(str::to_owned));
+    forbidden.extend(["call_tool", "tool_search"].map(str::to_owned));
     forbidden.extend(ALL_BUILTIN_TOOL_NAMES.iter().map(|name| (*name).to_owned()));
     forbidden
 }
@@ -747,28 +799,23 @@ pub fn validate_extension_tools(
     Ok(())
 }
 
-/// Discover QuickJS extension files across user (`~/.jimu/extensions/*.js`), project
-/// (`<cwd>/.jimu/extensions/*.js`), `settings.json` (`extensions`, resolved relative to
-/// `jimu_home`), and CLI `--extension` paths (resolved relative to the command-line cwd).
-///
-/// Auto-discovered files are sorted lexicographically by filename with project-level files
-/// overriding same-named user-level files, followed by explicit `settings_extensions` and
-/// `cli_extensions` (directories expanded to their JS entries and deduplicated by canonical path
-/// so the same extension file is never loaded twice).
+/// Discover user and trusted project extensions. Project files override user files of the same
+/// name. Append the resolved explicit entries, expand directories, and deduplicate by canonical path.
 pub fn discover_extension_paths(
     jimu_home: &Path,
-    cwd: &Path,
-    settings_extensions: &[PathBuf],
-    cli_extensions: &[PathBuf],
+    project_root: Option<&Path>,
+    explicit: &[PathBuf],
 ) -> Vec<PathBuf> {
     let mut by_name: std::collections::BTreeMap<String, PathBuf> =
         std::collections::BTreeMap::new();
 
     let user_dir = jimu_home.join("extensions");
-    let project_dir = cwd.join(".jimu").join("extensions");
+    let project_dir = project_root.map(|p| p.join(".jimu/extensions"));
 
     let mut auto_dirs = vec![user_dir.clone()];
-    if !paths_same_dir(&user_dir, &project_dir) {
+    if let Some(project_dir) = project_dir
+        && !paths_same_dir(&user_dir, &project_dir)
+    {
         auto_dirs.push(project_dir);
     }
 
@@ -801,18 +848,14 @@ pub fn discover_extension_paths(
     for (_, path) in by_name {
         push_unique(path);
     }
-    for raw in settings_extensions {
-        let resolved = expand_user_path(raw, jimu_home);
-        push_expanded_extension_path(resolved, &mut push_unique);
-    }
-    for path in cli_extensions {
+    for path in explicit {
         push_expanded_extension_path(path.clone(), &mut push_unique);
     }
 
     result
 }
 
-fn is_js_extension_file(path: &Path) -> bool {
+pub(super) fn is_js_extension_file(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs"))
@@ -847,7 +890,7 @@ fn push_expanded_extension_path(path: PathBuf, push_unique: &mut impl FnMut(Path
     }
 }
 
-fn expand_user_path(path: &Path, base_dir: &Path) -> PathBuf {
+pub(super) fn expand_user_path(path: &Path, base_dir: &Path) -> PathBuf {
     if let Some(s) = path.to_str()
         && let Some(rest) = s.strip_prefix("~/")
         && let Some(home) = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))
@@ -881,37 +924,16 @@ pub fn load_js_extensions(
     Ok(Some(LoadedExtensions { runtime, tools }))
 }
 
-/// Attach loaded JS extensions onto a [`KitSessionConfig`] (tools as deferred + hooks middleware).
-pub fn attach_extensions_to_config(
-    config: &mut KitSessionConfig,
-    extensions: &LoadedExtensions,
-) -> Result<(), String> {
-    let existing_names: HashSet<String> = config
-        .tools
-        .iter()
-        .map(|spec| spec.tool.definition().name)
-        .collect();
-    validate_extension_tools(&extensions.tools, &existing_names)?;
-    for tool in &extensions.tools {
-        config.tools.push(KitToolSpec::deferred(Arc::clone(tool)));
-    }
-    config
-        .middlewares
-        .push(Arc::clone(&extensions.runtime) as Arc<dyn AgentMiddleware>);
-    Ok(())
-}
-
 /// Consistent deferred gateway policy shared by all modes:
 /// expose resident `tool_search` & `call_tool` whenever built-in tools, codemode, extension
 /// tools, or MCP are enabled; omit them in pure `--no-tools` chat-only runs (including runs that
 /// only load UI-only / hook-only JS extensions with zero registered tools).
 pub fn should_enable_deferred_gateway(
     selection: &ToolSelection,
-    enable_codemode: bool,
     has_extension_tools: bool,
     has_mcp: bool,
 ) -> bool {
-    !selection.is_empty() || enable_codemode || has_extension_tools || has_mcp
+    !selection.is_empty() || has_extension_tools || has_mcp
 }
 
 /// Materialize built-in user docs (when `read` is enabled and no custom prompt was provided) and
@@ -932,4 +954,164 @@ pub fn resolve_system_prompt(
         None
     };
     crate::prompt::build_default_system_prompt(cwd, has_any_tools, docs_dir.as_deref())
+}
+
+pub type ToolWrapper<'a> = dyn Fn(Arc<dyn AgentTool>) -> Arc<dyn AgentTool> + 'a;
+
+/// Provider and MCP connections for one resolved configuration snapshot.
+pub struct HostConnections {
+    pub host: HostConfig,
+    pub transport: Arc<dyn HttpTransport>,
+    pub provider_store: Arc<ProviderStore>,
+    pub provider: Arc<dyn StreamProvider>,
+    pub mcp_hub: Arc<super::mcp::McpHub>,
+}
+
+impl HostConnections {
+    pub async fn open(
+        host: HostConfig,
+        cancel: jimu_ai::CancelToken,
+    ) -> Result<(Self, Vec<String>), String> {
+        let transport = build_http_transport(host.transport_override.clone(), &host.env)?;
+        let provider_store = Arc::new(ProviderStore::new(host.provider_store_config()));
+        provider_store
+            .refresh_catalog(&*transport, cancel.clone())
+            .await;
+        let mut warnings = provider_store.warnings();
+        let provider = build_auth_provider(
+            provider_store.clone(),
+            transport.clone(),
+            host.provider_override.clone(),
+            host.provider_override.is_some(),
+            true,
+        );
+        let (hub, mcp_warnings) = super::mcp::McpHub::connect(
+            host.resolve_mcp_entries(&[])?,
+            &host.env,
+            &host.cwd,
+            transport.clone(),
+            cancel,
+        )
+        .await
+        .map_err(|e| e.to_string())?;
+        warnings.extend(mcp_warnings);
+        Ok((
+            Self {
+                host,
+                transport,
+                provider_store,
+                provider,
+                mcp_hub: Arc::new(hub),
+            },
+            warnings,
+        ))
+    }
+}
+
+/// Per-session resources and protocol hooks supplied by the front end.
+pub struct SessionResources<'a> {
+    pub cwd: &'a Path,
+    pub transport: &'a Arc<dyn HttpTransport>,
+    pub additional_directories: &'a [PathBuf],
+    pub web_fetch: Option<Arc<WebFetchTool>>,
+    pub wrap_tool: Option<&'a ToolWrapper<'a>>,
+    pub extensions: Option<&'a LoadedExtensions>,
+    pub extension_middleware: Option<Arc<dyn AgentMiddleware>>,
+    pub has_mcp: bool,
+}
+
+pub struct OpenSession {
+    pub session: KitSession,
+    pub built_tools: BuiltWorkspaceTools,
+    pub system_prompt: String,
+}
+
+impl HostConfig {
+    pub fn session_options(&self, model: Model) -> KitSessionConfig {
+        let mut options = KitSessionConfig::new(model);
+        options.thinking_level = self.thinking;
+        options.fast = self.fast;
+        options.steering_mode = jimu_agent::QueueMode::All;
+        options.compaction.compaction_reserve_tokens = self.compact_tokens;
+        options
+    }
+
+    pub fn open_session(
+        &self,
+        provider: Arc<dyn StreamProvider>,
+        mut opts: KitSessionConfig,
+        resources: SessionResources<'_>,
+    ) -> Result<OpenSession, String> {
+        let cwd = resources.cwd;
+        opts.cwd = Some(cwd.to_string_lossy().into_owned());
+        opts.enable_codemode = self.tools.is_enabled("exec");
+        opts.skill_discovery = build_skill_discovery(
+            cwd,
+            &self.jimu_home,
+            self.skill_walk_boundary,
+            &self.skill_dirs,
+            resources.additional_directories,
+        );
+        opts.instruction_discovery = build_instruction_discovery(
+            (!self.instructions_disabled).then_some(&self.instructions),
+            cwd,
+            &self.jimu_home,
+            resources.additional_directories,
+        );
+        let sender = Arc::new(std::sync::OnceLock::<BackgroundEventSender>::new());
+        let slot = sender.clone();
+        let built_tools = build_workspace_tools(
+            cwd,
+            resources.transport,
+            &self.tools,
+            &self.env,
+            Some(make_background_callback(move || slot.get().cloned())),
+            resources.web_fetch,
+        );
+        for tool in &built_tools.tools {
+            let tool = match resources.wrap_tool {
+                Some(wrap) => wrap(tool.clone()),
+                None => tool.clone(),
+            };
+            opts.tools.push(KitToolSpec::resident(tool));
+        }
+        let mut js_middleware = resources.extension_middleware;
+        if let Some(ext) = resources.extensions {
+            validate_extension_tools(
+                &ext.tools,
+                &opts
+                    .tools
+                    .iter()
+                    .map(|t| t.tool.definition().name)
+                    .collect(),
+            )?;
+            opts.tools
+                .extend(ext.tools.iter().cloned().map(KitToolSpec::deferred));
+            js_middleware.get_or_insert_with(|| ext.runtime.clone());
+        }
+        if let Some(hook) = js_middleware {
+            opts.middlewares.insert(0, hook);
+        }
+        opts.enable_deferred_gateway = should_enable_deferred_gateway(
+            &self.tools,
+            resources.extensions.is_some_and(|e| !e.tools.is_empty()),
+            resources.has_mcp,
+        );
+        opts.system_prompt = resolve_system_prompt(
+            self.system_prompt.as_deref(),
+            cwd,
+            &self.jimu_home,
+            &self.tools,
+            opts.enable_deferred_gateway,
+        );
+        let system_prompt = opts.system_prompt.clone();
+        let session =
+            KitSession::new(provider, opts).map_err(|e| format!("Could not open session: {e}"))?;
+        let _ = sender.set(session.background_sender());
+        Ok(OpenSession {
+            session,
+            built_tools,
+            system_prompt,
+        })
+    }
 }

@@ -1,0 +1,3 @@
+Trust {project}?
+{sources}
+Load these project settings and extensions? [y/N]

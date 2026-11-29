@@ -1,15 +1,12 @@
 //! Thin ACP v1 protocol adapter over the global [`crate::providers::ProviderStore`].
 
+use crate::session::HostConfig;
 use crate::{
     acp::{
-        AcpConfig,
         rpc::{Result, failed, invalid},
         schema::v1 as acp,
     },
-    providers::{
-        CustomModel, Headers, ProviderRoute, ProviderStore, ProviderStoreConfig,
-        ProviderUpdateError, preset,
-    },
+    providers::{CustomModel, Headers, ProviderRoute, ProviderStore, ProviderUpdateError, preset},
 };
 use jimu_ai::{ApiKind, CancelToken, HttpTransport, Model, ThinkingLevel};
 use serde_json::Value;
@@ -23,9 +20,12 @@ pub(crate) struct Auth {
 }
 
 impl Auth {
-    pub(crate) fn new(config: AcpConfig) -> Self {
+    pub(crate) fn new(config: &HostConfig, parent: Option<&Auth>) -> Self {
         Self {
-            store: ProviderStore::new(ProviderStoreConfig::from(&config)),
+            store: match parent {
+                Some(auth) => auth.store.with_config(config.provider_store_config()),
+                None => ProviderStore::new(config.provider_store_config()),
+            },
         }
     }
 
@@ -67,9 +67,9 @@ impl Auth {
         self.store.authenticated_for(model)
     }
 
-    pub(crate) fn default_model(&self) -> Model {
+    pub(crate) fn startup_model(&self) -> Model {
         self.store
-            .default_model()
+            .startup_model()
             .unwrap_or_else(|| self.store.unconfigured_placeholder_model())
     }
 
