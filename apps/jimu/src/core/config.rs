@@ -1,4 +1,11 @@
-use super::{env::ResolvedEnv, mcp::McpServerConfig, tools::ToolSelection, trust};
+use super::{
+    command_tools::{CommandToolConfig, validate_command_tool},
+    env::ResolvedEnv,
+    hooks::{HooksConfig, validate_hooks_config},
+    mcp::McpServerConfig,
+    tools::ToolSelection,
+    trust,
+};
 use jimu_ai::ThinkingLevel;
 use jimu_kit::{InstructionDiscoveryConfig, WalkBoundary};
 use serde::{Deserialize, Serialize};
@@ -75,7 +82,8 @@ pub struct ResolvedConfig {
     pub instructions_disabled: bool,
     pub skill_dirs: Vec<PathBuf>,
     pub skill_walk_boundary: WalkBoundary,
-    pub extensions: Vec<PathBuf>,
+    pub command_tools: BTreeMap<String, CommandToolConfig>,
+    pub hooks: HooksConfig,
     pub mcp_servers: BTreeMap<String, McpServerConfig>,
     pub tools: ToolSelection,
     pub env: ResolvedEnv,
@@ -100,7 +108,8 @@ impl Default for ResolvedConfig {
             instructions_disabled: false,
             skill_dirs: Vec::new(),
             skill_walk_boundary: Default::default(),
-            extensions: Vec::new(),
+            command_tools: BTreeMap::new(),
+            hooks: HooksConfig::default(),
             mcp_servers: BTreeMap::new(),
             tools: Default::default(),
             env: Default::default(),
@@ -256,12 +265,26 @@ impl ResolvedConfig {
                     continue;
                 }
             }
-            if matches!(key.as_str(), "mcp_servers" | "env")
+            if matches!(key.as_str(), "mcp_servers" | "env" | "command_tools")
                 && let Some(map) = v.as_object()
             {
                 for (name, entry) in map {
                     let result = if key == "env" {
                         decode(entry).and_then(|value| self.env.set(name, value))
+                    } else if key == "command_tools" {
+                        if entry.is_null() {
+                            self.command_tools.remove(name);
+                            Ok(())
+                        } else {
+                            decode::<CommandToolConfig>(entry).and_then(|mut tool| {
+                                tool.base_dir = Some(base.to_path_buf());
+                                if !tool.disabled {
+                                    validate_command_tool(name, &tool)?;
+                                }
+                                self.command_tools.insert(name.clone(), tool);
+                                Ok(())
+                            })
+                        }
                     } else if entry.is_null() {
                         self.mcp_servers.remove(name);
                         Ok(())
@@ -277,6 +300,20 @@ impl ResolvedConfig {
                     };
                     if let Err(e) = result {
                         self.warnings.push(format!("{label}: {key}.{name}: {e}"));
+                    }
+                }
+                continue;
+            }
+            if key == "hooks" {
+                if v.is_null() {
+                    self.hooks = HooksConfig::default();
+                } else {
+                    match decode::<HooksConfig>(v).and_then(|parsed| {
+                        validate_hooks_config(&parsed)?;
+                        Ok(parsed)
+                    }) {
+                        Ok(parsed) => self.hooks.extend(parsed),
+                        Err(e) => self.warnings.push(format!("{label}: hooks: {e}")),
                     }
                 }
                 continue;
@@ -343,7 +380,6 @@ impl ResolvedConfig {
             "skills.walk_boundary" => self.skill_walk_boundary = parse_walk_boundary(decode(v)?)?,
             "instructions.files" => merge_paths(&mut self.instructions.extra_files, v, base)?,
             "skills.dirs" => merge_paths(&mut self.skill_dirs, v, base)?,
-            "extensions" => merge_paths(&mut self.extensions, v, base)?,
             "tools" => {
                 let names = decode::<Vec<&str>>(v)?;
                 let mut valid = Vec::new();

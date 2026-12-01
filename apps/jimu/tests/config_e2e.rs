@@ -23,13 +23,17 @@ fn layers_filter_merge_resources_and_save_only_the_changed_preference() {
     let root = base.join("project");
     let project = root.join(".jimu");
     let overlay = root.join("overrides/settings.json");
-    let user = json!({"model":"user","custom":{"keep":1},"extensions":["user.js"],
+    let user = json!({"model":"user","custom":{"keep":1},
+        "command_tools":{"user_tool":{"command":"echo user","description":"user tool"}},
+        "hooks":{"Stop":[{"hooks":[{"type":"command","command":"true"}]}]},
         "instructions":{"files":["user.md"]},"skills":{"dirs":["user-skills"]},
         "tui":{"theme":"light","show_header":true,"status_line":{"command":"user"}}});
-    let shared = json!({"model":"project","tools":["+apply_patch"],"extensions":["project.js"],
+    let shared = json!({"model":"project","tools":["+apply_patch"],
+        "command_tools":{"proj_tool":{"command":"echo proj","description":"proj tool"}},
         "instructions":{"files":["project.md"]},"skills":{"dirs":["project-skills"]},
         "tui":{"theme":"blocked","show_header":false,"status_line":{"command":"blocked"}}});
-    let local = json!({"model":"local","tools":["-exec"],"extensions":["-project.js"],
+    let local = json!({"model":"local","tools":["-exec"],
+        "command_tools":{"proj_tool":null},
         "instructions":{"files":["-project.md"]},"skills":{"dirs":["-project-skills"]},
         "tui":{"theme":"dark","show_header":false,"status_line":{"command":"local"}}});
     write_json(&home.join("settings.json"), &user);
@@ -37,7 +41,8 @@ fn layers_filter_merge_resources_and_save_only_the_changed_preference() {
     write_json(&project.join("settings.local.json"), &local);
     write_json(
         &overlay,
-        &json!({"model":"file","extensions":["extra.js"],
+        &json!({"model":"file",
+        "command_tools":{"extra_tool":{"command":"echo extra","description":"extra tool"}},
         "instructions":{"files":["extra.md"]},"skills":{"dirs":["extra-skills"]},
         "tui":{"theme":"terminal","show_header":true,"status_line":{"command":"overlay"}}}),
     );
@@ -66,7 +71,8 @@ fn layers_filter_merge_resources_and_save_only_the_changed_preference() {
                     .any(|w| w.contains("project settings cannot set tui"))
             );
             assert!(cfg.tools.is_enabled("apply_patch") && cfg.tools.is_enabled("exec"));
-            assert!(cfg.extensions.contains(&project.join("project.js")));
+            assert!(cfg.command_tools.contains_key("proj_tool"));
+            assert_eq!(cfg.hooks.stop.len(), 1);
             assert!(
                 cfg.instructions
                     .extra_files
@@ -90,7 +96,8 @@ fn layers_filter_merge_resources_and_save_only_the_changed_preference() {
     assert!(cfg.tui.show_header);
     assert_eq!(cfg.tui.status_line.unwrap().command, "overlay");
     let dir = overlay.parent().unwrap();
-    assert_eq!(cfg.extensions, [home.join("user.js"), dir.join("extra.js")]);
+    let tool_names: Vec<&str> = cfg.command_tools.keys().map(String::as_str).collect();
+    assert_eq!(tool_names, ["extra_tool", "user_tool"]);
     assert_eq!(
         cfg.instructions.extra_files,
         [home.join("user.md"), dir.join("extra.md")]
@@ -205,7 +212,6 @@ async fn tui_trust_choices_load_project_settings_and_report_resumable_args() {
             "openai-completions",
             "--base-url",
             &model.url,
-            "--no-session",
         ])
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap())
@@ -227,6 +233,8 @@ async fn tui_trust_choices_load_project_settings_and_report_resumable_args() {
                 "{\n  \"fast\":true\n}",
                 "--fast=off",
             ]);
+        } else {
+            cmd.arg("--no-session");
         }
         cmd.arg("hello");
         let mut terminal = rexpect::session::spawn_command(cmd, None).unwrap();
@@ -276,6 +284,18 @@ async fn tui_trust_choices_load_project_settings_and_report_resumable_args() {
             argv.iter().any(|arg| arg == "--trust-project"),
             answer.is_none()
         );
+        if answer.is_none() {
+            let resume_pair = argv
+                .windows(2)
+                .find(|args| args[0] == "--resume")
+                .unwrap_or_else(|| panic!("expected --resume <id> in OSC 7577 argv: {argv:?}"));
+            assert!(
+                !resume_pair[1].contains('/') && !resume_pair[1].ends_with(".jsonl"),
+                "expected session id rather than jsonl path: {argv:?}"
+            );
+        } else {
+            assert!(argv.iter().any(|arg| arg == "--no-session"), "{argv:?}");
+        }
         let status = format!("STATUS-{expected_env}");
         if !startup_output.contains(&status) {
             terminal.exp_string(&status).unwrap();

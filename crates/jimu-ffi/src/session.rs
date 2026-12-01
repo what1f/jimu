@@ -7,21 +7,21 @@ use crate::types::{
 use futures_channel::oneshot;
 use futures_executor::ThreadPool;
 use futures_util::StreamExt;
-use jimu_agent::{Agent, AgentConfig, AgentEvent, AgentMessage, AgentMiddleware, AgentTool};
+use jimu_agent::{Agent, AgentConfig, AgentEvent, AgentMessage, AgentTool};
 use jimu_ai::{
     AssistantMessageEvent, CacheRetention, CancelToken, Client, Message, Model,
     SimpleStreamOptions, StopReason, ThinkingLevel, ToolDefinition, UserMessage,
+    is_context_overflow_error,
 };
-use jimu_js::{JsExtensionConfig, JsExtensionRuntime};
 use jimu_kit::{
     CALL_TOOL_NAME, CODEMODE_EXEC_TOOL_NAME, CallToolGateway, CodemodeExecTool,
     DeferredToolRegistry, InstructionContextState, SKILLS_CONTEXT_NAME, SkillCatalog,
     SkillContextState, SkillDiscoveryConfig, TOOL_SEARCH_NAME, ToolSchemaBudget, ToolSearchTool,
 };
 use jimu_session::{
-    CompactionConfig, CompactionResult, JsonlSessionStore, MemorySessionStore, SessionConfig,
-    SessionEntry, SessionEntryPayload, SessionEvent, SessionManager, SessionStore,
-    prepare_flushed_prompt,
+    AutoCompactionGuard, CompactionConfig, CompactionResult, JsonlSessionStore, MemorySessionStore,
+    MidTurnCompactionMiddleware, SessionConfig, SessionEntry, SessionEntryPayload, SessionEvent,
+    SessionManager, SessionStore, estimate_agent_message_tokens, prepare_flushed_prompt,
 };
 use serde_json::Map;
 use std::collections::{HashMap, HashSet};
@@ -125,6 +125,7 @@ pub struct FfiSession {
     provider: Arc<Client>,
     agent: Agent,
     session: Arc<Mutex<SessionManager>>,
+    auto_compact_guard: Arc<AutoCompactionGuard>,
     deferred_registry: Arc<DeferredToolRegistry>,
     skills: Arc<Mutex<SkillCatalog>>,
     skill_discovery: Option<SkillDiscoveryConfig>,
@@ -134,7 +135,6 @@ pub struct FfiSession {
     had_deferred_catalog: Mutex<bool>,
     tool_callbacks: SendToolCallbacks,
     next_tool_call_id: Arc<AtomicU64>,
-    js_runtime: Option<JsExtensionRuntime>,
     api_key: Mutex<Option<String>>,
     cache_retention: CacheRetention,
     headers: Vec<(String, Option<String>)>,
@@ -264,27 +264,6 @@ impl FfiSession {
                 .unwrap_or_default(),
         ));
 
-        // Load optional QuickJS extensions (`jimu-js`).
-        let mut middlewares: Vec<Arc<dyn AgentMiddleware>> = Vec::new();
-        let mut js_runtime: Option<JsExtensionRuntime> = None;
-        if let Some(js_cfg) = config.js_extensions
-            && !js_cfg.sources.is_empty()
-        {
-            let rt_cfg: JsExtensionConfig = js_cfg.into();
-            let rt = JsExtensionRuntime::new(rt_cfg)
-                .map_err(|e| format!("failed to load JS extensions: {e}"))?;
-            for tool in rt.tools() {
-                if !resident
-                    .iter()
-                    .any(|t| t.definition().name == tool.definition().name)
-                {
-                    resident.push(tool);
-                }
-            }
-            middlewares.push(Arc::new(rt.clone()));
-            js_runtime = Some(rt);
-        }
-
         deferred_registry.upsert(deferred);
 
         // Keep deferred gateway resident when enabled so dynamic deferred tool updates
@@ -302,10 +281,9 @@ impl FfiSession {
                 .iter()
                 .any(|t| t.definition().name == CALL_TOOL_NAME)
             {
-                resident.push(Arc::new(
-                    CallToolGateway::new(Arc::clone(&deferred_registry))
-                        .with_middlewares(middlewares.clone()),
-                ));
+                resident.push(Arc::new(CallToolGateway::new(Arc::clone(
+                    &deferred_registry,
+                ))));
             }
         }
 
@@ -318,14 +296,11 @@ impl FfiSession {
             // a strong Arc cycle back to itself.
             let resident_tools_handle = Arc::new(Mutex::new(resident.clone()));
             let cm_opts = config.codemode_options.map(Into::into).unwrap_or_default();
-            let exec_tool: Arc<dyn AgentTool> = Arc::new(
-                CodemodeExecTool::new(
-                    resident_tools_handle,
-                    Arc::clone(&deferred_registry),
-                    cm_opts,
-                )
-                .with_middlewares(middlewares.clone()),
-            );
+            let exec_tool: Arc<dyn AgentTool> = Arc::new(CodemodeExecTool::new(
+                resident_tools_handle,
+                Arc::clone(&deferred_registry),
+                cm_opts,
+            ));
             resident.push(exec_tool);
         }
 
@@ -366,6 +341,9 @@ impl FfiSession {
             had_deferred_catalog = true;
         }
 
+        let session = Arc::new(Mutex::new(session_manager));
+        let auto_compact_guard = Arc::new(AutoCompactionGuard::new());
+
         let mut agent_cfg = AgentConfig::new(config.model)
             .with_system_prompt(reconstructed.system_prompt)
             .with_tools(resident)
@@ -375,7 +353,12 @@ impl FfiSession {
             .with_steering_mode(config.steering_mode)
             .with_follow_up_mode(config.follow_up_mode)
             .with_rollback_first_turn_on_failure(config.rollback_first_turn_on_failure);
-        agent_cfg.middlewares = middlewares;
+        agent_cfg
+            .middlewares
+            .push(Arc::new(MidTurnCompactionMiddleware::new(
+                Arc::clone(&session),
+                Arc::clone(&auto_compact_guard),
+            )));
         agent_cfg.api_key = config.api_key.clone();
         agent_cfg.temperature = config.temperature;
         agent_cfg.max_tokens = config.max_tokens;
@@ -391,7 +374,8 @@ impl FfiSession {
         Ok(Arc::new(Self {
             provider,
             agent,
-            session: Arc::new(Mutex::new(session_manager)),
+            session,
+            auto_compact_guard,
             deferred_registry,
             skills,
             skill_discovery,
@@ -401,7 +385,6 @@ impl FfiSession {
             had_deferred_catalog: Mutex::new(had_deferred_catalog),
             tool_callbacks: tool_cb,
             next_tool_call_id,
-            js_runtime,
             api_key: Mutex::new(config.api_key),
             cache_retention: config.cache_retention,
             headers: config.headers,
@@ -475,26 +458,12 @@ impl FfiSession {
             });
         }
 
-        let user_msg = Message::User(
+        let user_msg: AgentMessage = Message::User(
             UserMessage::parts(req.content, now_ms())
                 .with_id(req.id)
                 .with_meta(req.is_meta),
         )
         .into();
-
-        let (prompt_messages, flushed_count, flushed_events) =
-            match self.prepare_turn_prompt_messages(user_msg) {
-                Ok(v) => v,
-                Err(err) => {
-                    self.set_active_phase(ActiveRunPhase::Settling);
-                    let _ = self.agent.drain_steering();
-                    let waiters = self.finish_active_run();
-                    for w in waiters {
-                        let _ = w.send(());
-                    }
-                    return Err((JimuStatus::ErrIo, err));
-                }
-            };
 
         let this = Arc::clone(self);
         global_pool().spawn_ok(async move {
@@ -505,6 +474,79 @@ impl FfiSession {
                     on_event(ctx.as_ptr(), cstr.as_ptr());
                 }
             };
+
+            // Pre-Turn auto-compaction: compact existing history BEFORE appending the incoming
+            // prompt whenever current context + incoming prompt tokens cross the threshold.
+            let incoming_tokens = estimate_agent_message_tokens(&user_msg);
+            if !prompt_cancel.is_cancelled()
+                && !this.is_closed()
+                && !this.auto_compact_guard.circuit_open()
+            {
+                let needs_pre_turn = {
+                    let model = this.agent.model();
+                    let session = this.session.lock().unwrap_or_else(|e| e.into_inner());
+                    session.needs_compaction_with_extra(&model, incoming_tokens)
+                };
+                if needs_pre_turn {
+                    this.set_active_phase(ActiveRunPhase::Settling);
+                    match this
+                        .run_compaction_internal(
+                            true,
+                            incoming_tokens,
+                            false,
+                            Some(&emit),
+                            prompt_cancel.clone(),
+                        )
+                        .await
+                    {
+                        Ok(_) => {}
+                        Err(_) if prompt_cancel.is_cancelled() || this.is_closed() => {}
+                        Err(_) => {
+                            this.auto_compact_guard.record_failure();
+                        }
+                    }
+                    if !prompt_cancel.is_cancelled() && !this.is_closed() {
+                        this.set_active_phase(ActiveRunPhase::PreparingPrompt);
+                    }
+                }
+            }
+
+            if prompt_cancel.is_cancelled() || this.is_closed() {
+                this.set_active_phase(ActiveRunPhase::Settling);
+                let _ = this.agent.drain_steering();
+                this.restore_persisted_messages();
+                emit(&FfiEvent::TurnEnded {
+                    stop_reason: StopReason::Aborted,
+                    user_message_kept: false,
+                    error_message: Some("Operation aborted".to_string()),
+                });
+                let waiters = this.finish_active_run();
+                on_done(ctx.as_ptr(), JimuStatus::Ok, std::ptr::null());
+                for w in waiters {
+                    let _ = w.send(());
+                }
+                return;
+            }
+
+            let (prompt_messages, flushed_count, flushed_events) =
+                match this.prepare_turn_prompt_messages(user_msg.clone()) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        this.set_active_phase(ActiveRunPhase::Settling);
+                        let _ = this.agent.drain_steering();
+                        let waiters = this.finish_active_run();
+                        let err_c = CString::new(err).ok();
+                        on_done(
+                            ctx.as_ptr(),
+                            JimuStatus::ErrIo,
+                            err_c.as_ref().map_or(std::ptr::null(), |c| c.as_ptr()),
+                        );
+                        for w in waiters {
+                            let _ = w.send(());
+                        }
+                        return;
+                    }
+                };
 
             for ev in flushed_events {
                 if let SessionEvent::ContextAppended { name, text } = ev {
@@ -529,8 +571,7 @@ impl FfiSession {
                 return;
             }
 
-            let stream_res = this.agent.prompt_messages_stream(prompt_messages);
-            let mut agent_stream = match stream_res {
+            let first_stream = match this.agent.prompt_messages_stream(prompt_messages) {
                 Ok(s) => s,
                 Err(err) => {
                     this.set_active_phase(ActiveRunPhase::Settling);
@@ -548,180 +589,397 @@ impl FfiSession {
                     return;
                 }
             };
-            if prompt_cancel.is_cancelled() || this.is_closed() {
-                this.set_active_phase(ActiveRunPhase::Settling);
-                this.agent.abort_now();
-            } else {
-                this.set_active_phase(ActiveRunPhase::Prompting);
-            }
 
-            let mut seen_ends = 0usize;
-            let mut deferred_persist: Vec<AgentMessage> = Vec::new();
             let persistence_error: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
             let mut last_stop_reason = StopReason::Stop;
             let mut last_error_message: Option<String> = None;
             let mut user_message_kept = true;
+            let mut reactive_retry_used_for_step = false;
+            let mut next_stream = Some((first_stream, flushed_count));
 
-            while let Some(ev) = agent_stream.next().await {
-                match &ev {
-                    AgentEvent::MessageEnd { message } => {
-                        if let AgentMessage::Llm(Message::Assistant(assistant)) = message {
-                            for (content_index, block) in assistant.content.iter().enumerate() {
-                                let data = match block {
-                                    jimu_ai::AssistantBlock::Provider(p) => p.data.clone(),
-                                    jimu_ai::AssistantBlock::Text(t)
-                                        if !t.annotations.is_empty() =>
-                                    {
-                                        serde_json::json!({"annotations": t.annotations})
+            while let Some((mut agent_stream, skip_ends)) = next_stream.take() {
+                if prompt_cancel.is_cancelled() || this.is_closed() {
+                    this.set_active_phase(ActiveRunPhase::Settling);
+                    this.agent.abort_now();
+                } else {
+                    this.set_active_phase(ActiveRunPhase::Prompting);
+                }
+
+                let mut seen_ends = 0usize;
+                let mut deferred_persist: Vec<AgentMessage> = Vec::new();
+                let mut segment_failed = false;
+                let mut pending_overflow: Option<(AgentMessage, StopReason, Option<String>)> = None;
+
+                while let Some(ev) = agent_stream.next().await {
+                    if pending_overflow.is_some() {
+                        if let AgentEvent::AgentEnd {
+                            user_message_kept: kept,
+                            ..
+                        } = &ev
+                        {
+                            user_message_kept = *kept;
+                        }
+                        continue;
+                    }
+
+                    match &ev {
+                        AgentEvent::MessageEnd { message } => {
+                            let is_recoverable_overflow = matches!(
+                                message,
+                                AgentMessage::Llm(Message::Assistant(a))
+                                    if a.stop_reason == StopReason::Error
+                                        && a.error_message
+                                            .as_deref()
+                                            .is_some_and(is_context_overflow_error)
+                            ) && !reactive_retry_used_for_step
+                                && !prompt_cancel.is_cancelled()
+                                && !this.is_closed()
+                                && persistence_error
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .is_none()
+                                && this.can_attempt_reactive_compaction();
+
+                            if is_recoverable_overflow {
+                                if let AgentMessage::Llm(Message::Assistant(a)) = message {
+                                    pending_overflow = Some((
+                                        message.clone(),
+                                        a.stop_reason,
+                                        a.error_message.clone(),
+                                    ));
+                                }
+                                seen_ends += 1;
+                                continue;
+                            }
+
+                            if let AgentMessage::Llm(Message::Assistant(assistant)) = message {
+                                if !matches!(
+                                    assistant.stop_reason,
+                                    StopReason::Error | StopReason::Aborted
+                                ) {
+                                    reactive_retry_used_for_step = false;
+                                }
+                                for (content_index, block) in assistant.content.iter().enumerate() {
+                                    let data = match block {
+                                        jimu_ai::AssistantBlock::Provider(p) => p.data.clone(),
+                                        jimu_ai::AssistantBlock::Text(t)
+                                            if !t.annotations.is_empty() =>
+                                        {
+                                            serde_json::json!({"annotations": t.annotations})
+                                        }
+                                        _ => continue,
+                                    };
+                                    emit(&FfiEvent::ProviderOutput {
+                                        content_index,
+                                        data,
+                                    });
+                                }
+                            }
+                            if seen_ends >= skip_ends {
+                                if this.rollback_first_turn_on_failure {
+                                    deferred_persist.push(message.clone());
+                                } else {
+                                    let persist_res = {
+                                        let mut session =
+                                            this.session.lock().unwrap_or_else(|e| e.into_inner());
+                                        session.append_message(message.clone())
+                                    };
+                                    if let Err(err) = persist_res {
+                                        let mut slot = persistence_error
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner());
+                                        if slot.is_none() {
+                                            *slot = Some(format!(
+                                                "failed to persist session message: {err}"
+                                            ));
+                                        }
+                                        drop(slot);
+                                        this.agent.abort_now();
                                     }
-                                    _ => continue,
-                                };
-                                emit(&FfiEvent::ProviderOutput {
-                                    content_index,
-                                    data,
+                                }
+                            }
+                            seen_ends += 1;
+                        }
+                        AgentEvent::TurnStart => {
+                            emit(&FfiEvent::TurnStarted);
+                        }
+                        AgentEvent::MessageUpdate {
+                            assistant_message_event,
+                            ..
+                        } => match assistant_message_event {
+                            AssistantMessageEvent::TextDelta {
+                                content_index,
+                                delta,
+                            } => {
+                                emit(&FfiEvent::TextDelta {
+                                    content_index: *content_index,
+                                    delta: delta.clone(),
                                 });
                             }
+                            AssistantMessageEvent::ThinkingDelta {
+                                content_index,
+                                delta,
+                            } => {
+                                emit(&FfiEvent::ThinkingDelta {
+                                    content_index: *content_index,
+                                    delta: delta.clone(),
+                                });
+                            }
+                            _ => {}
+                        },
+                        AgentEvent::ToolExecutionStart {
+                            tool_call_id,
+                            tool_name,
+                            args,
+                        } => {
+                            emit(&FfiEvent::ToolStarted {
+                                tool_call_id: tool_call_id.clone(),
+                                tool_name: tool_name.clone(),
+                                args: args.clone(),
+                            });
                         }
-                        if seen_ends >= flushed_count {
-                            if this.rollback_first_turn_on_failure {
-                                deferred_persist.push(message.clone());
-                            } else {
-                                let persist_res = {
-                                    let mut session =
-                                        this.session.lock().unwrap_or_else(|e| e.into_inner());
-                                    session.append_message(message.clone())
-                                };
-                                if let Err(err) = persist_res {
-                                    let mut slot =
-                                        persistence_error.lock().unwrap_or_else(|e| e.into_inner());
-                                    if slot.is_none() {
-                                        *slot = Some(format!(
-                                            "failed to persist session message: {err}"
-                                        ));
+                        AgentEvent::ToolExecutionUpdate {
+                            tool_call_id,
+                            tool_name,
+                            args,
+                            partial_result,
+                        } => {
+                            emit(&FfiEvent::ToolUpdated {
+                                tool_call_id: tool_call_id.clone(),
+                                tool_name: tool_name.clone(),
+                                args: args.clone(),
+                                partial_result: partial_result.clone(),
+                            });
+                        }
+                        AgentEvent::ToolExecutionEnd {
+                            tool_call_id,
+                            tool_name,
+                            result,
+                            is_error,
+                        } => {
+                            emit(&FfiEvent::ToolFinished {
+                                tool_call_id: tool_call_id.clone(),
+                                tool_name: tool_name.clone(),
+                                result: result.clone(),
+                                is_error: *is_error,
+                            });
+                        }
+                        AgentEvent::RequestUsage {
+                            model,
+                            provider,
+                            usage,
+                        } => {
+                            emit(&FfiEvent::RequestUsage {
+                                model: model.clone(),
+                                provider: provider.clone(),
+                                usage: usage.clone(),
+                            });
+                        }
+                        AgentEvent::Steered { id, text } => {
+                            emit(&FfiEvent::Steered {
+                                id: id.clone(),
+                                text: text.clone(),
+                            });
+                        }
+                        AgentEvent::TurnEnd { message, .. } => {
+                            last_stop_reason = message.stop_reason;
+                            last_error_message = message.error_message.clone();
+                            segment_failed |= matches!(
+                                message.stop_reason,
+                                StopReason::Aborted | StopReason::Error
+                            );
+                        }
+                        AgentEvent::AgentEnd {
+                            user_message_kept: kept,
+                            ..
+                        } => {
+                            user_message_kept = *kept;
+                        }
+                        AgentEvent::AgentStart | AgentEvent::MessageStart { .. } => {}
+                    }
+                }
+
+                drop(agent_stream);
+                this.agent.wait_for_idle().await;
+
+                let persist_err = persistence_error
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .clone();
+                if persist_err.is_some() {
+                    this.restore_persisted_messages();
+                    break;
+                }
+
+                if this.rollback_first_turn_on_failure && user_message_kept {
+                    let mut session = this.session.lock().unwrap_or_else(|e| e.into_inner());
+                    for msg in std::mem::take(&mut deferred_persist) {
+                        if let Err(err) = session.append_message(msg) {
+                            let mut slot =
+                                persistence_error.lock().unwrap_or_else(|e| e.into_inner());
+                            if slot.is_none() {
+                                *slot = Some(format!("failed to persist session message: {err}"));
+                            }
+                            break;
+                        }
+                    }
+                }
+
+                // 1. Reactive overflow recovery: compact committed history and retry this step once.
+                if let Some((overflow_msg, stop_reason, err_msg)) = pending_overflow {
+                    reactive_retry_used_for_step = true;
+                    this.restore_persisted_messages();
+                    this.set_active_phase(ActiveRunPhase::Settling);
+
+                    let rolled_back_prompt =
+                        this.rollback_first_turn_on_failure && !user_message_kept;
+                    let recovered = match this
+                        .run_compaction_internal(
+                            false,
+                            0,
+                            !rolled_back_prompt,
+                            Some(&emit),
+                            prompt_cancel.clone(),
+                        )
+                        .await
+                    {
+                        Ok(Some(_)) if !prompt_cancel.is_cancelled() && !this.is_closed() => {
+                            if rolled_back_prompt {
+                                match this.prepare_turn_prompt_messages(user_msg.clone()) {
+                                    Ok((msgs, flushed, events)) => {
+                                        for ev in events {
+                                            if let SessionEvent::ContextAppended { name, text } = ev
+                                            {
+                                                emit(&FfiEvent::ContextAppended { name, text });
+                                            }
+                                        }
+                                        match this.agent.prompt_messages_stream(msgs) {
+                                            Ok(s) => {
+                                                next_stream = Some((s, flushed));
+                                                true
+                                            }
+                                            Err(_) => false,
+                                        }
                                     }
-                                    drop(slot);
-                                    this.agent.abort_now();
+                                    Err(_) => false,
+                                }
+                            } else {
+                                match this.agent.continue_stream() {
+                                    Ok(s) => {
+                                        next_stream = Some((s, 0));
+                                        true
+                                    }
+                                    Err(_) => false,
                                 }
                             }
                         }
-                        seen_ends += 1;
-                    }
-                    AgentEvent::TurnStart => {
-                        emit(&FfiEvent::TurnStarted);
-                    }
-                    AgentEvent::MessageUpdate {
-                        assistant_message_event,
-                        ..
-                    } => match assistant_message_event {
-                        AssistantMessageEvent::TextDelta {
-                            content_index,
-                            delta,
-                        } => {
-                            emit(&FfiEvent::TextDelta {
-                                content_index: *content_index,
-                                delta: delta.clone(),
-                            });
+                        Ok(_) => false,
+                        Err(_) => {
+                            this.auto_compact_guard.record_failure();
+                            false
                         }
-                        AssistantMessageEvent::ThinkingDelta {
-                            content_index,
-                            delta,
-                        } => {
-                            emit(&FfiEvent::ThinkingDelta {
-                                content_index: *content_index,
-                                delta: delta.clone(),
-                            });
+                    };
+
+                    if recovered {
+                        continue;
+                    }
+
+                    if !rolled_back_prompt {
+                        let _ = this
+                            .session
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .append_message(overflow_msg);
+                        this.restore_persisted_messages();
+                    }
+                    last_stop_reason = stop_reason;
+                    last_error_message = err_msg;
+                    break;
+                }
+
+                // 2. Mid-Turn proactive compaction: paused cleanly before next LLM step.
+                if !segment_failed
+                    && !prompt_cancel.is_cancelled()
+                    && !this.is_closed()
+                    && this.agent.last_run_paused()
+                {
+                    this.set_active_phase(ActiveRunPhase::Settling);
+                    if !this.auto_compact_guard.circuit_open() {
+                        match this
+                            .run_compaction_internal(
+                                true,
+                                0,
+                                true,
+                                Some(&emit),
+                                prompt_cancel.clone(),
+                            )
+                            .await
+                        {
+                            Ok(Some(_)) => {
+                                let model = this.agent.model();
+                                let still_above = this
+                                    .session
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .needs_compaction(&model);
+                                if still_above {
+                                    this.auto_compact_guard.skip_next_pause();
+                                }
+                            }
+                            Ok(None) => {
+                                this.auto_compact_guard.skip_next_pause();
+                            }
+                            Err(_) if prompt_cancel.is_cancelled() || this.is_closed() => {}
+                            Err(_) => {
+                                this.auto_compact_guard.record_failure();
+                            }
                         }
-                        _ => {}
-                    },
-                    AgentEvent::ToolExecutionStart {
-                        tool_call_id,
-                        tool_name,
-                        args,
-                    } => {
-                        emit(&FfiEvent::ToolStarted {
-                            tool_call_id: tool_call_id.clone(),
-                            tool_name: tool_name.clone(),
-                            args: args.clone(),
-                        });
                     }
-                    AgentEvent::ToolExecutionUpdate {
-                        tool_call_id,
-                        tool_name,
-                        args,
-                        partial_result,
-                    } => {
-                        emit(&FfiEvent::ToolUpdated {
-                            tool_call_id: tool_call_id.clone(),
-                            tool_name: tool_name.clone(),
-                            args: args.clone(),
-                            partial_result: partial_result.clone(),
-                        });
+                    if !prompt_cancel.is_cancelled()
+                        && !this.is_closed()
+                        && let Ok(s) = this.agent.continue_stream()
+                    {
+                        next_stream = Some((s, 0));
+                        continue;
                     }
-                    AgentEvent::ToolExecutionEnd {
-                        tool_call_id,
-                        tool_name,
-                        result,
-                        is_error,
-                    } => {
-                        emit(&FfiEvent::ToolFinished {
-                            tool_call_id: tool_call_id.clone(),
-                            tool_name: tool_name.clone(),
-                            result: result.clone(),
-                            is_error: *is_error,
-                        });
+                }
+
+                // 3. Queued steer/follow-up continuation: compact if needed before resuming.
+                if !segment_failed
+                    && !prompt_cancel.is_cancelled()
+                    && !this.is_closed()
+                    && this.agent.has_queued_messages()
+                {
+                    this.set_active_phase(ActiveRunPhase::Settling);
+                    if !this.auto_compact_guard.circuit_open()
+                        && this
+                            .run_compaction_internal(
+                                true,
+                                0,
+                                true,
+                                Some(&emit),
+                                prompt_cancel.clone(),
+                            )
+                            .await
+                            .is_err()
+                        && !prompt_cancel.is_cancelled()
+                        && !this.is_closed()
+                    {
+                        this.auto_compact_guard.record_failure();
                     }
-                    AgentEvent::RequestUsage {
-                        model,
-                        provider,
-                        usage,
-                    } => {
-                        emit(&FfiEvent::RequestUsage {
-                            model: model.clone(),
-                            provider: provider.clone(),
-                            usage: usage.clone(),
-                        });
+                    if !prompt_cancel.is_cancelled()
+                        && !this.is_closed()
+                        && let Ok(s) = this.agent.continue_stream()
+                    {
+                        next_stream = Some((s, 0));
+                        continue;
                     }
-                    AgentEvent::Steered { id, text } => {
-                        emit(&FfiEvent::Steered {
-                            id: id.clone(),
-                            text: text.clone(),
-                        });
-                    }
-                    AgentEvent::TurnEnd { message, .. } => {
-                        last_stop_reason = message.stop_reason;
-                        last_error_message = message.error_message.clone();
-                    }
-                    AgentEvent::AgentEnd {
-                        user_message_kept: kept,
-                        ..
-                    } => {
-                        this.set_active_phase(ActiveRunPhase::Settling);
-                        user_message_kept = *kept;
-                    }
-                    AgentEvent::AgentStart | AgentEvent::MessageStart { .. } => {}
                 }
             }
 
-            // Transition to Settling before draining/auto-compaction so mid-compaction `steer`
-            // calls are rejected instead of enqueued after the active turn has ended.
+            // Transition to Settling and clear any late unconsumed steer that raced with AgentEnd
+            // so it cannot leak into the next independent turn.
             this.set_active_phase(ActiveRunPhase::Settling);
-
-            if this.rollback_first_turn_on_failure && user_message_kept {
-                let mut session = this.session.lock().unwrap_or_else(|e| e.into_inner());
-                for msg in deferred_persist {
-                    if let Err(err) = session.append_message(msg) {
-                        let mut slot = persistence_error.lock().unwrap_or_else(|e| e.into_inner());
-                        if slot.is_none() {
-                            *slot = Some(format!("failed to persist session message: {err}"));
-                        }
-                        break;
-                    }
-                }
-            }
-
-            // Ensure Agent's internal active_run is fully released before auto-compaction,
-            // and clear any late unconsumed steer that raced with AgentEnd so it cannot leak
-            // into the next independent turn.
             this.agent.wait_for_idle().await;
             let _ = this.agent.drain_steering();
 
@@ -732,13 +990,6 @@ impl FfiSession {
 
             if (flushed_count > 0 && !user_message_kept) || persist_err.is_some() {
                 this.restore_persisted_messages();
-            }
-
-            // Run auto-compaction if needed, not cancelled, and persistence succeeded.
-            if persist_err.is_none() && !prompt_cancel.is_cancelled() && !this.is_closed() {
-                let _ = this
-                    .run_compaction_internal(true, Some(&emit), prompt_cancel.clone())
-                    .await;
             }
 
             if let Some(err_msg) = persist_err {
@@ -764,6 +1015,14 @@ impl FfiSession {
         });
 
         Ok(())
+    }
+
+    fn can_attempt_reactive_compaction(&self) -> bool {
+        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if !session.compaction_config().enabled {
+            return false;
+        }
+        session.reconstruct_context().messages.len() > 1
     }
 
     fn is_closed(&self) -> bool {
@@ -1109,7 +1368,9 @@ impl FfiSession {
 
         let this = Arc::clone(self);
         global_pool().spawn_ok(async move {
-            let outcome = this.run_compaction_internal(false, None, cancel).await;
+            let outcome = this
+                .run_compaction_internal(false, 0, false, None, cancel)
+                .await;
             let waiters = this.finish_active_run();
             match outcome {
                 Ok(Some(res)) => {
@@ -1168,6 +1429,8 @@ impl FfiSession {
     async fn run_compaction_internal(
         &self,
         auto_only: bool,
+        extra_tokens: u64,
+        flush_restored_context: bool,
         emit: Option<&(dyn Fn(&FfiEvent) + Send + Sync)>,
         cancel: CancelToken,
     ) -> Result<Option<CompactionResult>, String> {
@@ -1193,7 +1456,7 @@ impl FfiSession {
 
         let prepared = {
             let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            if auto_only && !session.needs_compaction(&model) {
+            if auto_only && !session.needs_compaction_with_extra(&model, extra_tokens) {
                 return Ok(None);
             }
             let Some(prep) = session.prepare_compaction(&model, options) else {
@@ -1213,7 +1476,7 @@ impl FfiSession {
             .await
             .map_err(|e| e.to_string())?;
 
-        let (maybe_result, reconstructed) = {
+        let (maybe_result, mut reconstructed) = {
             let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
             let res = session
                 .commit_compaction_if_leaf_matches(output, tokens_before, expected_leaf.as_deref())
@@ -1236,9 +1499,42 @@ impl FfiSession {
                 .unwrap_or_else(|e| e.into_inner())
                 .reset_after_compaction();
         }
+
+        if flush_restored_context {
+            let flushed_events: Vec<SessionEvent> = {
+                let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+                let entries = if self.skill_discovery.is_some() {
+                    let skills = self.skills.lock().unwrap_or_else(|e| e.into_inner());
+                    let mut known = self.known_skills.lock().unwrap_or_else(|e| e.into_inner());
+                    known.flush_for_prompt(&mut session, &skills, None)
+                } else {
+                    session.flush_pending_context()
+                }
+                .unwrap_or_default();
+                reconstructed = session.reconstruct_context();
+                entries
+                    .into_iter()
+                    .filter_map(|entry| match entry.payload {
+                        SessionEntryPayload::ContextBlock { name, text, .. } => {
+                            Some(SessionEvent::ContextAppended { name, text })
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            if let Some(cb) = emit {
+                for ev in flushed_events {
+                    if let SessionEvent::ContextAppended { name, text } = ev {
+                        cb(&FfiEvent::ContextAppended { name, text });
+                    }
+                }
+            }
+        }
+
         self.agent
             .replace_messages(reconstructed.messages)
             .map_err(|e| e.to_string())?;
+        self.auto_compact_guard.record_success();
 
         if let Some(cb) = emit {
             cb(&FfiEvent::CompactionEnded {
@@ -1283,6 +1579,7 @@ impl FfiSession {
         self.agent
             .replace_messages(reconstructed.messages)
             .map_err(|e| (JimuStatus::ErrBusy, e.to_string()))?;
+        self.auto_compact_guard.reset();
         Ok(())
     }
 
@@ -1333,16 +1630,6 @@ impl FfiSession {
             resident_tools: self.agent.tool_definitions(),
             deferred_tools,
         })
-    }
-
-    pub(crate) fn reload_extensions(&self) -> Result<(), (JimuStatus, String)> {
-        self.check_open_and_idle()
-            .map_err(|s| (s, status_message(s)))?;
-        if let Some(rt) = &self.js_runtime {
-            rt.reload()
-                .map_err(|e| (JimuStatus::ErrInternal, e.to_string()))?;
-        }
-        Ok(())
     }
 
     pub(crate) fn reload_skills(&self) -> Result<bool, (JimuStatus, String)> {

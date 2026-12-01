@@ -2523,3 +2523,218 @@ fn skills_auto_reload_symlink_retarget_and_watcher_deliver_changes() {
         }
     });
 }
+
+#[test]
+fn auto_compaction_runs_mid_turn_pre_turn_and_recovers_from_overflow_without_post_turn() {
+    use jimu_agent::ToolProgressCallback;
+    use jimu_ai::BoxFuture;
+    use jimu_session::{CompactionConfig, SessionEvent};
+
+    fn openai_sse_text_with_usage(
+        id: &str,
+        text: &str,
+        input_tokens: u64,
+        output_tokens: u64,
+    ) -> Vec<String> {
+        let text_json = serde_json::to_string(text).unwrap();
+        let total = input_tokens + output_tokens;
+        vec![
+            format!(
+                "data: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"type\":\"message\",\"id\":\"msg_{id}\"}}}}\n\n"
+            ),
+            format!(
+                "data: {{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":{text_json}}}\n\n"
+            ),
+            format!(
+                "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"message\",\"id\":\"msg_{id}\",\"content\":[{{\"type\":\"output_text\",\"text\":{text_json}}}]}}}}\n\n"
+            ),
+            format!(
+                "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_{id}\",\"status\":\"completed\",\"usage\":{{\"input_tokens\":{input_tokens},\"output_tokens\":{output_tokens},\"total_tokens\":{total}}}}}}}\n\n"
+            ),
+        ]
+    }
+
+    struct BulkReadTool;
+
+    impl AgentTool for BulkReadTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "bulk_read".into(),
+                description: "Returns a large payload to push context over threshold".into(),
+                parameters: json!({
+                    "type": "object",
+                    "properties": {},
+                    "additionalProperties": false
+                }),
+            }
+        }
+
+        fn execute(
+            &self,
+            _tool_call_id: String,
+            _args: Value,
+            _cancel: CancelToken,
+            _on_update: ToolProgressCallback,
+        ) -> BoxFuture<'_, Result<AgentToolResult, String>> {
+            Box::pin(async move { Ok(AgentToolResult::text("X".repeat(3_200))) })
+        }
+    }
+
+    block_on(async {
+        let http = Arc::new(FauxTransport::new());
+        let provider = Arc::new(Client::new(http.clone()));
+
+        // Context window 1_000, reserve 200 -> threshold 800 tokens.
+        let mut model = test_model();
+        model.context_window = 1_000;
+        model.max_output_tokens = 200;
+
+        let mut cfg = KitSessionConfig::new(model)
+            .with_system_prompt("Compaction timing test")
+            .with_tool(KitToolSpec::resident(Arc::new(BulkReadTool)))
+            .with_compaction(CompactionConfig {
+                enabled: true,
+                compaction_reserve_tokens: Some(200),
+                keep_recent_tokens: 0,
+                ..Default::default()
+            });
+        cfg.enable_deferred_gateway = false;
+
+        let session = KitSession::new(provider, cfg).unwrap();
+        session.set_context("workspace_pin", "pin=active");
+
+        // --- Part 1: Mid-Turn compaction inside a multi-step tool loop ---
+        // Req 0 (Turn 1 step 1): calls `bulk_read` (tool returns 3,200 chars ~= 800 tokens -> crosses 800!)
+        // Req 1 (Mid-Turn compaction summary): must fire BEFORE step 2!
+        // Req 2 (Turn 1 step 2): final reply after mid-turn compaction, reporting 850 prompt tokens (> 800)
+        //        -> must NOT trigger Post-Turn compaction because Turn 1 is finishing!
+        http.enqueue_sse(openai_sse_tool_call(
+            "t1_s1",
+            "tc_bulk",
+            "bulk_read",
+            &json!({}),
+        ));
+        http.enqueue_sse(openai_sse_text(
+            "t1_cmp",
+            "## Goal\nRead bulk data.\n## Progress\n### In Progress\n- Finishing bulk analysis\n## Next Steps\n1. Reply",
+        ));
+        http.enqueue_sse(openai_sse_text_with_usage(
+            "t1_s2",
+            "Mid-turn analysis done.",
+            850,
+            20,
+        ));
+
+        let mut events = Vec::new();
+        {
+            let mut stream = session.prompt_stream("Analyze bulk data").unwrap();
+            while let Some(ev) = stream.next().await {
+                events.push(ev);
+            }
+        }
+
+        // Exactly 3 requests: Step 1 -> Mid-Turn Summary -> Step 2 (NO Post-Turn 4th request!).
+        assert_eq!(http.requests().len(), 3);
+        let req2_str = http.requests()[2].body_json.to_string();
+        assert!(
+            req2_str.contains("<compaction-summary>")
+                && req2_str.contains("Finishing bulk analysis"),
+            "Step 2 must receive the mid-turn compaction summary: {req2_str}"
+        );
+        assert!(
+            req2_str.contains("pin=active"),
+            "Step 2 must restore persistent named context after mid-turn compaction: {req2_str}"
+        );
+        // Single cohesive AgentStart / AgentEnd wrapper around the mid-turn compaction.
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, KitEvent::Agent(AgentEvent::AgentStart)))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, KitEvent::Agent(AgentEvent::AgentEnd { .. })))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, KitEvent::Session(SessionEvent::CompactionStart { .. })))
+                .count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|e| matches!(e, KitEvent::Session(SessionEvent::CompactionEnd { .. })))
+                .count(),
+            1
+        );
+
+        // --- Part 2: Pre-Turn compaction on Turn 2 (since Turn 1 ended at 850 > 800 without Post-Turn) ---
+        // Req 3 (Pre-Turn compaction summary): compacts Turn 1 BEFORE sending Turn 2's prompt.
+        // Req 4 (Turn 2): receives fresh summary + verbatim Turn 2 prompt!
+        http.enqueue_sse(openai_sse_text(
+            "t2_cmp",
+            "## Goal\nCompleted Turn 1.\n## Progress\n### Done\n- Bulk analysis",
+        ));
+        http.enqueue_sse(openai_sse_text_with_usage(
+            "t2_ok",
+            "Turn 2 answered.",
+            150,
+            10,
+        ));
+
+        let t2_msgs = session.prompt("Fresh Turn 2 prompt").await.unwrap();
+        assert_eq!(http.requests().len(), 5);
+        let req4_str = http.requests()[4].body_json.to_string();
+        assert!(
+            req4_str.contains("Completed Turn 1.") && req4_str.contains("Fresh Turn 2 prompt"),
+            "Turn 2 must run after Pre-Turn compaction with verbatim new user prompt: {req4_str}"
+        );
+        assert!(t2_msgs.iter().any(|m| matches!(
+            m,
+            jimu_agent::AgentMessage::Llm(jimu_ai::Message::Assistant(a))
+                if a.text_output() == "Turn 2 answered."
+        )));
+
+        // --- Part 3: Reactive overflow recovery (413 prompt_too_long -> trim-retry compact -> retry step) ---
+        // Req 5 (Turn 3 initial): upstream returns 413 prompt is too long (even though local estimate < 800).
+        // Req 6 (Reactive compaction attempt 1): upstream ALSO returns 413 -> triggers trimmed retry!
+        // Req 7 (Reactive compaction attempt 2, trimmed): succeeds!
+        // Req 8 (Turn 3 retried step): succeeds seamlessly!
+        http.enqueue(ScriptedHttpResponse::http_error(
+            413,
+            r#"{"error":{"message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#,
+        ));
+        http.enqueue(ScriptedHttpResponse::http_error(
+            413,
+            r#"{"error":{"message":"prompt is too long: 210000 tokens > 200000 maximum"}}"#,
+        ));
+        http.enqueue_sse(openai_sse_text(
+            "t3_cmp_trimmed",
+            "## Goal\nRecovered from overflow.\n## Next Steps\n1. Answer Turn 3",
+        ));
+        http.enqueue_sse(openai_sse_text("t3_ok", "Recovered seamlessly."));
+
+        let t3_msgs = session.prompt("Turn 3 sudden overflow").await.unwrap();
+        assert_eq!(http.requests().len(), 9);
+        assert!(t3_msgs.iter().any(|m| matches!(
+            m,
+            jimu_agent::AgentMessage::Llm(jimu_ai::Message::Assistant(a))
+                if a.text_output() == "Recovered seamlessly."
+                    && a.stop_reason == jimu_ai::StopReason::Stop
+        )));
+        // The bogus 413 error assistant message must NOT be persisted in session history.
+        assert!(!session.entries().iter().any(|e| matches!(
+            &e.payload,
+            jimu_session::SessionEntryPayload::Message {
+                message: jimu_agent::AgentMessage::Llm(jimu_ai::Message::Assistant(a))
+            } if a.stop_reason == jimu_ai::StopReason::Error
+        )));
+    });
+}

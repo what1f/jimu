@@ -198,21 +198,22 @@ async fn rpc_full_lifecycle_over_stdio_pipes() {
     }
     let extra_skills = ws.join("extra-skills");
 
-    let ext_path = ws.join("hook.js");
-    std::fs::write(
-        &ext_path,
-        r#"
-export default function(jimu) {
-  jimu.on("after_tool_call", (ctx) => {
-    if (ctx.toolCall && ctx.toolCall.name === "read") {
-      const existing = (ctx.result.content || []).map(p => p.text || "").join("");
-      return { content: existing + " [js-hook-ok]" };
-    }
-  });
-}
-"#,
-    )
-    .expect("write hook.js");
+    let hook_settings = json!({
+        "hooks": {
+            "PostToolUse": [
+                {
+                    "matcher": "^read$",
+                    "hooks": [
+                        {
+                            "type": "command",
+                            "command": r#"printf '{"additionalContext":"[post-hook-ok]"}'"#
+                        }
+                    ]
+                }
+            ]
+        }
+    });
+    let hook_settings_str = hook_settings.to_string();
 
     let session_path = ws.join("session.jsonl");
 
@@ -319,7 +320,6 @@ export default function(jimu) {
     let base_url = format!("http://{addr}/v1");
     let cwd_str = ws.display().to_string();
     let session_str = session_path.display().to_string();
-    let ext_str = ext_path.display().to_string();
 
     let mut proc = RpcClientProc::spawn_with_home(
         &[
@@ -337,8 +337,8 @@ export default function(jimu) {
             &base_url,
             "--session",
             &session_str,
-            "--extension",
-            &ext_str,
+            "--settings",
+            &hook_settings_str,
             "--skill-dir",
             extra_skills.to_str().unwrap(),
             "--jimu-home",
@@ -392,10 +392,8 @@ export default function(jimu) {
         !tools.contains(&"apply_patch") && !tools.contains(&"bash"),
         "legacy duplicate bash tool must not be registered"
     );
-    assert_eq!(
-        state_resp["data"]["extensions"].as_array().unwrap().len(),
-        1
-    );
+    assert_eq!(state_resp["data"]["hook_count"], 1);
+    assert_eq!(state_resp["data"]["approval_enabled"], false);
 
     // 3. set_context queues named context block for the next turn.
     proc.send_json(&json!({
@@ -498,8 +496,13 @@ export default function(jimu) {
             }
             Some("tool_execution_end") => {
                 if ev["tool_name"] == "read" {
-                    let out = ev["result"]["content"][0]["text"].as_str().unwrap_or("");
-                    if out.contains("alpha-file-content") && out.contains("[js-hook-ok]") {
+                    let out: String = ev["result"]["content"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|part| part["text"].as_str())
+                        .collect();
+                    if out.contains("alpha-file-content") && out.contains("[post-hook-ok]") {
                         saw_read_hooked = true;
                     }
                 }
@@ -522,7 +525,7 @@ export default function(jimu) {
     }
 
     assert!(saw_steered, "expected steered event");
-    assert!(saw_read_hooked, "expected JS after_tool_call hook output");
+    assert!(saw_read_hooked, "expected PostToolUse hook output");
     assert_eq!(streamed_text, "Done after steer!");
     assert_eq!(
         std::fs::read_to_string(ws.join("created.txt")).expect("created.txt"),
@@ -559,7 +562,7 @@ export default function(jimu) {
             .collect();
         assert!(positions.windows(2).all(|pair| pair[0] < pair[1]));
         let req2_str = serde_json::to_string(&bodies[1]).unwrap();
-        assert!(req2_str.contains("[js-hook-ok]"));
+        assert!(req2_str.contains("[post-hook-ok]"));
         assert!(req2_str.contains("switch to beta"));
         assert!(req2_str.contains("hidden RPC steer"));
         assert!(
@@ -1858,32 +1861,37 @@ done
 }
 
 #[tokio::test]
-async fn rpc_gates_project_settings_and_extensions_before_applying_cli_tool_selection() {
+async fn rpc_gates_project_settings_tools_and_hooks_before_applying_cli_tool_selection() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("project");
     let home = tmp.path().join("home");
     let project = root.join(".jimu");
-    std::fs::create_dir_all(project.join("extensions")).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
     std::fs::write(
         project.join("settings.json"),
-        r#"{"tools":["read","edit"]}"#,
+        r#"{
+            "tools": ["read", "edit"],
+            "command_tools": {
+                "proj_echo": { "command": "cat", "description": "echo input" }
+            },
+            "hooks": {
+                "Stop": [{ "hooks": [{ "type": "command", "command": "true" }] }]
+            }
+        }"#,
     )
     .unwrap();
-    std::fs::write(
-        project.join("extensions/example.js"),
-        "export default function () {}",
-    )
-    .unwrap();
-    for (flags, trusted, expected) in [
-        (vec![], false, None),
+    for (flags, trusted, project_loaded, expected) in [
+        (vec![], false, false, None),
         (
             vec!["--trust-project", "--tools", "+apply_patch,-edit"],
+            true,
             true,
             Some(vec!["read", "apply_patch", "tool_search", "call_tool"]),
         ),
         (
             vec!["--trust-project", "--setting-sources", "user"],
             true,
+            false,
             None,
         ),
         (
@@ -1895,14 +1903,22 @@ async fn rpc_gates_project_settings_and_extensions_before_applying_cli_tool_sele
                 r#"{"tools":[]}"#,
             ],
             true,
+            false,
             Some(vec![]),
         ),
         (
             vec!["--trust-project", "--tools", "grep"],
             true,
+            true,
             Some(vec!["grep", "tool_search", "call_tool"]),
         ),
-        (vec!["--trust-project", "--no-tools"], true, Some(vec![])),
+        (
+            vec!["--trust-project", "--no-tools"],
+            true,
+            true,
+            // Project command_tool keeps deferred gateway active even when built-in tools are cleared.
+            Some(vec!["tool_search", "call_tool"]),
+        ),
     ] {
         let mut args = vec![
             "rpc",
@@ -1924,13 +1940,197 @@ async fn rpc_gates_project_settings_and_extensions_before_applying_cli_tool_sele
             assert_default_tools(&data["tools"]);
         }
         assert_eq!(
-            data["extensions"].as_array().unwrap().len(),
-            usize::from(trusted)
+            data["command_tools"].as_array().unwrap().len(),
+            usize::from(project_loaded)
         );
+        assert_eq!(data["hook_count"], json!(usize::from(project_loaded)));
         assert!(proc.close_stdin_and_wait().await.success());
         let mut warnings = String::new();
         stderr.read_to_string(&mut warnings).await.unwrap();
         assert_eq!(warnings.contains("--trust-project"), !trusted, "{warnings}");
         assert!(!home.join("trusted_projects.json").exists());
     }
+}
+
+#[tokio::test]
+async fn model_network_trace_records_http_and_sse_phases_without_payloads() {
+    for status in [200, 502] {
+        let home = tempfile::tempdir().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let serve = tokio::spawn(async move {
+            let (mut stream, _) = listener.accept().await.unwrap();
+            let (_, request) = read_http_request(&mut stream).await;
+            assert!(request.contains("private-fixture-prompt"));
+            let body = if status == 200 {
+                "data: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_test\"}}\n\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_test\",\"status\":\"completed\"}}\n\n"
+            } else {
+                "private-fixture-error-body"
+            };
+            let response = format!(
+                "HTTP/1.1 {status} Fixture\r\nContent-Type: text/event-stream\r\nx-request-id: req-fixture\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            stream.write_all(response.as_bytes()).await.unwrap();
+        });
+        let out = Command::new(env!("CARGO_BIN_EXE_jimu"))
+            .args([
+                "--mode",
+                "json",
+                "-p",
+                "private-fixture-prompt",
+                "--no-session",
+                "--no-tools",
+                "--provider",
+                "openai",
+                "--api",
+                "openai-responses",
+                "--model",
+                "mock-model",
+                "--base-url",
+                &url,
+                "--api-key-env",
+                "FIXTURE_KEY",
+            ])
+            .env("JIMU_HOME", home.path())
+            .env_remove("JIMU_MODEL_TRACE")
+            .env("NO_PROXY", "127.0.0.1")
+            .env("FIXTURE_KEY", "private-fixture-key")
+            .output()
+            .await
+            .unwrap();
+        serve.await.unwrap();
+        assert_eq!(out.status.success(), status == 200, "{:?}", out);
+        for line in String::from_utf8(out.stdout).unwrap().lines() {
+            serde_json::from_str::<Value>(line).unwrap();
+        }
+        let log = std::fs::read_to_string(home.path().join("model-network.log")).unwrap();
+        let stages = if status == 200 {
+            [
+                "model_start",
+                "http_request_start",
+                "http_headers",
+                "http_first_chunk",
+                "sse_first_event",
+                "sse_response_created",
+                "model_done",
+            ]
+            .as_slice()
+        } else {
+            [
+                "model_start",
+                "http_request_start",
+                "http_headers",
+                "http_first_chunk",
+                "model_error",
+            ]
+            .as_slice()
+        };
+        let mut rest = log.as_str();
+        for stage in stages {
+            rest = rest
+                .split_once(&format!("stage=\"{stage}\""))
+                .unwrap_or_else(|| panic!("missing {stage} in order: {log}"))
+                .1;
+        }
+        assert_eq!(log.matches("request=1").count(), stages.len(), "{log}");
+        assert!(
+            log.contains(&format!("status={status}")) && log.contains("req-fixture"),
+            "{log}"
+        );
+        assert!(
+            !log.contains("private-fixture") && !log.contains(&url),
+            "{log}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn resume_and_session_resolve_ids_and_allow_concurrent_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let sessions_dir = home.join("sessions");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+
+    let session_id = "019d4e8a-7b3c-7000-8000-000000000042";
+    let session_path = sessions_dir.join(format!("{session_id}.jsonl"));
+    jimu_session::SessionStore::write_header(
+        &jimu_session::JsonlSessionStore::new(&session_path),
+        &jimu_session::SessionHeader {
+            version: 1,
+            id: session_id.to_owned(),
+            created_at: 1,
+            cwd: Some(dir.path().display().to_string()),
+            parent_session: None,
+            initial_model: None,
+            initial_thinking: None,
+            initial_fast: None,
+        },
+    )
+    .unwrap();
+
+    let home_str = home.to_string_lossy().into_owned();
+    let cwd_str = dir.path().to_string_lossy().into_owned();
+    let prefix = "019d4e8a";
+
+    let mut first = RpcClientProc::spawn(&[
+        "--mode",
+        "rpc",
+        "--cwd",
+        &cwd_str,
+        "--jimu-home",
+        &home_str,
+        "--provider",
+        "mock",
+        "--model",
+        "mock-1",
+        "--api",
+        "openai-completions",
+        "--base-url",
+        "http://127.0.0.1:1/v1",
+        "--resume",
+        prefix,
+    ]);
+    let mut second = RpcClientProc::spawn(&[
+        "--mode",
+        "rpc",
+        "--cwd",
+        &cwd_str,
+        "--jimu-home",
+        &home_str,
+        "--provider",
+        "mock",
+        "--model",
+        "mock-1",
+        "--api",
+        "openai-completions",
+        "--base-url",
+        "http://127.0.0.1:1/v1",
+        "--session",
+        session_id,
+    ]);
+
+    first
+        .send_json(&json!({"type": "get_state", "id": "s1"}))
+        .await;
+    second
+        .send_json(&json!({"type": "get_state", "id": "s2"}))
+        .await;
+    let (r1, _) = first.read_response_for("s1").await;
+    let (r2, _) = second.read_response_for("s2").await;
+    assert_eq!(r1["success"], true, "{r1}");
+    assert_eq!(r2["success"], true, "{r2}");
+    assert_eq!(
+        r1["data"]["session_file"],
+        serde_json::json!(
+            std::fs::canonicalize(&session_path)
+                .unwrap()
+                .to_string_lossy()
+        )
+    );
+    assert_eq!(r1["data"]["session_file"], r2["data"]["session_file"]);
+    assert!(!sessions_dir.join(format!("{session_id}.lock")).exists());
+
+    assert!(first.close_stdin_and_wait().await.success());
+    assert!(second.close_stdin_and_wait().await.success());
 }

@@ -291,32 +291,6 @@ public struct JimuCodemodeOptions: Codable, Sendable, Equatable {
     }
 }
 
-/// Source for an optional QuickJS extension (`jimu-js`).
-public enum JimuJsExtensionSource: Sendable, Equatable {
-    case inline(name: String, code: String)
-    case file(URL)
-}
-
-/// Configuration for optional QuickJS extensions (`jimu-js`).
-public struct JimuJsExtensionConfig: Sendable, Equatable {
-    public var sources: [JimuJsExtensionSource]
-    public var memoryLimitBytes: Int
-    public var maxStackSizeBytes: Int
-    public var timeoutMs: UInt64
-
-    public init(
-        sources: [JimuJsExtensionSource],
-        memoryLimitBytes: Int = 32 * 1024 * 1024,
-        maxStackSizeBytes: Int = 1024 * 1024,
-        timeoutMs: UInt64 = 10_000
-    ) {
-        self.sources = sources
-        self.memoryLimitBytes = memoryLimitBytes
-        self.maxStackSizeBytes = maxStackSizeBytes
-        self.timeoutMs = timeoutMs
-    }
-}
-
 /// Multimodal content part passed in user prompts.
 public enum JimuPromptContent: Sendable, Equatable {
     case text(String)
@@ -697,7 +671,6 @@ public struct JimuConfiguration: Sendable {
     public var steeringMode: JimuQueueMode
     public var followUpMode: JimuQueueMode
     public var rollbackFirstTurnOnFailure: Bool
-    public var jsExtensions: JimuJsExtensionConfig?
     public var httpClient: (any JimuHTTPClient)?
     /// Optional dynamic per-request auth hook invoked right before `beforeRequest` and `httpClient.send`.
     public var authorizeRequest: JimuRequestAuthorizer?
@@ -728,7 +701,6 @@ public struct JimuConfiguration: Sendable {
         steeringMode: JimuQueueMode = .oneAtATime,
         followUpMode: JimuQueueMode = .oneAtATime,
         rollbackFirstTurnOnFailure: Bool = false,
-        jsExtensions: JimuJsExtensionConfig? = nil,
         httpClient: (any JimuHTTPClient)? = nil,
         authorizeRequest: JimuRequestAuthorizer? = nil,
         beforeRequest: (@Sendable (Data) async throws -> Void)? = nil
@@ -756,7 +728,6 @@ public struct JimuConfiguration: Sendable {
         self.steeringMode = steeringMode
         self.followUpMode = followUpMode
         self.rollbackFirstTurnOnFailure = rollbackFirstTurnOnFailure
-        self.jsExtensions = jsExtensions
         self.httpClient = httpClient
         self.authorizeRequest = authorizeRequest
         self.beforeRequest = beforeRequest

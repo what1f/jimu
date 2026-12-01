@@ -16,8 +16,10 @@ use futures_core::Stream;
 use futures_util::future::{self, Either};
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 use std::time::{SystemTime, UNIX_EPOCH};
+use tracing::Instrument;
 
 /// Merge native declarations without passing them through a function schema converter.
 fn append_server_tools(body: &mut serde_json::Map<String, serde_json::Value>, model: &Model) {
@@ -92,6 +94,40 @@ where
         future: Some(fut),
         rx,
     })
+}
+
+/// Trace a Responses request across transport polls without changing the HTTP request or event stream.
+pub(crate) fn drive_responses_stream<F, Fut>(
+    protocol: &'static str,
+    producer: F,
+) -> AssistantEventStream
+where
+    F: FnOnce(EventSink) -> Fut,
+    Fut: Future<Output = ()> + Send + 'static,
+{
+    static REQUESTS: AtomicUsize = AtomicUsize::new(1);
+    #[cfg(target_arch = "wasm32")]
+    let process = 0;
+    #[cfg(not(target_arch = "wasm32"))]
+    let process = std::process::id();
+    drive_event_stream(|sink| {
+        producer(sink).instrument(tracing::info_span!(
+            target: "jimu::model_network",
+            "model_request",
+            process,
+            request = REQUESTS.fetch_add(1, Ordering::Relaxed),
+            protocol,
+        ))
+    })
+}
+
+fn trace_model_error(kind: &str, started_at: u64) {
+    if tracing::Span::current().metadata().is_some_and(|meta| {
+        meta.target() == "jimu::model_network" && meta.name() == "model_request"
+    }) {
+        tracing::info!(target: "jimu::model_network", stage = "model_error", kind,
+            elapsed_ms = now_ms().saturating_sub(started_at));
+    }
 }
 
 pub(crate) fn now_ms() -> u64 {
@@ -189,6 +225,7 @@ pub(crate) fn emit_transport_error(
             (format!("http_{status}"), retryable)
         }
     };
+    trace_model_error(&code, started_at);
     let msg = err.to_string();
     output.error_message = Some(msg.clone());
     output.diagnostics.push(AssistantDiagnostic {
@@ -211,6 +248,17 @@ pub(crate) fn emit_protocol_error(
     cancel: &CancelToken,
     started_at: u64,
 ) {
+    let code = code.into();
+    // Provider-supplied codes/messages are not safe to include in the local trace.
+    let kind = match code.as_str() {
+        "serialization_error" => "serialization_error",
+        "sse_parse_error" => "sse_parse_error",
+        "incomplete_stream" => "incomplete_stream",
+        "response_incomplete" => "response_incomplete",
+        "response_failed" => "response_failed",
+        _ => "provider_error",
+    };
+    trace_model_error(kind, started_at);
     let message = message.into();
     output.stop_reason = if cancel.is_cancelled() {
         StopReason::Aborted
@@ -219,7 +267,7 @@ pub(crate) fn emit_protocol_error(
     };
     output.error_message = Some(message.clone());
     output.diagnostics.push(AssistantDiagnostic {
-        code: code.into(),
+        code,
         message,
         retryable: false,
     });

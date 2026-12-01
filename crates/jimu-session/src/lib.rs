@@ -7,12 +7,13 @@ mod store;
 mod types;
 
 pub use compaction::{
-    CompactionConfig, CompactionInput, CompactionOutput, CompactionResult, CompactionStrategy,
-    ContextTokenEstimate, ContextUsage, DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_MAX_SUMMARY_CHARS,
-    DefaultCompactionStrategy, IMAGE_TOKEN_ESTIMATE, MAX_AUTO_RESERVE_TOKENS,
-    MIN_AUTO_RESERVE_TOKENS, cap_summary_length, compaction_threshold, effective_reserve_tokens,
-    estimate_agent_message_tokens, estimate_content_parts_tokens, estimate_context_tokens,
-    estimate_message_tokens, should_compact,
+    AutoCompactionGuard, CompactionConfig, CompactionInput, CompactionOutput, CompactionResult,
+    CompactionStrategy, ContextTokenEstimate, ContextUsage, DEFAULT_AUTOCOMPACT_BUFFER_TOKENS,
+    DEFAULT_KEEP_RECENT_TOKENS, DEFAULT_MAX_SUMMARY_CHARS, DefaultCompactionStrategy,
+    IMAGE_TOKEN_ESTIMATE, MAX_AUTO_RESERVE_TOKENS, MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES,
+    MidTurnCompactionMiddleware, cap_summary_length, compaction_threshold,
+    effective_reserve_tokens, estimate_agent_message_tokens, estimate_content_parts_tokens,
+    estimate_context_tokens, estimate_message_tokens, should_compact,
 };
 pub use error::SessionError;
 pub use manager::{PreparedCompaction, SessionConfig, SessionManager, SessionSubscriptionId};

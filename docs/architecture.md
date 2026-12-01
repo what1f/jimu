@@ -53,7 +53,6 @@ flowchart TD
         Kit["jimu-kit (KitSession · Skills · Deferred Tools · MCP · Wakeup Inbox)"]
         Tools["jimu-tools (模块化内置工具箱 + Schema 覆盖)"]
         Durable["jimu-durable (可选单机 SQLite WAL 事务恢复引擎)"]
-        JS["jimu-js (QuickJS 动态扩展 · 钩子 · 纯数据 UI Mod 协议)"]
         CodeMode["jimu-codemode (QuickJS 受限工具编排沙盒)"]
         HTTP["jimu-http (reqwest + rustls + 系统根证书)"]
     end
@@ -68,7 +67,6 @@ flowchart TD
     Swift --> FFI
     FFI --> Kit
     FFI --> Tools
-    FFI --> JS
     TUI -.->|"可选 jimu feature"| Kit
     CLI --> Kit
     CLI --> Tools
@@ -77,7 +75,6 @@ flowchart TD
     Kit --> Session
     Kit --> CodeMode
     Durable --> Session
-    JS --> Agent
     Tools --> Agent
     CodeMode --> Schema
     HTTP --> AI
@@ -98,13 +95,15 @@ flowchart TD
 - **macOS / iOS 原生 App（`JimuKit`）**：`jimu-ffi` 不打包任何网络或 TLS 库，由 Swift 侧无痕 `URLSession` 实现同一套 `HttpTransport`。不仅省掉双份 TLS 体积，还能天然支持 iOS 联网权限弹窗、VPN 分流工具按应用规则代理以及 `web_fetch` 零额外依赖联网。
 - **网页访问策略**：`jimu-tools` 为每次页面请求和每一跳重定向检查 DNS 和地址范围。符合公网域名规则的名称可以解析到 `198.18.0.0/15` TUN Fake-IP。ACP 复用这套检查，用标准权限请求批准指定来源的本地访问。链路本地地址始终拦截。本地主机名解析到 IPv6 链路本地地址和其他可用地址时，只用可用地址继续。
 
+- **模型网络诊断**：Responses / Codex Responses 适配器用 tracing span 标识请求，在协议层记录首条带类型的 SSE 事件及结束状态。`jimu-http` 在同一 span 内记录发送、响应头、首个正文块和 IO 错误分类，非 2xx 在读正文前记录状态。只有 CLI 宿主选择落盘，文件不包含正文或凭据。诊断不改变重试、超时或线协议。
+
 ### 3.2 Prompt Cache 绝对前缀保护
 所有动态能力均围绕「已发送前缀字节恒定」设计：
 1. **常驻与延迟严格分池**：顶层 `tools` 数组在会话建立时锁定顺序；外部 MCP 工具或超预算工具自动进入 `DeferredToolRegistry`，通过常驻的 `tool_search`（BM25 分词相关性排序）按需拉取参数定义，通过 `call_tool` 执行（事件流自动透出内部真实工具名供 UI 展示）或在 `exec`（QuickJS 沙盒）中批量编排。
 2. **无品牌硬编码的 `AGENTS.md` 与 Skills 多级发现**：
    - 库层只内置中立规范（`.agents/skills`、`~/.agents`、`AGENTS.override.md` > `AGENTS.md`），零 `.jimu` 写死路径，所有自定义目录、回溯边界（`ProjectRoot` 停 `.git` / `FilesystemRoot` 爬到 `/` / `CurrentDirOnly`）与指令体积上限（默认指令 `32 KiB` 可设 `None`）均交由宿主覆盖；多份正文完全一致的 `AGENTS.md` 自动去重不重复加载；所有可见 Skills 全量渲染进 `<available_skills>`（不截断、不做路径别名压缩）。
    - **首轮与压缩后保真，中途自动热加载且只发增删 Diff**：`AGENTS.md` 走具名上下文块，压缩后自动保留防遗忘；`Skills` 默认在每轮对话前自动重扫并在桌面端通过可选跨平台 `SkillWatcher` 实时监听（兼容软链与尚未创建的 Skill 目录），会话运行中若新增、删除、移动或重指向软链 Skill，只在末尾追加 `# Skills changed` 增量块，原地修改已有 `SKILL.md` 正文静默不刷屏。
-3. **压缩复用父前缀**：自动压缩摘要请求直接复用上一轮完整消息与工具前缀，仅在尾部追加摘要指令，最大化命中缓存读取。
+3. **请求前自动压缩与前缀缓存保护**：自动压缩在每次模型采样前触发（Pre-Turn 计入新提问估算优先压旧历史 + 工具循环内通过 `TurnDecision::Pause` 执行 Mid-Turn 压缩后无缝续跑，不做回合结束后的 Post-Turn 强制压缩）；默认预留双段安全垫 `min(max_output_tokens, 20k) + 13k`（200k 窗 167k 触发、1M 窗 967k 触发）；摘要请求优先直接复用上一轮完整消息与工具前缀命中缓存，遇上游超窗报错时自动反应式压缩（并在摘要超窗时对工作副本渐进裁剪）且附带连续失败熔断保护。
 
 ### 3.3 前后台统一终端、`Monitor` 事件唤醒与 `Sleep`
 告别低效耗费 Token 的轮询等待：
@@ -121,17 +120,17 @@ flowchart TD
 - **底层统一标记**：`UserMessage` 原生携带 `is_meta: bool`（Swift / JSON 兼容 `isMeta`），向模型发请求时完全等同于标准 `user` 消息（不向任何上游模型 API 泄露额外字段，100% 保持缓存前缀字节一致），而对 UI 历史与实时事件天然区分用户发言与系统注入。
 - **全时机覆盖**：所有 `<system-reminder>`（`set_context` / `append_context` / `append_named_context`）、无标签隐藏块（`append_meta`）、自动压缩摘要、后台 `Monitor` 唤醒轮次、独立触发的隐藏轮次（`prompt_meta` / `submit_meta`）以及运行中隐藏插话（`steer_meta` / `follow_up_meta`，不触发面向用户的 `Steered` 气泡事件）均统一标记 `is_meta: true`，`visible_messages()` 与 ACP 历史回放自动过滤。
 
-### 3.6 纯数据 UI Mod 契约与独立 `status_line` 边界
-交互定制采用严格分层，避免把终端库拉进内核或阻塞 TUI 绘制：
-- **`jimu-js` 只产纯数据 `UiNode`**：`jimu.on("ui.render", (e, next) => ...)` 与 `jimu.ui.theme(...)` 仅处理纯 JSON 结构（`Native`/`Text`/`Box`/`Divider`），零 `ratatui`/终端依赖；无头模式（`-p`/RPC/ACP/服务端）加载同一份扩展零副作用。
-- **`apps/jimu` 宿主异步缓存桥接（`UiModBridge`）**：仅在 `#[cfg(feature = "tui")]` 下存在；仅当 `runtime.has_ui_render()` 为真时起后台任务以 Latest-Only 合并执行 `render_ui`，并把洋葱链 `UiNode` 翻译为 `ratatui` `Line` 或 `SurfaceDecoration`（保留原生高亮与 `[Image #N]` 芯片），`ChromeSlots` 渲染热路径永远 O(1) 读内存缓存。
-- **独立外部 `status_line` 命令（`StatusLineRunner`）**：归属于 `apps/jimu` 宿主配置（`tui.status_line`），不侵入 `jimu-tui` 或 `jimu-js`；子进程以独立进程组在后台执行（stdin 喂标准状态 JSON、stdout 完整解析 ANSI SGR、超时/退出强制 `SIGKILL` 回收整个进程组），与 `UiModBridge` 自然叠加（可被 JS `StatusLine` 拦截器包裹，两者均未配置时平滑回退 `jimu-tui` 默认底部状态栏）。
+### 3.6 轻量化扩展：Command Tools、Claude Code 对标 Hooks 与 TUI 主题/`status_line`
+CLI 宿主放弃重型嵌入式脚本运行时，统一采用「声明式配置 + 单次隔离进程」模型（全部复用 `apps/jimu/src/core/subprocess.rs` 的独立进程组与超时/取消强杀机制）：
+- **一次性 Command Tools（`command_tools`）**：在 `settings.json` 中声明名称、描述、JSON Schema 与 Shell 命令；调用时将参数 JSON 喂给 `stdin`、从 `stdout` 读取纯文本或结构化结果 JSON，通过 `tool_search` / `call_tool` 延迟网关挂载，无需常驻 MCP 进程。
+- **Claude Code 对标 Hooks（`hooks`）**：支持 `PreToolUse` / `PostToolUse` / `Stop` 事件、正则 `matcher`、`command`（`stdin` JSON、退出码 `0` 放行 / `2` 拦截并回传 `stderr`、`stdout` 结构化 JSON 控制 `permissionDecision` / `updatedInput` / `additionalContext` / `decision`）与 `http`（复用 `HttpTransport` 与代理设置）。`PreToolUse` 的 `allow`/`ask` 决策向下游 TUI/RPC 审批层透传；`Stop` 拦截时通过 `stop_hook_active` 标记防死循环。
+- **TUI 定制（声明式主题 + 外部 `status_line`）**：`~/.jimu/themes/*.json` 与 `<cwd>/.jimu/themes/*.json` 直接映射到 `jimu-tui` 的 `ThemeOverrides`；`tui.status_line` 由 `StatusLineRunner` 在后台以独立进程组执行（stdin 接收标准状态 JSON，stdout 解析完整 ANSI SGR，热路径 O(1) 读缓存，未配置时回退默认状态栏）。深度 UI 定制归宿主 Rust `ChromeSlots` / `ToolRendererRegistry`。
 
 ### 3.7 CLI 宿主配置
 
-`apps/jimu/src/core/` 负责配置合并、项目信任、环境、服务商、工具和会话装配。`src/modes/{tui,acp,rpc,print}/` 将同一套宿主能力接到对应界面或协议。CLI 的四个模式默认开启 11 个工具，含 `exec`、`sleep` 和 `monitor`，只有 `apply_patch` 需要手动开启。注册选择在创建会话时生效。
+`apps/jimu/src/core/` 负责配置合并、项目信任、环境、服务商、工具、Command Tools、Hooks 和会话装配。`src/modes/{tui,acp,rpc,print}/` 将同一套宿主能力接到对应界面或协议。CLI 的四个模式默认开启 11 个工具，含 `exec`、`sleep` 和 `monitor`，只有 `apply_patch` 需要手动开启。注册选择在创建会话时生效。
 
-`ConfigLoader` 从低到高读取 user、project、local、显式 `--settings` 四层，最后应用专用 CLI 参数。`--fast <on|off>` 在共享 CLI 解析层转换为布尔配置 `fast`，不改变 SDK 或协议接口。`--setting-sources` 可筛选前三层。项目根为最近含 `.git` 的目录，找不到时用工作目录。项目和本地配置及项目 JS 扩展按规范路径检查信任。TUI 接受后将路径原子写入用户目录下的 `trusted_projects.json`，Unix 权限为 `0600`。非交互模式跳过未信任的来源并向 stderr 提示。`--trust-project` 允许单次加载。即使已信任，共享项目配置也不能设置 `tui`。
+`ConfigLoader` 从低到高读取 user、project、local、显式 `--settings` 四层，最后应用专用 CLI 参数。`--fast <on|off>` 在共享 CLI 解析层转换为布尔配置 `fast`，不改变 SDK 或协议接口。`--setting-sources` 可筛选前三层。项目根为最近含 `.git` 的目录，找不到时用工作目录。项目和本地配置按规范路径检查信任。TUI 接受后将路径原子写入用户目录下的 `trusted_projects.json`，Unix 权限为 `0600`。非交互模式跳过未信任的来源并向 stderr 提示。`--trust-project` 允许单次加载。即使已信任，共享项目配置也不能设置 `tui`。
 
 `ResolvedEnv` 按进程环境、各层 `env`、`-e/--env` 合并，保留显式删除的键，供密钥解析与子进程启动使用。stdio MCP 的服务器变量可覆盖会话变量，子进程均剥离 `OSC7577_TOKEN`。未修改代理变量时，HTTP 使用 `ReqwestTransport::new()`。会话修改任一代理变量后，宿主将 HTTP、HTTPS、通用代理与排除列表传给 `ReqwestTransport::with_proxy_config(ProxyConfig)`；显式空配置关闭自动代理。配置字段与资源路径示例见 [CLI 配置手册](../apps/jimu/docs/customization.md)。
 
@@ -141,4 +140,4 @@ flowchart TD
 
 原生结果保存在助手消息的 `provider` 块，宿主可以读取 `data`。适配器只在同提供方、模型、协议和端点回放标为 `replay` 的块。引用保存在正文的 `annotations`。Anthropic 的容器 ID 用于后续请求，`pause_turn` 触发下一次生成。需要显式审批的远程 MCP 请求交给 `AgentMiddleware::approve_server_tool`。
 
-CLI 在登录和会话启动时读取 Codex 订阅目录。有效缓存可跳过网络请求。缓存与 `providers.json` 分开保存，账号和端点决定缓存身份。SDK 使用相同的目录解析代码，存储策略归宿主。
+CLI 启动用本地模型配置、恢复记录和目录快照（允许过期），不等待目录网络。TUI/ACP 在后台刷新候选，不修改当前模型。RPC 按显式目录查询刷新，RPC 和单次执行在没有本地可用模型时才为 prompt 等待发现。CLI 首个实际 HTTP 请求才在阻塞线程池创建共享客户端；独立 Rust SDK 构造器不变。缓存与 `providers.json` 分开保存，账号和端点决定缓存身份。SDK 使用相同的目录解析代码，存储策略归宿主。

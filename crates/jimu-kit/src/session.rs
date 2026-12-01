@@ -21,12 +21,14 @@ use jimu_agent::{
 use jimu_ai::{
     BoxFuture, CacheRetention, CancelToken, ContentPart, Message, Model, SimpleStreamOptions,
     StopReason, StreamProvider, ThinkingLevel, ToolDefinition, UserMessage,
+    is_context_overflow_error,
 };
 use jimu_codemode::CodemodeSandboxOptions;
 use jimu_session::{
-    CompactionConfig, CompactionResult, CompactionStrategy, ContextUsage, MemorySessionStore,
-    SessionConfig, SessionEntry, SessionEntryPayload, SessionEvent, SessionHeader, SessionManager,
-    SessionModelMetadata, SessionStore, SessionTreeNode, baseline_to_system_message,
+    AutoCompactionGuard, CompactionConfig, CompactionResult, CompactionStrategy, ContextUsage,
+    MemorySessionStore, MidTurnCompactionMiddleware, SessionConfig, SessionEntry,
+    SessionEntryPayload, SessionEvent, SessionHeader, SessionManager, SessionModelMetadata,
+    SessionStore, SessionTreeNode, baseline_to_system_message, estimate_agent_message_tokens,
     prepare_flushed_prompt,
 };
 use serde_json::{Map, Value};
@@ -385,6 +387,7 @@ pub struct KitSession {
     pause_background_on_error: bool,
     inbox: BackgroundInbox,
     compacting: Arc<AtomicBool>,
+    auto_compact_guard: Arc<AutoCompactionGuard>,
     had_deferred_catalog: Mutex<bool>,
     initial_model: Model,
     initial_thinking_level: ThinkingLevel,
@@ -406,6 +409,7 @@ struct KitRuntime {
     auto_reload_skills: bool,
     known_skills: Arc<Mutex<SkillContextState>>,
     compacting: Arc<AtomicBool>,
+    auto_compact_guard: Arc<AutoCompactionGuard>,
     api_key: Option<String>,
     get_api_key: Option<ApiKeyResolver>,
     cache_retention: CacheRetention,
@@ -685,6 +689,9 @@ impl KitSession {
             had_deferred_catalog = true;
         }
 
+        let session = Arc::new(Mutex::new(session_manager));
+        let auto_compact_guard = Arc::new(AutoCompactionGuard::new());
+
         let mut agent_cfg = AgentConfig::new(effective_model)
             .with_system_prompt(reconstructed.system_prompt)
             .with_tools(final_resident)
@@ -694,6 +701,12 @@ impl KitSession {
             .with_steering_mode(config.steering_mode)
             .with_follow_up_mode(config.follow_up_mode);
         agent_cfg.middlewares = config.middlewares;
+        agent_cfg
+            .middlewares
+            .push(Arc::new(MidTurnCompactionMiddleware::new(
+                Arc::clone(&session),
+                Arc::clone(&auto_compact_guard),
+            )));
         agent_cfg.api_key = config.api_key.clone();
         agent_cfg.get_api_key = config.get_api_key.clone();
         agent_cfg.temperature = config.temperature;
@@ -710,7 +723,7 @@ impl KitSession {
         Ok(Self {
             provider,
             agent,
-            session: Arc::new(Mutex::new(session_manager)),
+            session,
             resident_tools: resident_tools_handle,
             codemode_exec_tool: final_codemode_exec_tool,
             unavailable_baseline_tools: Mutex::new(unavailable_slots),
@@ -724,6 +737,7 @@ impl KitSession {
             pause_background_on_error: config.pause_background_on_error,
             inbox: BackgroundInbox::default(),
             compacting: Arc::new(AtomicBool::new(false)),
+            auto_compact_guard,
             had_deferred_catalog: Mutex::new(had_deferred_catalog),
             initial_model,
             initial_thinking_level,
@@ -828,6 +842,7 @@ impl KitSession {
         let mut cfg = session.compaction_config().clone();
         cfg.enabled = enabled;
         session.set_compaction_config(cfg);
+        self.auto_compact_guard.reset();
     }
 
     pub fn is_running(&self) -> bool {
@@ -1425,6 +1440,7 @@ impl KitSession {
             let target_model = resolve_model(reconstructed.model_metadata.as_ref())
                 .unwrap_or_else(|| self.initial_model.clone());
             self.agent.set_model(target_model)?;
+            self.auto_compact_guard.reset();
             Ok(())
         })
     }
@@ -1454,7 +1470,16 @@ impl KitSession {
                     } else {
                         let cancel = activity.cancel_token();
                         runtime
-                            .run_compaction_internal(false, None, None, None, false, cancel)
+                            .run_compaction_internal(CompactionRunRequest {
+                                auto_only: false,
+                                extra_tokens: 0,
+                                flush_restored_context: false,
+                                custom_instructions: None,
+                                stream_tx: None,
+                                on_event: None,
+                                error_on_cancel: false,
+                                cancel,
+                            })
                             .await
                     };
                     drop(activity);
@@ -1495,14 +1520,16 @@ impl KitSession {
                     } else {
                         let cancel = activity.cancel_token();
                         runtime
-                            .run_compaction_internal(
-                                false,
+                            .run_compaction_internal(CompactionRunRequest {
+                                auto_only: false,
+                                extra_tokens: 0,
+                                flush_restored_context: false,
                                 custom_instructions,
-                                None,
-                                Some(&on_event),
-                                true,
+                                stream_tx: None,
+                                on_event: Some(&on_event),
+                                error_on_cancel: true,
                                 cancel,
-                            )
+                            })
                             .await
                     };
                     drop(activity);
@@ -1751,6 +1778,7 @@ impl KitSession {
             auto_reload_skills: self.auto_reload_skills,
             known_skills: Arc::clone(&self.known_skills),
             compacting: Arc::clone(&self.compacting),
+            auto_compact_guard: Arc::clone(&self.auto_compact_guard),
             api_key: self.api_key.clone(),
             get_api_key: self.get_api_key.clone(),
             cache_retention: self.cache_retention,
@@ -1852,6 +1880,40 @@ impl KitRuntime {
             ))
             .into()
         });
+
+        // Pre-Turn auto-compaction: compact existing history BEFORE appending the incoming prompt
+        // whenever current context + incoming prompt tokens cross the model's trigger threshold
+        // (covers aborted/errored prior turns, lowered context_window, and model downshifts).
+        let incoming_tokens = estimate_agent_message_tokens(&user_msg);
+        if !activity.aborted() && !self.auto_compact_guard.circuit_open() {
+            match self
+                .run_compaction_internal(CompactionRunRequest {
+                    auto_only: true,
+                    extra_tokens: incoming_tokens,
+                    flush_restored_context: false,
+                    custom_instructions: None,
+                    stream_tx: tx,
+                    on_event: None,
+                    error_on_cancel: false,
+                    cancel: cancel.clone(),
+                })
+                .await
+            {
+                Ok(_) => {}
+                Err(_) if activity.aborted() || cancel.is_cancelled() => {
+                    return Ok((Vec::new(), true));
+                }
+                Err(_) => {
+                    // Proactive pre-turn compaction failed; trip the failure counter and let the
+                    // turn attempt to proceed instead of failing preemptively.
+                    self.auto_compact_guard.record_failure();
+                }
+            }
+        }
+        if activity.aborted() {
+            return Ok((Vec::new(), true));
+        }
+
         let (prompt_messages, flushed_count, flushed_events) =
             self.prepare_turn_prompt_messages_with_events(user_msg, origin)?;
         if let Some(tx) = tx {
@@ -1862,7 +1924,10 @@ impl KitRuntime {
 
         let mut failed = false;
         let mut new_messages = Vec::new();
+        let mut last_user_message_kept = true;
         let mut persistence_error: Option<String> = None;
+        let mut is_first_segment = true;
+        let mut reactive_retry_used_for_step = false;
         let mut next_stream = Some((
             self.agent.prompt_messages_stream(prompt_messages)?,
             flushed_count,
@@ -1873,9 +1938,51 @@ impl KitRuntime {
                 self.agent.abort_now();
             }
             let mut seen_ends = 0usize;
+            let mut segment_failed = false;
+            let mut segment_new_messages = Vec::new();
+            let mut pending_overflow: Option<(AgentMessage, Vec<AgentEvent>)> = None;
+
             while let Some(mut event) = agent_stream.next().await {
+                if !is_first_segment && matches!(event, AgentEvent::AgentStart) {
+                    continue;
+                }
+                if let AgentEvent::AgentEnd {
+                    messages,
+                    user_message_kept,
+                } = event
+                {
+                    if pending_overflow.is_none() {
+                        segment_new_messages = messages;
+                        last_user_message_kept = user_message_kept;
+                    }
+                    continue;
+                }
+                if let Some((_, held)) = pending_overflow.as_mut() {
+                    held.push(event);
+                    continue;
+                }
+
                 match &mut event {
                     AgentEvent::MessageEnd { message } => {
+                        let is_recoverable_overflow = matches!(
+                            message,
+                            AgentMessage::Llm(Message::Assistant(a))
+                                if a.stop_reason == StopReason::Error
+                                    && a.error_message
+                                        .as_deref()
+                                        .is_some_and(is_context_overflow_error)
+                        ) && !reactive_retry_used_for_step
+                            && !activity.aborted()
+                            && persistence_error.is_none()
+                            && self.can_attempt_reactive_compaction();
+
+                        if is_recoverable_overflow {
+                            let held_msg = message.clone();
+                            pending_overflow = Some((held_msg, vec![event]));
+                            seen_ends += 1;
+                            continue;
+                        }
+
                         if seen_ends >= skip_ends && persistence_error.is_none() {
                             let persist_res = self
                                 .session
@@ -1893,7 +2000,7 @@ impl KitRuntime {
                                 Err(err) => {
                                     persistence_error =
                                         Some(format!("failed to persist session message: {err}"));
-                                    failed = true;
+                                    segment_failed = true;
                                     self.agent.abort_now();
                                 }
                             }
@@ -1903,6 +2010,11 @@ impl KitRuntime {
                         {
                             a.stop_reason = StopReason::Error;
                             a.error_message = Some(err_msg);
+                        } else if let AgentMessage::Llm(Message::Assistant(a)) = message
+                            && !matches!(a.stop_reason, StopReason::Error | StopReason::Aborted)
+                        {
+                            // A step completed successfully; re-arm reactive recovery for later steps.
+                            reactive_retry_used_for_step = false;
                         }
                         seen_ends += 1;
                     }
@@ -1911,11 +2023,8 @@ impl KitRuntime {
                             message.stop_reason = StopReason::Error;
                             message.error_message = Some(err_msg);
                         }
-                        failed |=
+                        segment_failed |=
                             matches!(message.stop_reason, StopReason::Aborted | StopReason::Error);
-                    }
-                    AgentEvent::AgentEnd { messages, .. } if tx.is_none() => {
-                        new_messages.extend(messages.iter().cloned());
                     }
                     _ => {}
                 }
@@ -1936,15 +2045,169 @@ impl KitRuntime {
                 let _ = self.agent.replace_messages(committed_messages);
                 return Err(KitError::Tool(err_msg));
             }
-            if !failed && !activity.aborted() {
-                self.run_compaction_internal(true, None, tx, None, false, cancel.clone())
-                    .await?;
+
+            // 1. Reactive overflow recovery: if the provider rejected the request for exceeding
+            //    its context limit, compact the committed branch and retry this step once.
+            if let Some((overflow_msg, held_events)) = pending_overflow {
+                reactive_retry_used_for_step = true;
+                let committed_messages = self
+                    .session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reconstruct_context()
+                    .messages;
+                let _ = self.agent.replace_messages(committed_messages);
+
+                let recovered = match self
+                    .run_compaction_internal(CompactionRunRequest {
+                        auto_only: false,
+                        extra_tokens: 0,
+                        flush_restored_context: true,
+                        custom_instructions: None,
+                        stream_tx: tx,
+                        on_event: None,
+                        error_on_cancel: false,
+                        cancel: cancel.clone(),
+                    })
+                    .await
+                {
+                    Ok(Some(_)) if !activity.aborted() => match self.agent.continue_stream() {
+                        Ok(s) => {
+                            next_stream = Some((s, 0));
+                            is_first_segment = false;
+                            true
+                        }
+                        Err(_) => false,
+                    },
+                    Ok(_) => false,
+                    Err(_) => {
+                        self.auto_compact_guard.record_failure();
+                        false
+                    }
+                };
+
+                if recovered {
+                    continue;
+                }
+
+                // Recovery did not succeed: persist and surface the original overflow error.
+                let _ = self
+                    .session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .append_message(overflow_msg.clone());
+                let committed_messages = self
+                    .session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .reconstruct_context()
+                    .messages;
+                let _ = self.agent.replace_messages(committed_messages);
+                new_messages.push(overflow_msg);
+                if let Some(tx) = tx {
+                    for ev in held_events {
+                        let _ = tx.unbounded_send(KitEvent::Agent(ev));
+                    }
+                }
+                failed = true;
+                break;
             }
+
+            new_messages.extend(segment_new_messages);
+            failed |= segment_failed;
+
+            // 2. Mid-Turn proactive compaction: the loop paused cleanly before the next model step
+            //    because the live transcript crossed the auto-compaction threshold.
+            if !failed && !activity.aborted() && self.agent.last_run_paused() {
+                if !self.auto_compact_guard.circuit_open() {
+                    match self
+                        .run_compaction_internal(CompactionRunRequest {
+                            auto_only: true,
+                            extra_tokens: 0,
+                            flush_restored_context: true,
+                            custom_instructions: None,
+                            stream_tx: tx,
+                            on_event: None,
+                            error_on_cancel: false,
+                            cancel: cancel.clone(),
+                        })
+                        .await
+                    {
+                        Ok(Some(_)) => {
+                            let model = self.agent.model();
+                            let still_above = self
+                                .session
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .needs_compaction(&model);
+                            if still_above {
+                                self.auto_compact_guard.skip_next_pause();
+                            }
+                        }
+                        Ok(None) => {
+                            self.auto_compact_guard.skip_next_pause();
+                        }
+                        Err(_) if activity.aborted() || cancel.is_cancelled() => {}
+                        Err(_) => {
+                            self.auto_compact_guard.record_failure();
+                        }
+                    }
+                }
+                if !activity.aborted()
+                    && let Ok(s) = self.agent.continue_stream()
+                {
+                    next_stream = Some((s, 0));
+                    is_first_segment = false;
+                    continue;
+                }
+            }
+
+            // 3. Queued steer/follow-up continuation: check proactive compaction before resuming.
             if !failed && !activity.aborted() && self.agent.has_queued_messages() {
-                next_stream = self.agent.continue_stream().ok().map(|s| (s, 0));
+                if !self.auto_compact_guard.circuit_open()
+                    && let Err(_) = self
+                        .run_compaction_internal(CompactionRunRequest {
+                            auto_only: true,
+                            extra_tokens: 0,
+                            flush_restored_context: true,
+                            custom_instructions: None,
+                            stream_tx: tx,
+                            on_event: None,
+                            error_on_cancel: false,
+                            cancel: cancel.clone(),
+                        })
+                        .await
+                    && !activity.aborted()
+                    && !cancel.is_cancelled()
+                {
+                    self.auto_compact_guard.record_failure();
+                }
+                if !activity.aborted()
+                    && let Ok(s) = self.agent.continue_stream()
+                {
+                    next_stream = Some((s, 0));
+                    is_first_segment = false;
+                    continue;
+                }
             }
         }
+
+        if let Some(tx) = tx {
+            let _ = tx.unbounded_send(KitEvent::Agent(AgentEvent::AgentEnd {
+                messages: new_messages.clone(),
+                user_message_kept: last_user_message_kept,
+            }));
+        }
+
         Ok((new_messages, failed))
+    }
+
+    fn can_attempt_reactive_compaction(&self) -> bool {
+        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        if !session.compaction_config().enabled {
+            return false;
+        }
+        session.reconstruct_context().messages.len() > 1
     }
 
     fn prepare_turn_prompt_messages_with_events(
@@ -2016,13 +2279,18 @@ impl KitRuntime {
 
     async fn run_compaction_internal(
         &self,
-        auto_only: bool,
-        custom_instructions: Option<String>,
-        stream_tx: Option<&mpsc::UnboundedSender<KitEvent>>,
-        on_event: Option<&(dyn Fn(SessionEvent) + Send + Sync)>,
-        error_on_cancel: bool,
-        cancel: CancelToken,
+        req: CompactionRunRequest<'_>,
     ) -> Result<Option<CompactionResult>, KitError> {
+        let CompactionRunRequest {
+            auto_only,
+            extra_tokens,
+            flush_restored_context,
+            custom_instructions,
+            stream_tx,
+            on_event,
+            error_on_cancel,
+            cancel,
+        } = req;
         if cancel.is_cancelled() {
             return if error_on_cancel {
                 Err(KitError::Aborted)
@@ -2031,6 +2299,16 @@ impl KitRuntime {
             };
         }
         let model = self.agent.model();
+        if auto_only {
+            let needs = self
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .needs_compaction_with_extra(&model, extra_tokens);
+            if !needs {
+                return Ok(None);
+            }
+        }
         let options = self
             .resolve_compaction_options(&model, cancel.clone())
             .await;
@@ -2044,7 +2322,7 @@ impl KitRuntime {
 
         let mut prepared = {
             let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            if auto_only && !session.needs_compaction(&model) {
+            if auto_only && !session.needs_compaction_with_extra(&model, extra_tokens) {
                 return Ok(None);
             }
             let Some(prep) = session.prepare_compaction(&model, options) else {
@@ -2099,7 +2377,7 @@ impl KitRuntime {
             };
         }
 
-        let (maybe_result, reconstructed) = {
+        let (maybe_result, mut reconstructed) = {
             let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
             if cancel.is_cancelled() {
                 return if error_on_cancel {
@@ -2122,7 +2400,6 @@ impl KitRuntime {
         };
 
         self.deferred_registry.clear_seen_schemas();
-        self.agent.replace_messages(reconstructed.messages)?;
         if self.auto_reload_skills {
             self.reload_skills();
         }
@@ -2130,6 +2407,38 @@ impl KitRuntime {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .reset_after_compaction();
+
+        if flush_restored_context {
+            let flushed_events: Vec<SessionEvent> = {
+                let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+                let skills = self.skills.lock().unwrap_or_else(|e| e.into_inner());
+                let mut known = self.known_skills.lock().unwrap_or_else(|e| e.into_inner());
+                let entries = known
+                    .flush_for_prompt(&mut session, &skills, None)
+                    .unwrap_or_default();
+                reconstructed = session.reconstruct_context();
+                entries
+                    .into_iter()
+                    .filter_map(|entry| match entry.payload {
+                        SessionEntryPayload::ContextBlock { name, text, .. } => {
+                            Some(SessionEvent::ContextAppended { name, text })
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            };
+            for ev in flushed_events {
+                if let Some(tx) = stream_tx {
+                    let _ = tx.unbounded_send(KitEvent::Session(ev.clone()));
+                }
+                if let Some(cb) = on_event {
+                    cb(ev);
+                }
+            }
+        }
+
+        self.agent.replace_messages(reconstructed.messages)?;
+        self.auto_compact_guard.record_success();
 
         let end_event = SessionEvent::CompactionEnd {
             summary: result.summary.clone(),
@@ -2146,4 +2455,15 @@ impl KitRuntime {
 
         Ok(Some(result))
     }
+}
+
+struct CompactionRunRequest<'a> {
+    auto_only: bool,
+    extra_tokens: u64,
+    flush_restored_context: bool,
+    custom_instructions: Option<String>,
+    stream_tx: Option<&'a mpsc::UnboundedSender<KitEvent>>,
+    on_event: Option<&'a (dyn Fn(SessionEvent) + Send + Sync)>,
+    error_on_cancel: bool,
+    cancel: CancelToken,
 }

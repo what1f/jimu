@@ -220,10 +220,12 @@ pub(crate) fn restore_history(messages: Vec<AgentMessage>) -> (Vec<HistoryMessag
                 let mut text_parts = Vec::new();
                 for block in &a.content {
                     match block {
-                        AssistantBlock::Thinking(t) if !t.redacted && !t.thinking.is_empty() => {
+                        AssistantBlock::Thinking(t)
+                            if !t.redacted && !t.thinking.trim().is_empty() =>
+                        {
                             thinking_parts.push(t.thinking.as_str());
                         }
-                        AssistantBlock::Text(t) if !t.text.is_empty() => {
+                        AssistantBlock::Text(t) if !t.text.trim().is_empty() => {
                             text_parts.push(t.text.as_str());
                         }
                         AssistantBlock::ToolCall(tc) => {
@@ -343,7 +345,7 @@ impl KitEventTranslator {
                         if !self.seen_delta {
                             for (idx, block) in a.content.iter().enumerate() {
                                 match block {
-                                    AssistantBlock::Text(t) if !t.text.is_empty() => {
+                                    AssistantBlock::Text(t) if !t.text.trim().is_empty() => {
                                         out.push(TuiEvent::TextDelta {
                                             block_index: idx,
                                             delta: t.text.clone(),
@@ -354,7 +356,7 @@ impl KitEventTranslator {
                                             out.push(TuiEvent::ThinkingRedacted {
                                                 block_index: idx,
                                             });
-                                        } else if !t.thinking.is_empty() {
+                                        } else if !t.thinking.trim().is_empty() {
                                             out.push(TuiEvent::ThinkingDelta {
                                                 block_index: idx,
                                                 delta: t.thinking.clone(),

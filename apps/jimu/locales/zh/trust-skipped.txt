@@ -1,1 +1,1 @@
-已跳过 {project} 的项目设置和扩展。可使用 --trust-project，或在 TUI 中信任此项目。
+已跳过 {project} 的项目设置。可使用 --trust-project，或在 TUI 中信任此项目。

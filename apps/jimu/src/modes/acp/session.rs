@@ -10,8 +10,7 @@ use crate::{
     },
     mcp::{McpConnectError, McpHub, McpServerConfig, sanitize_mcp_prefix},
     session::{
-        BuiltWorkspaceTools, SessionFileLock, SessionLockError, restore_branch_model,
-        restore_branch_preferences, set_model_atomic,
+        BuiltWorkspaceTools, restore_branch_model, restore_branch_preferences, set_model_atomic,
     },
 };
 use jimu_agent::AgentMiddleware;
@@ -384,7 +383,6 @@ pub(crate) struct Sessions {
 struct LeaseInner {
     server: Arc<AcpServer>,
     id: String,
-    _file_lock: Option<SessionFileLock>,
 }
 
 pub(crate) struct Lease {
@@ -394,7 +392,6 @@ pub(crate) struct Lease {
 impl Lease {
     pub(crate) fn release(&self) {
         if let Some(inner) = self.inner.lock().unwrap_or_else(|e| e.into_inner()).take() {
-            drop(inner._file_lock);
             inner
                 .server
                 .sessions
@@ -545,19 +542,6 @@ impl Sessions {
         })
     }
 
-    pub(crate) fn try_lock_file(&self, id: &str) -> Result<Option<SessionFileLock>> {
-        let Some((jsonl_path, _)) = self.durable(id) else {
-            return Ok(None);
-        };
-        match SessionFileLock::try_acquire_typed(&jsonl_path) {
-            Ok(lock) => Ok(Some(lock)),
-            Err(SessionLockError::Busy(_)) => {
-                Err(failed("This session is open in another connection."))
-            }
-            Err(SessionLockError::Io(_)) => Err(failed("Could not lock the session.")),
-        }
-    }
-
     pub(crate) fn claim(server: &Arc<AcpServer>, id: &str) -> Result<Lease> {
         if !server
             .sessions
@@ -568,23 +552,10 @@ impl Sessions {
         {
             return Err(failed("This session is open in another connection."));
         }
-        let file_lock = match server.sessions.try_lock_file(id) {
-            Ok(lock) => lock,
-            Err(error) => {
-                server
-                    .sessions
-                    .leased
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(id);
-                return Err(error);
-            }
-        };
         Ok(Lease {
             inner: Mutex::new(Some(LeaseInner {
                 server: server.clone(),
                 id: id.into(),
-                _file_lock: file_lock,
             })),
         })
     }
@@ -944,7 +915,6 @@ impl Session {
             turn.clone(),
             compaction.clone(),
         ));
-        let (_, extensions) = cfg.load_extensions().map_err(|e| failed(&e))?;
         let opened = cfg
             .open_session(
                 model_stream,
@@ -955,8 +925,7 @@ impl Session {
                     additional_directories: &meta.additional_directories,
                     wrap_tool: Some(&|tool| bridge.wrap(tool)),
                     web_fetch,
-                    extensions: extensions.as_ref(),
-                    extension_middleware: None,
+                    hook_runtime: None,
                     has_mcp,
                 },
             )

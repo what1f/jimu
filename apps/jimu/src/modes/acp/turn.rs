@@ -172,7 +172,16 @@ impl CompactionStrategy for Compaction {
                 turn.running.store(false, Ordering::Release);
             }
             input.config.custom_instructions = self.focus.lock().unwrap().take();
-            DefaultCompactionStrategy.compact(provider, input).await
+            let cancel = input.options.cancel.clone();
+            let result = DefaultCompactionStrategy.compact(provider, input).await;
+            let status = match &result {
+                Ok(_) if cancel.is_cancelled() => acp::CompactionStatus::Cancelled,
+                Ok(_) => acp::CompactionStatus::Completed,
+                Err(_) if cancel.is_cancelled() => acp::CompactionStatus::Cancelled,
+                Err(_) => acp::CompactionStatus::Failed,
+            };
+            self.complete(status);
+            result
         })
     }
 }

@@ -28,7 +28,6 @@ jimu-http.workspace = true
 jimu-agent.workspace = true
 jimu-session.workspace = true
 jimu-codemode.workspace = true
-jimu-js.workspace = true
 jimu-tools.workspace = true
 jimu-kit = { workspace = true, features = ["stdio", "watch"] }
 jimu-tui = { workspace = true, features = [
@@ -45,12 +44,16 @@ ratatui = { workspace = true, optional = true }
 unicode-width = { workspace = true, optional = true }
 vte = { workspace = true, optional = true }
 base64.workspace = true
+bytes.workspace = true
 chrono.workspace = true
 futures-util.workspace = true
+regex.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tempfile.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+tracing-subscriber = { version = "0.3", default-features = false, features = ["fmt"] }
 url.workspace = true
 uuid.workspace = true
 

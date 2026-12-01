@@ -3,25 +3,19 @@
 
 pub mod status_line;
 pub mod themes;
-pub mod ui_mod;
 use crate::session::HostConnections;
 use crate::{
     config::save_preference,
+    hooks::{HookPermissionOverride, HookPermissionOverrides, HookRuntime},
     providers::model_key,
     session::{
-        BuiltWorkspaceTools, HostConfig, LoadedExtensions, SessionFileLock,
-        apply_session_model_on_open, canonical_jsonl_path, paths_same_dir,
-        resolve_existing_session_cwd,
+        BuiltWorkspaceTools, HostConfig, apply_session_model_on_open, canonical_jsonl_path,
+        paths_same_dir, resolve_existing_session_cwd,
     },
     tui::status_line::{StatusLineRunner, StatusLineSnapshot},
-    tui::ui_mod::UiModBridge,
 };
-use jimu_agent::{
-    AfterToolCallCtx, AfterToolCallResult, AgentContextSnapshot, AgentMessage, AgentMiddleware,
-    BeforeToolCallCtx, BeforeToolCallResult, FinishTurnCtx, RequestOverride, TurnDecision,
-};
+use jimu_agent::{AgentMessage, AgentMiddleware, BeforeToolCallCtx, BeforeToolCallResult};
 use jimu_ai::{BoxFuture, CancelToken, ContentPart, Message};
-use jimu_js::UiComponent;
 #[cfg(not(target_os = "ios"))]
 use jimu_kit::SkillWatcher;
 use jimu_kit::{CALL_TOOL_NAME, CODEMODE_EXEC_TOOL_NAME, KitSession};
@@ -32,20 +26,16 @@ use jimu_tui::{
     app::{ResumeCommandProvider, ScreenMode, TuiApp, TuiAppConfig},
     engine::{
         terminal::osc7577::{ProgramResumeCommand, resolve_executable_arg0},
-        theme::{Theme, ThemeKind, ThemeOverrides},
+        theme::{ThemeKind, ThemeOverrides},
     },
     harness::{
         BoxFuture as TuiBoxFuture, ChromeConfig, ChromeSlots, ChromeState, CompletionItem, McpCap,
         McpServerSummary, NoticeLevel, PermissionModeCap, PermissionModeOption, PixelArtLogo,
-        SessionOption, SlashCommand, SlashContext, SurfaceDecoration, ToolRowView, TuiController,
-        WelcomeBrandLogo, render_default_status_line_with_spinner,
+        SessionOption, SlashCommand, SlashContext, TuiController, WelcomeBrandLogo,
     },
     jimu::{JimuApprovalMiddleware, JimuHarness, JimuInteractionSink, JimuSessionController},
 };
-use ratatui::{
-    style::Color,
-    text::{Line, Span},
-};
+use ratatui::{style::Color, text::Line};
 use std::{
     collections::{BTreeMap, HashSet},
     ffi::OsString,
@@ -199,11 +189,18 @@ impl DynamicPermissionMiddleware {
     fn new(
         mode: Arc<Mutex<PermissionMode>>,
         enabled_builtins: Arc<HashSet<String>>,
+        hook_overrides: HookPermissionOverrides,
         sink: JimuInteractionSink,
     ) -> Self {
         let approval = JimuApprovalMiddleware::new(sink, move |ctx| {
-            let current = *mode.lock().unwrap_or_else(|e| e.into_inner());
-            is_approval_required(current, ctx.tool_call.name.as_str(), &enabled_builtins)
+            match hook_overrides.take(&ctx.tool_call.id) {
+                Some(HookPermissionOverride::Allow) => false,
+                Some(HookPermissionOverride::Ask) => true,
+                None => {
+                    let current = *mode.lock().unwrap_or_else(|e| e.into_inner());
+                    is_approval_required(current, ctx.tool_call.name.as_str(), &enabled_builtins)
+                }
+            }
         });
         Self { approval }
     }
@@ -233,7 +230,6 @@ struct DynamicChromeSlots {
     project_dir: PathBuf,
     started_at: Instant,
     status_line_runner: Arc<RwLock<Option<StatusLineRunner>>>,
-    ui_mod: Arc<UiModBridge>,
 }
 
 impl DynamicChromeSlots {
@@ -292,26 +288,8 @@ impl DynamicChromeSlots {
 }
 
 impl ChromeSlots for DynamicChromeSlots {
-    fn header(&self, state: &ChromeState<'_>) -> Vec<Line<'static>> {
-        self.ui_mod
-            .render_chrome_slot(UiComponent::Header, state, &[])
-            .unwrap_or_default()
-    }
-
-    fn above_prompt(&self, state: &ChromeState<'_>) -> Vec<Line<'static>> {
-        self.ui_mod
-            .render_chrome_slot(UiComponent::AbovePrompt, state, &[])
-            .unwrap_or_default()
-    }
-
-    fn footer(&self, state: &ChromeState<'_>) -> Vec<Line<'static>> {
-        self.ui_mod
-            .render_chrome_slot(UiComponent::Footer, state, &[])
-            .unwrap_or_default()
-    }
-
     fn status_line(&self, state: &ChromeState<'_>) -> Option<Vec<Line<'static>>> {
-        let shell_lines = if let Some(runner) = self
+        if let Some(runner) = self
             .status_line_runner
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -321,26 +299,7 @@ impl ChromeSlots for DynamicChromeSlots {
             runner.current_lines()
         } else {
             None
-        };
-
-        if self.ui_mod.is_active() {
-            let spinner_override = self.ui_mod.spinner_override(state);
-            let native_lines = match &shell_lines {
-                Some(lines) if !lines.is_empty() => lines.clone(),
-                _ => vec![render_default_status_line_with_spinner(
-                    state,
-                    spinner_override,
-                )],
-            };
-            if let Some(lines) =
-                self.ui_mod
-                    .render_chrome_slot(UiComponent::StatusLine, state, &native_lines)
-            {
-                return Some(lines);
-            }
         }
-
-        shell_lines
     }
 
     fn status_flags(&self, state: &ChromeState<'_>) -> Vec<String> {
@@ -358,106 +317,12 @@ impl ChromeSlots for DynamicChromeSlots {
             Vec::new()
         }
     }
-
-    fn decorate_user_message(
-        &self,
-        text: &str,
-        image_count: usize,
-        width: u16,
-        theme: &Theme,
-    ) -> Option<SurfaceDecoration> {
-        self.ui_mod
-            .user_message_decoration(text, image_count, width, theme)
-    }
-
-    fn decorate_tool_row(&self, row: &ToolRowView<'_>, theme: &Theme) -> Option<SurfaceDecoration> {
-        self.ui_mod.tool_row_decoration(row, theme)
-    }
-
-    fn spinner_override(&self, state: &ChromeState<'_>) -> Option<Span<'static>> {
-        self.ui_mod.spinner_override(state)
-    }
-}
-
-/// Delegates agent lifecycle hooks to whichever [`JsExtensionRuntime`] is currently loaded so
-/// `/reload` can activate newly added extensions or swap runtimes without restarting the session.
-struct DynamicJsMiddleware {
-    extensions: Arc<RwLock<Option<Arc<LoadedExtensions>>>>,
-}
-
-impl DynamicJsMiddleware {
-    fn current_runtime(&self) -> Option<Arc<jimu_js::JsExtensionRuntime>> {
-        self.extensions
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .map(|ext| Arc::clone(&ext.runtime))
-    }
-}
-
-impl AgentMiddleware for DynamicJsMiddleware {
-    fn prepare_request<'a>(
-        &'a self,
-        snapshot: &'a AgentContextSnapshot,
-        cancel: CancelToken,
-    ) -> BoxFuture<'a, Option<RequestOverride>> {
-        let Some(rt) = self.current_runtime() else {
-            return Box::pin(async { None });
-        };
-        Box::pin(async move { rt.prepare_request(snapshot, cancel).await })
-    }
-
-    fn transform_context<'a>(
-        &'a self,
-        messages: Vec<AgentMessage>,
-        cancel: CancelToken,
-    ) -> BoxFuture<'a, Vec<AgentMessage>> {
-        let Some(rt) = self.current_runtime() else {
-            return Box::pin(async move { messages });
-        };
-        Box::pin(async move { rt.transform_context(messages, cancel).await })
-    }
-
-    fn before_tool_call<'a>(
-        &'a self,
-        ctx: BeforeToolCallCtx<'a>,
-        cancel: CancelToken,
-    ) -> BoxFuture<'a, Option<BeforeToolCallResult>> {
-        let Some(rt) = self.current_runtime() else {
-            return Box::pin(async { None });
-        };
-        Box::pin(async move { rt.before_tool_call(ctx, cancel).await })
-    }
-
-    fn after_tool_call<'a>(
-        &'a self,
-        ctx: AfterToolCallCtx<'a>,
-        cancel: CancelToken,
-    ) -> BoxFuture<'a, Option<AfterToolCallResult>> {
-        let Some(rt) = self.current_runtime() else {
-            return Box::pin(async { None });
-        };
-        Box::pin(async move { rt.after_tool_call(ctx, cancel).await })
-    }
-
-    fn finish_turn<'a>(
-        &'a self,
-        ctx: FinishTurnCtx<'a>,
-        cancel: CancelToken,
-    ) -> BoxFuture<'a, Option<TurnDecision>> {
-        let Some(rt) = self.current_runtime() else {
-            return Box::pin(async { None });
-        };
-        Box::pin(async move { rt.finish_turn(ctx, cancel).await })
-    }
 }
 
 struct ReloadCommand {
     active_session: Arc<RwLock<Arc<KitSession>>>,
-    extensions: Arc<RwLock<Option<Arc<LoadedExtensions>>>>,
-    loaded_extension_paths: Arc<Mutex<Vec<PathBuf>>>,
-    extension_tool_names: Arc<Mutex<Vec<String>>>,
-    ui_mod: Arc<UiModBridge>,
+    hook_runtime: Arc<HookRuntime>,
+    command_tool_names: Arc<Mutex<Vec<String>>>,
     jimu_home: PathBuf,
     cwd: PathBuf,
     sessions: Arc<TuiSessionManager>,
@@ -471,7 +336,7 @@ impl SlashCommand for ReloadCommand {
     }
 
     fn description(&self) -> &str {
-        "Hot-reload JS extensions, UI mods, and custom themes"
+        "Hot-reload command tools, hooks, status line, and custom themes"
     }
 
     fn run(&self, ctx: SlashContext) -> TuiBoxFuture<'_, ()> {
@@ -509,51 +374,40 @@ impl SlashCommand for ReloadCommand {
             if session.is_running() {
                 ctx.controller.push_notice(
                     NoticeLevel::Warning,
-                    "Cannot reload extensions while a turn is running",
+                    "Cannot reload tools and hooks while a turn is running",
                 );
                 ctx.controller.invalidate_history_layout();
                 return;
             }
 
             let old_names: Vec<String> = self
-                .extension_tool_names
+                .command_tool_names
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
             let old_name_set: HashSet<&str> = old_names.iter().map(String::as_str).collect();
 
-            let mut non_extension_names: HashSet<String> = session
+            let mut existing_names: HashSet<String> = session
                 .resident_tool_definitions()
                 .into_iter()
                 .map(|def| def.name)
                 .collect();
             for def in session.deferred_tools() {
                 if !old_name_set.contains(def.name.as_str()) {
-                    non_extension_names.insert(def.name);
+                    existing_names.insert(def.name);
                 }
             }
-            let prev_paths = self
-                .loaded_extension_paths
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let prev_runtime = self
-                .extensions
-                .read()
-                .unwrap_or_else(|e| e.into_inner())
-                .as_ref()
-                .map(|ext| Arc::clone(&ext.runtime));
 
             let mut host = self.sessions.connections().host.clone();
+            let reload_cwd = self.cwd.clone();
             let reload_result = tokio::task::spawn_blocking(move || {
                 host.resolve();
-                let (paths, loaded) =
-                    host.reload_extensions(&prev_paths, prev_runtime, &non_extension_names)?;
-                Ok::<_, String>((paths, loaded.map(Arc::new), host))
+                let tools = host.build_command_tools(&reload_cwd, &existing_names)?;
+                Ok::<_, String>((tools, host))
             })
             .await;
 
-            let (new_paths, new_loaded, host) = match reload_result {
+            let (new_tools, host) = match reload_result {
                 Ok(Ok(pair)) => pair,
                 Ok(Err(err)) => {
                     ctx.controller.push_notice(NoticeLevel::Error, err);
@@ -563,7 +417,7 @@ impl SlashCommand for ReloadCommand {
                 Err(err) => {
                     ctx.controller.push_notice(
                         NoticeLevel::Error,
-                        format!("Failed to reload JS extensions: {err}"),
+                        format!("Failed to reload settings: {err}"),
                     );
                     ctx.controller.invalidate_history_layout();
                     return;
@@ -574,10 +428,7 @@ impl SlashCommand for ReloadCommand {
                 ctx.controller
                     .push_notice(NoticeLevel::Warning, warning.clone());
             }
-            let new_tools = new_loaded
-                .as_ref()
-                .map(|loaded| loaded.tools.clone())
-                .unwrap_or_default();
+
             let has_gateway = session
                 .resident_tool_definitions()
                 .into_iter()
@@ -589,7 +440,7 @@ impl SlashCommand for ReloadCommand {
             {
                 ctx.controller.push_notice(
                     NoticeLevel::Error,
-                    format!("Failed to detach old extension tools: {err}"),
+                    format!("Failed to detach old command tools: {err}"),
                 );
                 return;
             }
@@ -601,7 +452,7 @@ impl SlashCommand for ReloadCommand {
                 if let Err(err) = session.upsert_tools(new_tools) {
                     ctx.controller.push_notice(
                         NoticeLevel::Error,
-                        format!("Failed to attach reloaded extension tools: {err}"),
+                        format!("Failed to attach reloaded command tools: {err}"),
                     );
                     return;
                 }
@@ -609,20 +460,20 @@ impl SlashCommand for ReloadCommand {
             } else {
                 ctx.controller.push_notice(
                     NoticeLevel::Info,
-                    "New extension tools will activate on /new (current session has no tool gateway)",
+                    "New command tools will activate on /new (current session has no tool gateway)",
                 );
                 Vec::new()
             };
 
+            let tool_count = next_names.len();
             *self
-                .extension_tool_names
+                .command_tool_names
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = next_names;
-            *self
-                .loaded_extension_paths
-                .lock()
-                .unwrap_or_else(|e| e.into_inner()) = new_paths;
-            *self.extensions.write().unwrap_or_else(|e| e.into_inner()) = new_loaded.clone();
+
+            self.hook_runtime
+                .replace_config(host.hooks.clone(), host.env.clone());
+            let hook_count = self.hook_runtime.handler_count();
 
             *self
                 .status_line_runner
@@ -640,25 +491,9 @@ impl SlashCommand for ReloadCommand {
                 .pending_config
                 .lock()
                 .unwrap_or_else(|e| e.into_inner()) = Some(host);
-            let js_overrides = new_loaded
-                .as_ref()
-                .map(|loaded| loaded.runtime.ui_theme_overrides())
-                .filter(|colors| !colors.is_empty())
-                .map(|colors| ThemeOverrides { base: None, colors });
-            ctx.controller.set_theme_overrides(js_overrides);
 
-            self.ui_mod.set_runtime(
-                new_loaded
-                    .as_ref()
-                    .map(|loaded| Arc::clone(&loaded.runtime)),
-            );
-
-            let ext_count = new_loaded
-                .as_ref()
-                .map(|loaded| loaded.runtime.loaded_extensions().len())
-                .unwrap_or(0);
             ctx.controller.show_toast(format!(
-                "Reloaded {ext_count} extension(s), {theme_count} theme(s)"
+                "Reloaded {tool_count} command tool(s), {hook_count} hook(s), {theme_count} theme(s)"
             ));
             ctx.controller.invalidate_history_layout();
         })
@@ -739,14 +574,14 @@ impl SlashCommand for FastCommand {
 struct BuiltTuiSession {
     session: Arc<KitSession>,
     built_tools: Arc<BuiltWorkspaceTools>,
-    attached_extension_tools: Vec<String>,
+    attached_command_tools: Vec<String>,
     warnings: Vec<String>,
 }
 
 struct SessionTemplate {
     shared_mode: Arc<Mutex<PermissionMode>>,
     sink: JimuInteractionSink,
-    extensions: Arc<RwLock<Option<Arc<LoadedExtensions>>>>,
+    hook_runtime: Arc<HookRuntime>,
 }
 
 impl SessionTemplate {
@@ -766,15 +601,6 @@ impl SessionTemplate {
                 .unwrap_or_else(|| connections.provider_store.unconfigured_placeholder_model()),
         );
         opts.store = store;
-        let current_extensions = self
-            .extensions
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let attached_extension_tools = current_extensions
-            .as_ref()
-            .map(|e| e.tools.iter().map(|t| t.definition().name).collect())
-            .unwrap_or_default();
         let enabled_builtins = Arc::new(
             crate::tools::ALL_BUILTIN_TOOL_NAMES
                 .iter()
@@ -786,6 +612,7 @@ impl SessionTemplate {
             .push(Arc::new(DynamicPermissionMiddleware::new(
                 self.shared_mode.clone(),
                 enabled_builtins,
+                self.hook_runtime.permission_overrides(),
                 self.sink.clone(),
             )));
         let requested_model = opts.model.clone();
@@ -798,15 +625,24 @@ impl SessionTemplate {
                 additional_directories: &[],
                 web_fetch: None,
                 wrap_tool: None,
-                extensions: current_extensions.as_deref(),
-                extension_middleware: Some(Arc::new(DynamicJsMiddleware {
-                    extensions: self.extensions.clone(),
-                })),
+                hook_runtime: Some(Arc::clone(&self.hook_runtime)),
                 has_mcp: !connections.mcp_hub.is_empty(),
             },
         )?;
         let session = Arc::new(opened.session);
         let built_tools = opened.built_tools;
+        let attached_command_tools = opened.command_tool_names;
+        {
+            let weak = Arc::downgrade(&session);
+            self.hook_runtime.bind_session(
+                session.session_id(),
+                Arc::new(move |reason| {
+                    if let Some(s) = weak.upgrade() {
+                        s.follow_up_meta(format!("stop_hook_{}", Uuid::now_v7()), reason);
+                    }
+                }),
+            );
+        }
 
         if let Err(err) = apply_session_model_on_open(
             &session,
@@ -840,7 +676,7 @@ impl SessionTemplate {
         Ok(BuiltTuiSession {
             session,
             built_tools: Arc::new(built_tools),
-            attached_extension_tools,
+            attached_command_tools,
             warnings,
         })
     }
@@ -850,7 +686,6 @@ struct ActiveSessionState {
     id: String,
     path: Option<PathBuf>,
     auto_created: bool,
-    _file_lock: Option<SessionFileLock>,
     built_tools: Arc<BuiltWorkspaceTools>,
 }
 
@@ -862,7 +697,7 @@ struct TuiSessionManager {
     cwd: PathBuf,
     active_session: Arc<RwLock<Arc<KitSession>>>,
     transcript_path: Arc<RwLock<Option<PathBuf>>>,
-    extension_tool_names: Arc<Mutex<Vec<String>>>,
+    command_tool_names: Arc<Mutex<Vec<String>>>,
     #[cfg(not(target_os = "ios"))]
     skill_watcher: Mutex<Option<SkillWatcher>>,
     state: Mutex<ActiveSessionState>,
@@ -997,7 +832,7 @@ impl TuiSessionManager {
             .write()
             .unwrap_or_else(|e| e.into_inner()) = next_path;
         *self
-            .extension_tool_names
+            .command_tool_names
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = next_extension_tools;
         #[cfg(not(target_os = "ios"))]
@@ -1068,7 +903,7 @@ impl JimuSessionController for TuiSessionManager {
             if !path.is_file() {
                 return Err(format!("session `{id}` not found"));
             }
-            // If reopening the already-active session, return it without re-acquiring the lock.
+            // If reopening the already-active session, return it directly.
             {
                 let cur = self.state.lock().unwrap_or_else(|e| e.into_inner());
                 if cur.id == id {
@@ -1079,7 +914,6 @@ impl JimuSessionController for TuiSessionManager {
                         .clone());
                 }
             }
-            let file_lock = SessionFileLock::try_acquire(&path)?;
             let recorded_cwd = resolve_existing_session_cwd(&path, &self.cwd)?;
             if !paths_same_dir(&recorded_cwd, &self.cwd) {
                 return Err(format!(
@@ -1098,11 +932,10 @@ impl JimuSessionController for TuiSessionManager {
                     id,
                     path: Some(path),
                     auto_created: false,
-                    _file_lock: Some(file_lock),
                     built_tools: built.built_tools,
                 },
                 connections,
-                built.attached_extension_tools,
+                built.attached_command_tools,
             )
             .await;
             Ok(built.session)
@@ -1113,19 +946,17 @@ impl JimuSessionController for TuiSessionManager {
         Box::pin(async move {
             let _guard = self.switch_lock.lock().await;
             let id = Uuid::now_v7().to_string();
-            let (store, path, auto_created, file_lock) = if let Some(dir) = &self.sessions_dir {
+            let (store, path, auto_created) = if let Some(dir) = &self.sessions_dir {
                 fs::create_dir_all(dir)
                     .map_err(|err| format!("failed to open session directory: {err}"))?;
                 let file = dir.join(format!("{id}.jsonl"));
-                let lock = SessionFileLock::try_acquire(&file)?;
                 (
                     Some(Arc::new(JsonlSessionStore::new(&file)) as Arc<dyn SessionStore>),
                     Some(file),
                     true,
-                    Some(lock),
                 )
             } else {
-                (None, None, false, None)
+                (None, None, false)
             };
             let (built, connections) = self.build_next(store, false).await?;
             for warning in &built.warnings {
@@ -1137,11 +968,10 @@ impl JimuSessionController for TuiSessionManager {
                     id,
                     path,
                     auto_created,
-                    _file_lock: file_lock,
                     built_tools: built.built_tools,
                 },
                 connections,
-                built.attached_extension_tools,
+                built.attached_command_tools,
             )
             .await;
             Ok(built.session)
@@ -1382,19 +1212,12 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
     let mcp_hub = &connections.mcp_hub;
     let provider_store = &connections.provider_store;
     let selectable_models = provider_store.models();
-    let (initial_extension_paths, loaded_extensions) = match host.load_extensions() {
-        Ok((paths, loaded)) => (paths, loaded.map(Arc::new)),
-        Err(err) => {
-            mcp_hub.shutdown().await;
-            return Err(err);
-        }
-    };
-    let js_runtime = loaded_extensions
-        .as_ref()
-        .map(|ext| Arc::clone(&ext.runtime));
-    let live_extensions: Arc<RwLock<Option<Arc<LoadedExtensions>>>> =
-        Arc::new(RwLock::new(loaded_extensions));
-    let loaded_extension_paths = Arc::new(Mutex::new(initial_extension_paths));
+    let hook_runtime = Arc::new(HookRuntime::new(
+        host.hooks.clone(),
+        cwd.clone(),
+        host.env.clone(),
+        connections.transport.clone(),
+    ));
 
     let sink = JimuInteractionSink::new();
     let shared_mode = Arc::new(Mutex::new(initial_mode));
@@ -1406,100 +1229,70 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
     let template = SessionTemplate {
         shared_mode: Arc::clone(&shared_mode),
         sink: sink.clone(),
-        extensions: Arc::clone(&live_extensions),
+        hook_runtime: Arc::clone(&hook_runtime),
     };
 
-    let (
-        initial_store,
-        initial_id,
-        initial_path,
-        initial_auto_created,
-        initial_lock,
-        should_restore,
-    ) = if let Some(explicit) = config.session_file.clone()
-        && host.persist_sessions
-    {
-        let resolved_explicit = canonical_jsonl_path(&explicit);
-        let lock = match SessionFileLock::try_acquire(&resolved_explicit) {
-            Ok(lock) => lock,
-            Err(err) => {
+    let (initial_store, initial_id, initial_path, initial_auto_created, should_restore) =
+        if let Some(explicit) = config.session_file.clone()
+            && host.persist_sessions
+        {
+            let resolved_explicit = canonical_jsonl_path(&explicit);
+            let recorded_cwd = match resolve_existing_session_cwd(&resolved_explicit, &cwd) {
+                Ok(dir) => dir,
+                Err(err) => {
+                    mcp_hub.shutdown().await;
+                    return Err(err);
+                }
+            };
+            if !paths_same_dir(&recorded_cwd, &cwd) {
                 mcp_hub.shutdown().await;
-                return Err(err);
+                return Err(format!(
+                    "session `{}` belongs to `{}`; pass `-C {}` to open it safely",
+                    explicit.display(),
+                    recorded_cwd.display(),
+                    recorded_cwd.display()
+                ));
             }
-        };
-        let recorded_cwd = match resolve_existing_session_cwd(&resolved_explicit, &cwd) {
-            Ok(dir) => dir,
-            Err(err) => {
+            let id = resolved_explicit
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| Uuid::now_v7().to_string());
+            (
+                Some(Arc::new(JsonlSessionStore::new(&resolved_explicit)) as Arc<dyn SessionStore>),
+                id,
+                Some(resolved_explicit),
+                false,
+                true,
+            )
+        } else if config.continue_last
+            && let Some(dir) = &sessions_dir
+            && let Some((id, file)) = crate::find_latest_session_for_cwd(dir, &cwd)
+        {
+            (
+                Some(Arc::new(JsonlSessionStore::new(&file)) as Arc<dyn SessionStore>),
+                id,
+                Some(file),
+                false,
+                true,
+            )
+        } else if let Some(dir) = &sessions_dir {
+            if let Err(err) = fs::create_dir_all(dir) {
                 mcp_hub.shutdown().await;
-                return Err(err);
+                return Err(format!("failed to open session directory: {err}"));
             }
+            let id = Uuid::now_v7().to_string();
+            let file = dir.join(format!("{id}.jsonl"));
+            (
+                Some(Arc::new(JsonlSessionStore::new(&file)) as Arc<dyn SessionStore>),
+                id,
+                Some(file),
+                true,
+                false,
+            )
+        } else {
+            (None, Uuid::now_v7().to_string(), None, false, false)
         };
-        if !paths_same_dir(&recorded_cwd, &cwd) {
-            mcp_hub.shutdown().await;
-            return Err(format!(
-                "session `{}` belongs to `{}`; pass `-C {}` to open it safely",
-                explicit.display(),
-                recorded_cwd.display(),
-                recorded_cwd.display()
-            ));
-        }
-        let id = resolved_explicit
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .map(ToOwned::to_owned)
-            .unwrap_or_else(|| Uuid::now_v7().to_string());
-        (
-            Some(Arc::new(JsonlSessionStore::new(&resolved_explicit)) as Arc<dyn SessionStore>),
-            id,
-            Some(resolved_explicit),
-            false,
-            Some(lock),
-            true,
-        )
-    } else if config.continue_last
-        && let Some(dir) = &sessions_dir
-        && let Some((id, file)) = crate::find_latest_session_for_cwd(dir, &cwd)
-    {
-        let lock = match SessionFileLock::try_acquire(&file) {
-            Ok(lock) => lock,
-            Err(err) => {
-                mcp_hub.shutdown().await;
-                return Err(err);
-            }
-        };
-        (
-            Some(Arc::new(JsonlSessionStore::new(&file)) as Arc<dyn SessionStore>),
-            id,
-            Some(file),
-            false,
-            Some(lock),
-            true,
-        )
-    } else if let Some(dir) = &sessions_dir {
-        if let Err(err) = fs::create_dir_all(dir) {
-            mcp_hub.shutdown().await;
-            return Err(format!("failed to open session directory: {err}"));
-        }
-        let id = Uuid::now_v7().to_string();
-        let file = dir.join(format!("{id}.jsonl"));
-        let lock = match SessionFileLock::try_acquire(&file) {
-            Ok(lock) => lock,
-            Err(err) => {
-                mcp_hub.shutdown().await;
-                return Err(err);
-            }
-        };
-        (
-            Some(Arc::new(JsonlSessionStore::new(&file)) as Arc<dyn SessionStore>),
-            id,
-            Some(file),
-            true,
-            Some(lock),
-            false,
-        )
-    } else {
-        (None, Uuid::now_v7().to_string(), None, false, None, false)
-    };
 
     let initial_built = match template
         .build(&connections, initial_store, should_restore)
@@ -1520,23 +1313,22 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
     let initial_session_id = initial_id.clone();
     let active_session = Arc::new(RwLock::new(Arc::clone(&session)));
     let transcript_path = Arc::new(RwLock::new(initial_path.clone()));
-    let extension_tool_names = Arc::new(Mutex::new(initial_built.attached_extension_tools));
+    let command_tool_names = Arc::new(Mutex::new(initial_built.attached_command_tools));
     let session_manager = Arc::new(TuiSessionManager {
         template,
         active_connections: RwLock::new(connections.clone()),
         pending_config: Mutex::default(),
-        sessions_dir,
+        sessions_dir: sessions_dir.clone(),
         cwd: cwd.clone(),
         active_session: Arc::clone(&active_session),
         transcript_path: Arc::clone(&transcript_path),
-        extension_tool_names: Arc::clone(&extension_tool_names),
+        command_tool_names: Arc::clone(&command_tool_names),
         #[cfg(not(target_os = "ios"))]
         skill_watcher: Mutex::new(initial_watcher),
         state: Mutex::new(ActiveSessionState {
             id: initial_id,
             path: initial_path,
             auto_created: initial_auto_created,
-            _file_lock: initial_lock,
             built_tools: initial_built.built_tools,
         }),
         switch_lock: tokio::sync::Mutex::new(()),
@@ -1604,34 +1396,10 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
             }
         })
     };
-    let on_history_update: Arc<dyn Fn() + Send + Sync> = {
-        let handle = Arc::clone(&redraw_handle);
-        Arc::new(move || {
-            if let Some(ctrl) = handle.read().unwrap_or_else(|e| e.into_inner()).as_ref() {
-                ctrl.invalidate_history_layout();
-            }
-        })
-    };
-
     let status_line_runner =
         Arc::new(RwLock::new(saved_settings.status_line.clone().map(|cfg| {
             StatusLineRunner::spawn(cfg, env, cwd.clone(), on_chrome_update.clone())
         })));
-
-    let ui_mod = Arc::new(UiModBridge::with_callbacks(
-        js_runtime.clone(),
-        Arc::clone(&on_chrome_update),
-        Arc::clone(&on_history_update),
-    ));
-
-    let js_theme_colors = js_runtime
-        .as_ref()
-        .map(|rt| rt.ui_theme_overrides())
-        .unwrap_or_default();
-    let theme_overrides = (!js_theme_colors.is_empty()).then_some(ThemeOverrides {
-        base: None,
-        colors: js_theme_colors,
-    });
 
     let chrome = ChromeConfig {
         slots: Arc::new(DynamicChromeSlots {
@@ -1640,7 +1408,6 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
             project_dir: cwd.clone(),
             started_at: Instant::now(),
             status_line_runner: status_line_runner.clone(),
-            ui_mod: Arc::clone(&ui_mod),
         }),
         show_header: saved_settings.show_header,
         app_name: Some("jimu".into()),
@@ -1659,10 +1426,8 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
         }),
         Arc::new(ReloadCommand {
             active_session: Arc::clone(&active_session),
-            extensions: live_extensions,
-            loaded_extension_paths,
-            extension_tool_names,
-            ui_mod,
+            hook_runtime,
+            command_tool_names,
             jimu_home: jimu_home.clone(),
             cwd: cwd.clone(),
             sessions: session_manager.clone(),
@@ -1685,6 +1450,7 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
     let resume_transcript_path = Arc::clone(&transcript_path);
     let resume_active_session = Arc::clone(&active_session);
     let resume_session_manager = Arc::clone(&session_manager);
+    let resume_sessions_dir = sessions_dir.clone();
     let resume_command: Option<ResumeCommandProvider> = resolved_arg0.map(|arg0| {
         Arc::new(move || {
             let mut argv =
@@ -1710,9 +1476,23 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
                     argv.extend(resume_initial_model.iter().cloned());
                 }
                 let abs_path = canonical_jsonl_path(&path);
-                let path_str = abs_path.to_str()?;
-                argv.push("--session".to_owned());
-                argv.push(path_str.to_owned());
+                let session_id_in_default_dir = resume_sessions_dir.as_ref().and_then(|dir| {
+                    let parent = abs_path.parent()?;
+                    if !paths_same_dir(parent, dir) {
+                        return None;
+                    }
+                    let name = abs_path.file_name()?.to_str()?;
+                    let id = name.strip_suffix(".jsonl")?;
+                    (!id.is_empty()).then(|| id.to_owned())
+                });
+                if let Some(session_id) = session_id_in_default_dir {
+                    argv.push("--resume".to_owned());
+                    argv.push(session_id);
+                } else {
+                    let path_str = abs_path.to_str()?;
+                    argv.push("--session".to_owned());
+                    argv.push(path_str.to_owned());
+                }
             } else {
                 argv.extend(resume_initial_model.iter().cloned());
                 argv.push("--no-session".to_owned());
@@ -1740,7 +1520,6 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
             let owned = name.to_owned();
             let _ = save_preference(&theme_home, Some("tui"), "theme", owned);
         })),
-        theme_overrides,
         custom_themes,
         initial_custom_theme,
         resume_command,

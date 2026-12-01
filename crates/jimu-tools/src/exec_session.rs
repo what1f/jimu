@@ -1528,7 +1528,6 @@ pub(crate) fn spawn_process(
         Some(attach_pty(&mut command)?)
     } else {
         command
-            .process_group(0)
             .stdin(if writable {
                 Stdio::piped()
             } else {
@@ -1536,6 +1535,15 @@ pub(crate) fn spawn_process(
             })
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
+        // SAFETY: `detach_from_tty` only calls async-signal-safe POSIX functions
+        // (`setsid` / `setpgid`) between `fork` and `exec`. Starting a new session
+        // detaches the child from the parent's controlling `/dev/tty` so interactive
+        // subshells (e.g. `zsh -ic`) cannot hijack the foreground process group and
+        // suspend a host TUI with `SIGTTIN`, while still making the child leader of
+        // its own process group for `kill(-pid, SIGKILL)` cleanup.
+        unsafe {
+            command.pre_exec(detach_from_tty);
+        }
         None
     };
     #[cfg(not(unix))]
@@ -1578,6 +1586,22 @@ pub(crate) fn spawn_process(
         ProcessOutput::Pipes(child.stdout.take(), child.stderr.take()),
     );
     Ok((ProcessChild { control, child }, input, output))
+}
+
+#[cfg(unix)]
+fn detach_from_tty() -> io::Result<()> {
+    // SAFETY: `setsid` and `setpgid` are async-signal-safe POSIX calls.
+    if unsafe { libc::setsid() } != -1 {
+        return Ok(());
+    }
+    let error = io::Error::last_os_error();
+    if error.raw_os_error() != Some(libc::EPERM) {
+        return Err(error);
+    }
+    if unsafe { libc::setpgid(0, 0) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(())
 }
 
 #[cfg(unix)]

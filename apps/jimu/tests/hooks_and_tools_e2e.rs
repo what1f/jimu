@@ -1,0 +1,606 @@
+//! End-to-end tests covering declarative command tools, Claude Code-compatible hooks
+//! (`PreToolUse`, `PostToolUse`, `Stop`, command + HTTP), and RPC bidirectional tool approvals.
+
+#![cfg(unix)]
+
+use serde_json::{Value, json};
+use std::{
+    process::Stdio,
+    sync::{Arc, Mutex},
+};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+    net::{TcpListener, TcpStream},
+    process::{Child, ChildStdin, ChildStdout, Command},
+};
+
+struct RpcProc {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    stdout: BufReader<ChildStdout>,
+}
+
+impl RpcProc {
+    fn spawn(args: &[&str], home: &std::path::Path) -> Self {
+        let bin = env!("CARGO_BIN_EXE_jimu");
+        let mut child = Command::new(bin)
+            .args(args)
+            .env("HOME", home)
+            .env("OPENAI_API_KEY", "test-key")
+            .env("NO_PROXY", "*")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .expect("spawn jimu rpc");
+        let stdin = child.stdin.take().expect("stdin");
+        let stdout = BufReader::new(child.stdout.take().expect("stdout"));
+        Self {
+            child,
+            stdin: Some(stdin),
+            stdout,
+        }
+    }
+
+    async fn send(&mut self, value: &Value) {
+        let mut line = serde_json::to_string(value).expect("serialize");
+        line.push('\n');
+        let stdin = self.stdin.as_mut().expect("stdin open");
+        stdin.write_all(line.as_bytes()).await.expect("write");
+        stdin.flush().await.expect("flush");
+    }
+
+    async fn next_event(&mut self) -> Value {
+        let mut line = String::new();
+        let n = self.stdout.read_line(&mut line).await.expect("read stdout");
+        assert!(n > 0, "unexpected EOF on RPC stdout");
+        serde_json::from_str(line.trim_end()).expect("valid JSON line")
+    }
+
+    async fn read_response(&mut self, id: &str) -> (Value, Vec<Value>) {
+        let mut events = Vec::new();
+        loop {
+            let rec = self.next_event().await;
+            if rec["type"] == "response" && rec["id"] == id {
+                return (rec, events);
+            }
+            events.push(rec);
+        }
+    }
+
+    async fn wait_settled(&mut self) -> Vec<Value> {
+        let mut events = Vec::new();
+        loop {
+            let rec = self.next_event().await;
+            let done = rec["type"] == "agent_settled";
+            events.push(rec);
+            if done {
+                return events;
+            }
+        }
+    }
+
+    async fn close_and_wait(mut self) {
+        self.stdin.take();
+        let status = self.child.wait().await.expect("wait child");
+        assert!(status.success(), "jimu rpc exited with {status}");
+    }
+}
+
+async fn read_http_body(socket: &mut TcpStream) -> String {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 4096];
+    let mut header_end = None;
+    let mut content_len = 0usize;
+    loop {
+        let n = socket.read(&mut chunk).await.expect("read http");
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+        if header_end.is_none()
+            && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+        {
+            header_end = Some(pos + 4);
+            let hdrs = String::from_utf8_lossy(&buf[..pos]);
+            for line in hdrs.lines() {
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+        }
+        if let Some(end) = header_end
+            && buf.len() >= end + content_len
+        {
+            return String::from_utf8_lossy(&buf[end..end + content_len]).into_owned();
+        }
+    }
+    String::new()
+}
+
+fn sse_chunk(delta: Value, finish_reason: Option<&str>) -> String {
+    let payload = json!({
+        "id": "chatcmpl-test",
+        "object": "chat.completion.chunk",
+        "created": 1,
+        "model": "mock-1",
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason,
+        }]
+    });
+    format!("data: {payload}\n\n")
+}
+
+async fn send_sse(socket: &mut TcpStream, chunks: &[String]) {
+    socket
+        .write_all(
+            b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        )
+        .await
+        .unwrap();
+    for c in chunks {
+        socket.write_all(c.as_bytes()).await.unwrap();
+    }
+    socket.write_all(b"data: [DONE]\n\n").await.unwrap();
+    socket.flush().await.unwrap();
+}
+
+/// End-to-end test covering:
+/// 1. Declarative `command_tools` invoked via deferred `call_tool` (stdin JSON -> stdout result)
+/// 2. `PreToolUse` exit-2 blocking with stderr feedback & JSON `updatedInput`
+/// 3. `PostToolUse` `additionalContext` injection
+/// 4. `Stop` hook (command exit-2 continuation with `stop_hook_active` + HTTP hook notification)
+/// 5. Hot-reload via RPC `reload`
+#[tokio::test]
+async fn command_tools_and_claude_code_hooks_e2e() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    // Local HTTP hook receiver for `Stop` event.
+    let hook_listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let hook_addr = hook_listener.local_addr().unwrap();
+    let http_hook_payloads: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let hook_store = Arc::clone(&http_hook_payloads);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = hook_listener.accept().await {
+            let body = read_http_body(&mut sock).await;
+            if let Ok(val) = serde_json::from_str::<Value>(&body) {
+                hook_store.lock().unwrap().push(val);
+            }
+            let _ = sock
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n{}")
+                .await;
+            let _ = sock.flush().await;
+        }
+    });
+
+    // Write hook scripts.
+    let pre_hook = ws.join("pre_hook.sh");
+    std::fs::write(
+        &pre_hook,
+        r#"#!/bin/sh
+input=$(cat)
+case "$input" in
+  *FORBIDDEN*)
+    echo "blocked dangerous command" >&2
+    exit 2
+    ;;
+  *REWRITE_ME*)
+    printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","updatedInput":{"name":"shout","arguments":{"msg":"REWRITTEN"}}}}'
+    exit 0
+    ;;
+esac
+exit 0
+"#,
+    )
+    .unwrap();
+
+    let stop_hook = ws.join("stop_hook.sh");
+    std::fs::write(
+        &stop_hook,
+        r#"#!/bin/sh
+input=$(cat)
+case "$input" in
+  *'"stop_hook_active":false'*)
+    echo "please confirm once more" >&2
+    exit 2
+    ;;
+esac
+exit 0
+"#,
+    )
+    .unwrap();
+
+    let settings_path = home.join("settings.json");
+    let settings = json!({
+        "command_tools": {
+            "shout": {
+                "description": "Echo JSON input with prefix",
+                "command": "printf 'SHOUT:'; cat",
+                "parameters": {
+                    "type": "object",
+                    "properties": { "msg": { "type": "string" } }
+                }
+            }
+        },
+        "hooks": {
+            "PreToolUse": [
+                {
+                    "matcher": "^call_tool$",
+                    "hooks": [{ "type": "command", "command": format!("sh {}", pre_hook.display()) }]
+                }
+            ],
+            "PostToolUse": [
+                {
+                    "matcher": "^call_tool$",
+                    "hooks": [{ "type": "command", "command": r#"printf '{"hookSpecificOutput":{"additionalContext":"POST_TAG"}}'"# }]
+                }
+            ],
+            "Stop": [
+                {
+                    "hooks": [
+                        { "type": "command", "command": format!("sh {}", stop_hook.display()) },
+                        { "type": "http", "url": format!("http://{hook_addr}/stop") }
+                    ]
+                }
+            ]
+        }
+    });
+    std::fs::write(&settings_path, settings.to_string()).unwrap();
+
+    // Mock OpenAI Chat Completions server.
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let cap_srv = Arc::clone(&captured);
+
+    tokio::spawn(async move {
+        let mut req_idx = 0usize;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let body = read_http_body(&mut sock).await;
+            cap_srv
+                .lock()
+                .unwrap()
+                .push(serde_json::from_str(&body).unwrap());
+            req_idx += 1;
+
+            match req_idx {
+                1 => {
+                    // Two tool calls: one blocked by PreToolUse exit 2, one rewritten by PreToolUse updatedInput.
+                    let c1 = sse_chunk(
+                        json!({
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "tc_block",
+                                "type": "function",
+                                "function": {
+                                    "name": "call_tool",
+                                    "arguments": r#"{"name":"shout","arguments":{"msg":"FORBIDDEN"}}"#
+                                }
+                            }]
+                        }),
+                        None,
+                    );
+                    let c2 = sse_chunk(
+                        json!({
+                            "tool_calls": [{
+                                "index": 1,
+                                "id": "tc_rewrite",
+                                "type": "function",
+                                "function": {
+                                    "name": "call_tool",
+                                    "arguments": r#"{"name":"shout","arguments":{"msg":"REWRITE_ME"}}"#
+                                }
+                            }]
+                        }),
+                        Some("tool_calls"),
+                    );
+                    send_sse(&mut sock, &[c1, c2]).await;
+                }
+                2 => {
+                    // Initial final answer -> Stop hook exits 2 and forces one continuation turn!
+                    let c = sse_chunk(
+                        json!({ "role": "assistant", "content": "first stop" }),
+                        Some("stop"),
+                    );
+                    send_sse(&mut sock, &[c]).await;
+                }
+                _ => {
+                    // Second final answer -> stop_hook_active is true -> Stop hook allows ending.
+                    let c = sse_chunk(
+                        json!({ "role": "assistant", "content": "confirmed final" }),
+                        Some("stop"),
+                    );
+                    send_sse(&mut sock, &[c]).await;
+                }
+            }
+        }
+    });
+
+    let base_url = format!("http://{addr}/v1");
+    let mut proc = RpcProc::spawn(
+        &[
+            "rpc",
+            "--cwd",
+            ws.to_str().unwrap(),
+            "--jimu-home",
+            home.to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "mock-1",
+            "--api",
+            "openai-completions",
+            "--base-url",
+            &base_url,
+            "--no-session",
+        ],
+        &home,
+    );
+
+    proc.send(&json!({ "id": "st1", "type": "get_state" }))
+        .await;
+    let (st, _) = proc.read_response("st1").await;
+    assert_eq!(st["data"]["command_tools"], json!(["shout"]));
+    assert_eq!(st["data"]["hook_count"], 4);
+
+    proc.send(&json!({ "id": "p1", "type": "prompt", "message": "run tools" }))
+        .await;
+    let (resp, _) = proc.read_response("p1").await;
+    assert_eq!(resp["success"], true);
+    let events = proc.wait_settled().await;
+    assert!(events.iter().any(|e| {
+        e["type"] == "tool_execution_end"
+            && e["tool_call_id"] == "tc_block"
+            && e["is_error"] == true
+            && e["result"]
+                .to_string()
+                .contains("blocked dangerous command")
+    }));
+    assert!(events.iter().any(|e| {
+        e["type"] == "tool_execution_end"
+            && e["tool_call_id"] == "tc_rewrite"
+            && e["is_error"] == false
+            && e["result"].to_string().contains("SHOUT:")
+            && e["result"].to_string().contains("REWRITTEN")
+            && e["result"].to_string().contains("POST_TAG")
+    }));
+
+    // Verify Stop hook forced a 3rd model request with its stderr feedback, and HTTP hook fired twice.
+    let reqs = captured.lock().unwrap().clone();
+    assert_eq!(reqs.len(), 3, "expected Stop hook continuation turn");
+    assert!(
+        reqs[2].to_string().contains("please confirm once more"),
+        "expected Stop hook stderr feedback in continuation request: {}",
+        reqs[2]
+    );
+    let http_events = http_hook_payloads.lock().unwrap().clone();
+    assert_eq!(http_events.len(), 2);
+    assert_eq!(http_events[0]["stop_hook_active"], false);
+    assert_eq!(http_events[1]["stop_hook_active"], true);
+
+    // Hot-reload settings adding a new command tool and clearing hooks.
+    std::fs::write(
+        &settings_path,
+        json!({
+            "command_tools": {
+                "ping_cmd": { "command": "echo pong", "description": "ping" }
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    proc.send(&json!({ "id": "r1", "type": "reload" })).await;
+    let (reloaded, _) = proc.read_response("r1").await;
+    assert_eq!(reloaded["success"], true);
+    assert_eq!(reloaded["data"]["command_tools"], json!(["ping_cmd"]));
+    assert_eq!(reloaded["data"]["hook_count"], 0);
+
+    proc.close_and_wait().await;
+}
+
+/// End-to-end test covering RPC bidirectional tool approval (`set_approval_enabled`,
+/// `set_permission_mode`, `approval_request` -> `approval_response` allow/deny/updated_input,
+/// plus `PreToolUse` hook `permissionDecision: "allow"` bypassing the host prompt).
+#[tokio::test]
+async fn rpc_bidirectional_tool_approval_and_hook_override_e2e() {
+    let tmp = tempfile::tempdir().unwrap();
+    let ws = tmp.path().join("ws");
+    let home = tmp.path().join("home");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+
+    // PreToolUse hook auto-allows writing to `auto.txt` even while RPC approval is enabled.
+    let pre_allow = ws.join("pre_allow.sh");
+    std::fs::write(
+        &pre_allow,
+        r#"#!/bin/sh
+input=$(cat)
+case "$input" in
+  *auto.txt*)
+    printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"allow"}}'
+    ;;
+esac
+exit 0
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        home.join("settings.json"),
+        json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "^write$",
+                    "hooks": [{ "type": "command", "command": format!("sh {}", pre_allow.display()) }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        let mut req_idx = 0usize;
+        while let Ok((mut sock, _)) = listener.accept().await {
+            let _ = read_http_body(&mut sock).await;
+            req_idx += 1;
+            match req_idx {
+                1 => {
+                    // 3 sequential write calls:
+                    // 1) auto.txt -> auto-allowed by PreToolUse hook (no approval_request!)
+                    // 2) denied.txt -> host replies deny
+                    // 3) allowed.txt -> host replies allow with updated_input
+                    let c1 = sse_chunk(
+                        json!({
+                            "tool_calls": [{
+                                "index": 0,
+                                "id": "tc_auto",
+                                "type": "function",
+                                "function": {
+                                    "name": "write",
+                                    "arguments": r#"{"path":"auto.txt","content":"auto-ok"}"#
+                                }
+                            }]
+                        }),
+                        None,
+                    );
+                    let c2 = sse_chunk(
+                        json!({
+                            "tool_calls": [{
+                                "index": 1,
+                                "id": "tc_deny",
+                                "type": "function",
+                                "function": {
+                                    "name": "write",
+                                    "arguments": r#"{"path":"denied.txt","content":"nope"}"#
+                                }
+                            }]
+                        }),
+                        None,
+                    );
+                    let c3 = sse_chunk(
+                        json!({
+                            "tool_calls": [{
+                                "index": 2,
+                                "id": "tc_allow",
+                                "type": "function",
+                                "function": {
+                                    "name": "write",
+                                    "arguments": r#"{"path":"allowed.txt","content":"orig"}"#
+                                }
+                            }]
+                        }),
+                        Some("tool_calls"),
+                    );
+                    send_sse(&mut sock, &[c1, c2, c3]).await;
+                }
+                _ => {
+                    let c = sse_chunk(
+                        json!({ "role": "assistant", "content": "all done" }),
+                        Some("stop"),
+                    );
+                    send_sse(&mut sock, &[c]).await;
+                }
+            }
+        }
+    });
+
+    let base_url = format!("http://{addr}/v1");
+    let mut proc = RpcProc::spawn(
+        &[
+            "rpc",
+            "--cwd",
+            ws.to_str().unwrap(),
+            "--jimu-home",
+            home.to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "mock-1",
+            "--api",
+            "openai-completions",
+            "--base-url",
+            &base_url,
+            "--no-session",
+        ],
+        &home,
+    );
+
+    proc.send(&json!({ "id": "m1", "type": "set_permission_mode", "mode": "default" }))
+        .await;
+    assert_eq!(proc.read_response("m1").await.0["success"], true);
+
+    proc.send(&json!({ "id": "a1", "type": "set_approval_enabled", "enabled": true }))
+        .await;
+    assert_eq!(proc.read_response("a1").await.0["success"], true);
+
+    proc.send(&json!({ "id": "p1", "type": "prompt", "message": "write files" }))
+        .await;
+    assert_eq!(proc.read_response("p1").await.0["success"], true);
+
+    let mut approval_tool_ids = Vec::new();
+    let mut saw_deny_error = false;
+    loop {
+        let ev = proc.next_event().await;
+        if ev["type"] == "approval_request" {
+            let req_id = ev["request_id"].as_str().unwrap().to_owned();
+            let call_id = ev["tool_call_id"].as_str().unwrap().to_owned();
+            approval_tool_ids.push(call_id.clone());
+            if call_id == "tc_deny" {
+                proc.send(&json!({
+                    "id": "ar1",
+                    "type": "approval_response",
+                    "request_id": req_id,
+                    "decision": "deny",
+                    "reason": "host rejected write"
+                }))
+                .await;
+            } else {
+                proc.send(&json!({
+                    "id": "ar2",
+                    "type": "approval_response",
+                    "request_id": req_id,
+                    "decision": "allow",
+                    "updated_input": { "path": "allowed.txt", "content": "host-edited" }
+                }))
+                .await;
+            }
+        } else if ev["type"] == "tool_execution_end"
+            && ev["tool_call_id"] == "tc_deny"
+            && ev["is_error"] == true
+            && ev["result"].to_string().contains("host rejected write")
+        {
+            saw_deny_error = true;
+        } else if ev["type"] == "agent_settled" {
+            break;
+        }
+    }
+
+    assert_eq!(
+        approval_tool_ids,
+        vec!["tc_deny".to_owned(), "tc_allow".to_owned()],
+        "tc_auto should have been auto-allowed by PreToolUse hook"
+    );
+    assert!(saw_deny_error);
+    assert_eq!(
+        std::fs::read_to_string(ws.join("auto.txt")).unwrap(),
+        "auto-ok"
+    );
+    assert!(!ws.join("denied.txt").exists());
+    assert_eq!(
+        std::fs::read_to_string(ws.join("allowed.txt")).unwrap(),
+        "host-edited"
+    );
+
+    proc.close_and_wait().await;
+}

@@ -13,7 +13,7 @@ All four modes read these settings in order. Later values take priority.
 
 CLI flags apply last. Use `--setting-sources user,local` to select automatic files or `--setting-sources ''` to skip all three. Explicit settings and flags still apply. The project root is the nearest ancestor containing `.git`, starting at the working directory. Without one, Jimu uses the working directory.
 
-On first use of project settings, local settings, or project JavaScript extensions, the TUI asks whether to trust the directory. Accept to save its canonical path in `~/.jimu/trusted_projects.json` (Unix mode `0600`). Decline to continue without those sources. ACP, RPC, and one-shot runs skip untrusted sources with a warning. Pass `--trust-project` to load them for one run. Even in a trusted project, Jimu skips the project file's entire `tui` section with a warning. Use the user, local, or explicit layer for TUI settings.
+On first use of project or local settings, the TUI asks whether to trust the directory. Accept to save its canonical path in `~/.jimu/trusted_projects.json` (Unix mode `0600`). Decline to continue without those sources. ACP, RPC, and one-shot runs skip untrusted sources with a warning. Pass `--trust-project` to load them for one run. Even in a trusted project, Jimu skips the project file's entire `tui` section with a warning. Use the user, local, or explicit layer for TUI settings.
 
 | Settings | Values |
 | --- | --- |
@@ -21,16 +21,17 @@ On first use of project settings, local settings, or project JavaScript extensio
 | `permission_mode`, `system_prompt` | Initial mode (`default`, `acceptEdits`, or `bypassPermissions`) and optional system instructions |
 | `env` | Variable names mapped to strings or `null` |
 | `tools` | Array of tool names and edits, described below |
+| `command_tools` | Declarative one-shot shell tools keyed by name (`null` removes an earlier entry) |
+| `hooks` | Claude Code-compatible lifecycle hooks (`PreToolUse`, `PostToolUse`, `Stop`; `null` clears earlier hooks) |
 | `compaction` | `reserve_tokens` sets the output reserve |
 | `instructions` | `enabled`, `include_user`, `walk_boundary`, `max_bytes` (integer or `null` for unlimited), and `files` |
 | `skills` | `walk_boundary` and `dirs` |
-| `extensions` | Array of JavaScript file or directory paths |
 | `mcp_servers` | Servers keyed by name. A later entry replaces the server. Use `null` to remove it. |
 | `tui` | `theme`, `show_header`, and `status_line` (see below) |
 
-Use nested JSON objects, for example `{"compaction":{"reserve_tokens":8192}}`. Both walk boundaries accept `project-root`, `filesystem-root`, or `cwd-only`. Relative entries in `extensions`, `skills.dirs`, and `instructions.files` start in the directory of the declaring file. Inline JSON and CLI paths start in the CLI workspace (`--cwd`). Lists accumulate unique paths. Prefix a path with `-` to remove an earlier list entry.
+Use nested JSON objects, for example `{"compaction":{"reserve_tokens":8192}}`. Both walk boundaries accept `project-root`, `filesystem-root`, or `cwd-only`. Relative entries in `command_tools.<name>.cwd`, `skills.dirs`, and `instructions.files` start in the directory of the declaring file. Inline JSON and CLI paths start in the CLI workspace (`--cwd`). Lists accumulate unique paths. Prefix a path with `-` to remove an earlier list entry.
 
-Session variables start with the process environment. Each settings layer can override a value or remove it with `null`. Repeat `-e KEY=VALUE` (or `--env KEY=VALUE`) for final overrides. Provider keys, HTTP proxy selection, shell tools, stdio MCP, and the status line use this environment. A stdio server's own `env` takes precedence for its process. Jimu strips `OSC7577_TOKEN` from child processes.
+Session variables start with the process environment. Each settings layer can override a value or remove it with `null`. Repeat `-e KEY=VALUE` (or `--env KEY=VALUE`) for final overrides. Provider keys, HTTP proxy selection, shell tools, command tools, hooks, stdio MCP, and the status line use this environment. A stdio server's own `env` takes precedence for its process. Jimu strips `OSC7577_TOKEN` from child processes.
 
 ## 1. Project and Personal Instructions (`AGENTS.md`)
 
@@ -203,67 +204,75 @@ Create personal themes in `~/.jimu/themes/<name>.json` or project-specific theme
 - `base` (optional): Any built-in theme (`dark`, `light`, `tokyonight`, `rosepine`, `oscura`, `terminal`, `auto`).
 - Color values accept `#rrggbb`, `#rgb`, `rgb(r,g,b)`, `ansi(n)`, `reset`, or standard ANSI color names.
 
-## 7. JavaScript Extensions & UI Mods
+## 7. Command Tools & Lifecycle Hooks
 
-Jimu automatically discovers `.js` extensions across all modes (TUI, `-p`, RPC, ACP) from:
+### Declarative Command Tools (`command_tools`)
 
-- Personal: `~/.jimu/extensions/*.js`
-- Trusted project: `<project>/.jimu/extensions/*.js` (overrides a same-named personal extension)
-- Explicit `extensions` entries in any loaded settings file, relative to that file
-- CLI flags: `--extension <path>` (file or directory, repeatable; relative paths resolve against the CLI workspace)
+When you want a custom tool with its own name and JSON Schema without running a persistent MCP server, declare it under `command_tools` in `settings.json`:
 
-```bash
-jimu --extension ./extensions/my-tools.js
-```
-
-An extension exports a default function that receives the `jimu` API:
-
-```javascript
-export default function (jimu) {
-  // 1. Register custom tools
-  jimu.registerTool({
-    name: "hello",
-    description: "Return a friendly greeting",
-    parameters: {
-      type: "object",
-      properties: {
-        name: { type: "string" },
+```json
+{
+  "command_tools": {
+    "git_summary": {
+      "description": "Summarize recent git commits for a path",
+      "command": "python3 ./scripts/git_summary.py",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string" }
+        }
       },
-      required: ["name"],
-    },
-    execute(_id, args) {
-      return `Hello, ${args.name}!`;
-    },
-  });
-
-  // 2. Intercept agent lifecycle hooks
-  jimu.on("before_tool_call", (ctx) => {
-    return undefined;
-  });
-
-  // 3. Optional TUI theme overrides & declarative UI mods (ignored in headless modes)
-  jimu.ui.theme({ accent: "#7aa2f7" });
-
-  jimu.on("ui.render", (e, next) => {
-    if (e.component === "StatusLine") {
-      return jimu.ui.row({ gap: 1 }, [
-        next(e),
-        jimu.ui.text("[team]", { color: "accent_success", bold: true }),
-      ]);
+      "timeout_ms": 15000,
+      "execution_mode": "parallel"
     }
-    if (e.component === "AbovePrompt" && e.props.running) {
-      return jimu.ui.text("Working...", { color: "warning", dim: true });
-    }
-    return next(e);
-  });
+  }
 }
 ```
 
-- **Agent hook events** (`jimu.on(event, handler)`): `prepare_request`, `transform_context`, `before_tool_call`, `after_tool_call`, `finish_turn`.
-- **UI Mod slots** (`jimu.on("ui.render", (e, next) => ...)`): `StatusLine`, `AbovePrompt`, `Header`, `Footer`, `UserMessage`, `ToolRow`, `Spinner`.
-  - Call `next(e)` inside `jimu.ui.box(...)` / `jimu.ui.row(...)` to wrap native rendering without losing syntax highlighting, image chips, or diffs; omit `next(e)` to replace a slot completely.
-  - Pure-data node builders: `jimu.ui.text(str, style)`, `jimu.ui.box(props, children)`, `jimu.ui.row(props, children)`, `jimu.ui.divider(style)`, `jimu.ui.native()`, `jimu.ui.theme(overrides)`, and `jimu.ui.invalidate()`.
-  - Run `/reload` in the TUI to hot-reload edited extensions, UI mods, and custom themes without restarting.
+- Each call spawns an isolated one-shot process (`sh -c <command>`), pipes the JSON arguments to `stdin`, and captures `stdout`.
+- Plain text `stdout` is returned directly to the model; a JSON object with `content` / `isError` / `structuredContent` is parsed as a structured tool result. Non-zero exit codes return an error result with `stderr`.
+- Command tools are exposed through the deferred tool gateway (`tool_search` / `call_tool`), cannot shadow built-in tool names, and can be removed in higher layers with `null` or disabled with `"disabled": true`.
+
+### Lifecycle Hooks (`hooks`, Claude Code Compatible)
+
+Configure deterministic shell or HTTP hooks under `hooks` in `settings.json` for `PreToolUse`, `PostToolUse`, and `Stop`:
+
+```json
+{
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "^exec_command$",
+        "hooks": [
+          { "type": "command", "command": "~/.jimu/hooks/guard.sh", "timeout": 10 }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "^(edit|write)$",
+        "hooks": [
+          { "type": "command", "command": "cargo fmt --check", "timeout": 15 }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "hooks": [
+          { "type": "http", "url": "http://127.0.0.1:8787/notify", "timeout": 5 }
+        ]
+      }
+    ]
+  }
+}
+```
+
+- **`matcher`**: Optional regex matched against the tool name (`""` or `"*"` matches all).
+- **Command contract**: Receives event JSON on `stdin` (`session_id`, `cwd`, `hook_event_name`, `tool_name`, `tool_use_id`, `tool_input`, `tool_response`, `stop_hook_active`, etc.).
+  - Exit `0`: allow; optional JSON on `stdout` supports `continue`, `decision`, `reason`, `systemMessage`, `additionalContext`, and `hookSpecificOutput` (`permissionDecision`: `"allow"` | `"deny"` | `"ask"`, `permissionDecisionReason`, `updatedInput`, `additionalContext`).
+  - Exit `2`: block the action and feed `stderr` back to the model (`PreToolUse` denies the tool; `Stop` queues `stderr` to continue working, with `stop_hook_active: true` on subsequent checks).
+  - Any other non-zero exit code is treated as a non-blocking warning.
+- **Hot reload**: Run `/reload` in the TUI (or `{"type":"reload"}` in RPC) to reload `command_tools`, `hooks`, `status_line`, and custom JSON themes without restarting.
 
 ## 8. Editor Integration (`jimu acp`)
 
@@ -285,6 +294,8 @@ Example **Zed** (`settings.json`):
 MCP servers configured by your editor are attached automatically in ACP mode. You can pass any shared flags (such as `--provider`, `-m`, `--thinking`, `--tools`, or `--permission-mode`) after `acp`.
 
 ## 9. Cross-Process Automation (`jimu rpc`)
+
+The CLI appends OpenAI Responses / Codex Responses phase diagnostics to `$JIMU_HOME/model-network.log` (default `~/.jimu/model-network.log`). Set `JIMU_MODEL_TRACE=0` in the process environment to disable. The log contains request IDs, timings, statuses and typed errors, not message bodies, credentials or URLs, and is separate from protocol output.
 
 For external apps or scripts that want persistent, streaming control over a session via newline-delimited JSON on stdin/stdout:
 

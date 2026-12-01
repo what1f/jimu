@@ -466,13 +466,26 @@ fn standalone_harness_fullscreen_mouse_dual_screen_and_program_status_e2e() {
     assert!(ui.screen().contains("PASS"), "{}", ui.screen());
     ui.key(KeyCode::Esc, KeyModifiers::NONE);
 
+    ui.click(ui.find("Run echo hi"));
+    let output = ui.find("PASS");
+    let end = Position::new(output.x + 3, output.y);
+    ui.mouse(output, MouseEventKind::Down(MouseButton::Left));
+    ui.mouse(end, MouseEventKind::Drag(MouseButton::Left));
+    ui.mouse(end, MouseEventKind::Up(MouseButton::Left));
+    assert_eq!(copied.lock().unwrap().as_slice(), ["PASS"]);
+    ui.click(ui.find("PASS"));
+    assert!(!ui.screen().contains("PASS"));
+    ui.click(ui.find("Thought"));
+    ui.click(ui.find("planning table and edit"));
+    assert!(!ui.screen().contains("planning table and edit"));
+
     let start = ui.find("render demo");
     let end = Position::new(start.x + 11, start.y);
     ui.mouse(start, MouseEventKind::Down(MouseButton::Left));
     ui.mouse(end, MouseEventKind::Drag(MouseButton::Left));
     ui.mouse(end, MouseEventKind::Up(MouseButton::Left));
     let selections = copied.lock().unwrap();
-    assert_eq!(selections.as_slice(), ["render demo"]);
+    assert_eq!(selections.as_slice(), ["PASS", "render demo"]);
     drop(selections);
     assert!(ui.screen().contains("Copied"));
 
@@ -3082,4 +3095,116 @@ fn scrollback_timestamps_do_not_take_body_columns_on_narrow_screens() {
             );
         }
     }
+}
+
+#[test]
+fn whitespace_only_text_deltas_and_leading_blank_lines_do_not_leave_ghost_gaps() {
+    let _ui = UI_TEST.lock().unwrap();
+
+    struct BlankDeltaHarness {
+        tx: Mutex<Option<mpsc::UnboundedSender<TuiEvent>>>,
+    }
+
+    impl TuiHarness for BlankDeltaHarness {
+        fn submit(&self, input: UserInput) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async move {
+                if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+                    let _ = tx.unbounded_send(TuiEvent::TurnStarted);
+                    let _ = tx.unbounded_send(TuiEvent::UserMessage {
+                        id: None,
+                        text: input.text,
+                        steered: false,
+                    });
+                    // Turn 1: thinking + whitespace-only text delta + tool call.
+                    let _ = tx.unbounded_send(TuiEvent::ThinkingDelta {
+                        block_index: 0,
+                        delta: "Inspecting panes".into(),
+                    });
+                    let _ = tx.unbounded_send(TuiEvent::TextDelta {
+                        block_index: 1,
+                        delta: "\n\n".into(),
+                    });
+                    let _ = tx.unbounded_send(TuiEvent::ToolStart {
+                        call_id: "c1".into(),
+                        name: "exec_command".into(),
+                        effective_name: None,
+                        args: json!({"command": "echo hi"}),
+                    });
+                    let _ = tx.unbounded_send(TuiEvent::ToolEnd {
+                        call_id: "c1".into(),
+                        name: "exec_command".into(),
+                        effective_name: None,
+                        output: ToolOutput::text("hi"),
+                    });
+                    let _ = tx.unbounded_send(TuiEvent::AssistantMessageEnd { error: None });
+                    // Turn 2: thinking + text starting & ending with blank lines.
+                    let _ = tx.unbounded_send(TuiEvent::ThinkingDelta {
+                        block_index: 0,
+                        delta: "Formatting reply".into(),
+                    });
+                    let _ = tx.unbounded_send(TuiEvent::TextDelta {
+                        block_index: 1,
+                        delta: "\n\nRefining Session Query\n\nBody text\n\n".into(),
+                    });
+                    let _ = tx.unbounded_send(TuiEvent::AssistantMessageEnd { error: None });
+                    let _ = tx.unbounded_send(TuiEvent::TurnEnded);
+                }
+                Ok(())
+            })
+        }
+
+        fn subscribe(&self) -> BoxEventStream {
+            let (tx, rx) = mpsc::unbounded();
+            *self.tx.lock().unwrap() = Some(tx);
+            Box::pin(rx)
+        }
+
+        fn abort(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+    }
+
+    let harness = Arc::new(BlankDeltaHarness {
+        tx: Mutex::new(None),
+    });
+    let app = TuiApp::new(
+        harness,
+        TuiAppConfig {
+            screen_mode: ScreenMode::Fullscreen,
+            theme_kind: ThemeKind::Dark,
+            ..Default::default()
+        },
+    );
+    let mut ui = TestUi::start(app);
+    ui.enter("check panes");
+    let screen = ui.screen();
+
+    let lines: Vec<&str> = screen.lines().collect();
+    let row = |needle: &str| {
+        lines
+            .iter()
+            .position(|line| line.contains(needle))
+            .unwrap_or_else(|| panic!("missing {needle:?} in:\n{screen}"))
+    };
+    let thought_row = row("Thought");
+    let run_row = row("Run echo hi");
+    let heading_row = row("Refining Session Query");
+
+    // No ghost AgentMessage block or blank gap between collapsed Thought and Run.
+    assert_eq!(
+        run_row,
+        thought_row + 1,
+        "expected Thought and Run to stack without blank gap:\n{screen}"
+    );
+    // Timestamp on the heading's own first row (not floating on an empty line above it).
+    assert!(
+        lines[heading_row].contains("AM") || lines[heading_row].contains("PM"),
+        "expected timestamp aligned on first text row:\n{screen}"
+    );
+    // Only two timestamps total (user prompt + real assistant reply; none from ghost blank text).
+    let ts_rows = lines
+        .iter()
+        .filter(|line| line.contains(" AM") || line.contains(" PM"))
+        .count();
+    assert_eq!(ts_rows, 2, "unexpected ghost timestamp:\n{screen}");
 }

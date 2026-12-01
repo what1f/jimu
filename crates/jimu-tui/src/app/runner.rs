@@ -534,6 +534,9 @@ impl TuiApp {
             if dirty && let Err(e) = draw(self) {
                 break Err(e);
             }
+            if self.native && self.effective_base_kind().is_auto() {
+                self.background_probe.request();
+            }
             if self.quit
                 || self.terminated
                 || (self.native && self.pending_external_editor.is_some())
@@ -611,6 +614,10 @@ impl TuiApp {
                 },
                 ()=ticks.select_next_some()=>{
                     dirty = self.appearance_changed();
+                    for event in self.background_probe.expired() {
+                        self.input(TuiInput::Terminal(event));
+                        dirty = true;
+                    }
                     dirty |= self.history.state.tick();
                     dirty |= self.history.state.poll_search();
                     dirty |= self.pointer_tick();
@@ -629,7 +636,22 @@ impl TuiApp {
             self.control(cmd);
         }
         if !self.quit && !self.terminated {
-            self.input(input);
+            if let TuiInput::Terminal(event) = &input
+                && let Some((events, background)) = self.background_probe.intercept(event)
+            {
+                if let Some(a) = background {
+                    self.auto_palette =
+                        crate::engine::theme::system_appearance::to_theme_kind(a, None, None);
+                    if self.effective_base_kind().is_auto() {
+                        self.recompute_active_theme();
+                    }
+                }
+                for event in events {
+                    self.input(TuiInput::Terminal(event));
+                }
+            } else {
+                self.input(input);
+            }
         }
     }
     fn finish_job(&mut self, outcome: Outcome) {

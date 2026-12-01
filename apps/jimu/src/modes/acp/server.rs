@@ -19,6 +19,7 @@ use std::{
 
 /// Shared configuration and session catalog for ACP connections.
 pub struct AcpServer {
+    catalog: Mutex<Option<crate::providers::CatalogRefresh>>,
     pub(crate) config: HostConfig,
     pub(crate) auth: Arc<Auth>,
     pub(crate) mode: Mode,
@@ -53,6 +54,17 @@ impl AcpServer {
             .map_err(|e| failed(&e))
     }
 
+    fn refresh_catalog(&self) {
+        let mut job = self.catalog.lock().unwrap_or_else(|e| e.into_inner());
+        if job.as_ref().is_none_or(|job| job.is_finished()) {
+            *job = Some(
+                self.auth
+                    .store()
+                    .refresh_in_background(self.transport.clone()),
+            );
+        }
+    }
+
     fn from_config(
         config: HostConfig,
         shared_sessions: Option<Arc<Sessions>>,
@@ -60,7 +72,7 @@ impl AcpServer {
     ) -> std::result::Result<Self, String> {
         let mode = Mode::parse(&config.initial_mode).ok_or("Unknown session mode.")?;
         let transport =
-            crate::session::build_http_transport(config.transport_override.clone(), &config.env)?;
+            crate::session::build_http_transport(config.transport_override.clone(), &config.env);
         let provider = config
             .provider_override
             .clone()
@@ -79,6 +91,7 @@ impl AcpServer {
             )?),
         };
         Ok(Self {
+            catalog: Default::default(),
             auth,
             config,
             mode,
@@ -545,11 +558,7 @@ impl Connection {
         let _operation = self.lifecycle.lock().await;
         check_cancel(cancel, &self.peer)?;
         let workspace = self.server.workspace(&req.cwd)?;
-        workspace
-            .auth
-            .store()
-            .refresh_catalog(&*workspace.transport, cancel.clone())
-            .await;
+        workspace.refresh_catalog();
         let (mut meta, entries, inherited_header) = if let Some(id) = parent {
             let source = self.server.sessions.get(id)?;
             let current = self.live(id).ok();
@@ -567,11 +576,6 @@ impl Connection {
             } else if self.server.sessions.is_open(id) {
                 return Err(failed("This session is open in another connection."));
             }
-            let _source_lock = if current.is_none() {
-                self.server.sessions.try_lock_file(id)?
-            } else {
-                None
-            };
             let mut meta = source
                 .metadata
                 .lock()
@@ -683,11 +687,7 @@ impl Connection {
             ));
         }
         let workspace = self.server.workspace(&req.cwd)?;
-        workspace
-            .auth
-            .store()
-            .refresh_catalog(&*workspace.transport, cancel.clone())
-            .await;
+        workspace.refresh_catalog();
         let mut next = old.clone();
         next.cwd = req.cwd;
         next.additional_directories = req.additional;

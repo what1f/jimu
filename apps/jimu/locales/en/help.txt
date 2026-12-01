@@ -27,8 +27,8 @@ MODEL & PROVIDER OPTIONS:
 SESSION & WORKSPACE OPTIONS:
   -C, --cwd <dir>           Workspace directory (default: current directory)
   -c, --continue            Continue the most recent session for the workspace
-  -r, --resume              Open the session picker on startup (TUI)
-  --session <jsonl_path>    Persist/resume append-only JSONL session file
+  -r, --resume [id|path]    Resume a session by ID/prefix or path, or open picker (TUI)
+  --session <id|path>       Open or create a session by ID/prefix or JSONL file path
   --no-session              Run with an ephemeral in-memory session
   --jimu-home <dir>         Override the data directory
   --skill-dir <dir>         Skill directory to discover (repeatable)
@@ -37,7 +37,6 @@ SESSION & WORKSPACE OPTIONS:
   --instruction-file <path> Include an instruction file (repeatable)
   --no-user-instructions    Skip user instructions
   --no-instructions         Disable instruction discovery
-  --extension <js_path>     QuickJS extension file or directory (repeatable)
   --mcp-config <json_path>  Load MCP servers from a JSON file (repeatable)
   --mcp-server <name>=<spec>
                             Attach an MCP server (URL, command, or JSON object; repeatable)
@@ -45,7 +44,7 @@ SESSION & WORKSPACE OPTIONS:
                             (repeatable in order, before CLI flags)
   --setting-sources <csv>   Read user,project,local files (empty skips all three)
   -e, --env <KEY=VALUE>     Set a session environment variable (repeatable)
-  --trust-project           Use project settings and extensions for this run
+  --trust-project           Use project settings for this run
   --tools <spec>            Comma-separated names replace the set; +name/-name add/remove
                             (repeatable; 11 enabled by default, apply_patch disabled)
   --no-tools                Disable all built-in tools

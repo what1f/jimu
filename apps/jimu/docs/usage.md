@@ -12,10 +12,11 @@ jimu "Find and fix the failing test in src/"
 # Continue the most recent session for the current directory
 jimu -c
 
-# Pick a previous session to resume on startup
+# Pick a previous session to resume on startup, or resume by session ID/prefix
 jimu -r
+jimu --resume 019d4e8a
 
-# Use a specific session file, or run without saving history
+# Open or create a specific session by ID/prefix or file path, or run without saving history
 jimu --session ./my-session.jsonl
 jimu --no-session
 
@@ -32,7 +33,7 @@ jimu --setting-sources user --settings ./profiles/review.json --tools read,find,
 jimu --settings '{"tools":["+apply_patch"]}' -e BUILD_PROFILE=debug
 ```
 
-Use `--trust-project` to load project and local settings and project extensions for this run. The TUI can also remember your choice. See [Customizing Jimu](customization.md) for the settings schema and merge rules.
+Use `--trust-project` to load project and local settings for this run. The TUI can also remember your choice. See [Customizing Jimu](customization.md) for the settings schema and merge rules.
 
 ## Non-Interactive (One-Shot) Mode
 
@@ -78,7 +79,7 @@ jimu -p -c "Now write a commit message for those changes"
 - By default, Jimu hides the top header bar to keep the transcript uncluttered and renders a compact single-line status bar at the bottom (model, effort, fast mode, directory & Git branch, context usage, permission mode, and active spinner).
 - Narrow transcripts give the whole line to message text. Sent prompts omit timestamps, and assistant replies show them below the text. Wide transcripts keep the first-line timestamp on the right.
 - To re-enable the 1-row top header bar, set `{"tui":{"show_header":true}}` in `~/.jimu/settings.json`.
-- To replace the bottom status bar with your own shell script or JS UI mod, see `customization.md`.
+- To replace the bottom status bar with your own shell script, see `customization.md`.
 
 ## Slash Commands
 
@@ -102,7 +103,7 @@ Type `/` in the prompt editor to open the command menu:
 ### Extensions & Interface
 - `/skills` — View discovered skills
 - `/mcp` — View connected MCP servers and tools
-- `/reload` — Hot-reload JS extensions, UI mods, and custom themes
+- `/reload` — Hot-reload command tools, hooks, status line, and custom themes
 - `/copy` — Copy the last assistant response to the clipboard
 - `/theme` — Switch color theme (built-in or custom themes)
 - `/help` (alias `/hotkeys`) — Show keyboard shortcuts

@@ -3,7 +3,7 @@
 //! Strictly decoupled from `jimu-http`, `reqwest`, `rustls`, and native TLS: HTTP streaming
 //! and host tools are bridged over C callbacks. Rust drives the agent loop,
 //! multi-provider SSE/wire protocols, JSONL persistence, prompt-cache-stable compaction,
-//! deferred tool gateway, codemode QuickJS sandbox, and JS extension runtime.
+//! deferred tool gateway, and codemode QuickJS sandbox.
 
 #![allow(clippy::missing_safety_doc)]
 
@@ -821,27 +821,6 @@ pub unsafe extern "C" fn jimu_session_info(
                     JimuStatus::ErrInternal
                 }
             },
-            Err((code, msg)) => {
-                unsafe { write_out_string(out_error, msg) };
-                code
-            }
-        }
-    }))
-    .unwrap_or(JimuStatus::ErrInternal)
-}
-
-#[unsafe(no_mangle)]
-pub unsafe extern "C" fn jimu_session_reload_extensions(
-    session: *mut JimuSession,
-    out_error: *mut *mut c_char,
-) -> JimuStatus {
-    catch_unwind(AssertUnwindSafe(|| {
-        let s = match with_session(session, out_error) {
-            Ok(s) => s,
-            Err(code) => return code,
-        };
-        match s.inner.reload_extensions() {
-            Ok(()) => JimuStatus::Ok,
             Err((code, msg)) => {
                 unsafe { write_out_string(out_error, msg) };
                 code

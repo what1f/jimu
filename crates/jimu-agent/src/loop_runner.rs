@@ -88,6 +88,9 @@ pub trait QueueSource: Send + Sync {
     fn drain_steering(&self) -> Vec<QueuedInput>;
     fn drain_follow_up(&self) -> Vec<QueuedInput>;
     fn discard_steering(&self);
+    fn has_pending(&self) -> bool {
+        false
+    }
 }
 
 struct NoopQueueSource;
@@ -165,6 +168,8 @@ pub struct AgentLoopOutcome {
     pub user_message_kept: bool,
     /// Error message from the last failed/aborted assistant turn, if any.
     pub last_error: Option<String>,
+    /// Whether the loop paused cleanly before the next model step via [`TurnDecision::Pause`].
+    pub paused: bool,
 }
 
 /// Run an agent loop starting with one or more new prompt messages.
@@ -236,7 +241,7 @@ pub(crate) fn validate_continuable(messages: &[AgentMessage]) -> Result<(), Agen
     Ok(())
 }
 
-pub(crate) type BeforeAgentEndHook = Box<dyn FnOnce(&[AgentMessage], bool) + Send>;
+pub(crate) type BeforeAgentEndHook = Box<dyn FnOnce(&[AgentMessage], bool, bool, bool) + Send>;
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn agent_loop_with_queues(
@@ -286,6 +291,8 @@ pub(crate) async fn agent_loop_with_queues(
     let mut last_error: Option<String> = None;
     let mut explicit_continuation = false;
     let mut first_turn_failed_cleanly = false;
+    let mut paused = false;
+    let mut paused_explicit_continuation = false;
 
     let tool_defs: Vec<ToolDefinition> = config.tools.iter().map(|t| t.definition()).collect();
 
@@ -582,7 +589,7 @@ pub(crate) async fn agent_loop_with_queues(
                 thinking_level: request_snapshot.thinking_level,
                 fast: request_snapshot.fast,
             };
-            let decision = run_finish_turn(
+            let decisions = run_finish_turn(
                 &config.middlewares,
                 &assistant_msg,
                 &tool_results,
@@ -603,11 +610,20 @@ pub(crate) async fn agent_loop_with_queues(
                 break 'outer;
             }
 
-            if decision == Some(TurnDecision::End) {
+            if decisions.end {
                 break 'outer;
             }
 
-            explicit_continuation = decision == Some(TurnDecision::Continue);
+            explicit_continuation = decisions.continue_requested;
+
+            if decisions.pause
+                && (has_more_tool_calls || explicit_continuation || queues.has_pending())
+            {
+                paused = true;
+                paused_explicit_continuation =
+                    !has_more_tool_calls && !queues.has_pending() && explicit_continuation;
+                break 'outer;
+            }
 
             pending_steers = queues.drain_steering();
             if has_more_tool_calls || !pending_steers.is_empty() {
@@ -639,8 +655,11 @@ pub(crate) async fn agent_loop_with_queues(
         break 'outer;
     }
 
-    // Settling invariant: discard any remaining unread steering items so they never ambush the next turn.
-    queues.discard_steering();
+    // Settling invariant: discard any remaining unread steering items so they never ambush the
+    // next independent turn, EXCEPT when pausing cleanly mid-turn for host maintenance.
+    if !paused {
+        queues.discard_steering();
+    }
 
     let rolled_back = config.rollback_first_turn_on_failure
         && first_turn_failed_cleanly
@@ -660,7 +679,12 @@ pub(crate) async fn agent_loop_with_queues(
     };
 
     if let Some(hook) = before_agent_end {
-        hook(&current_messages, rolled_back);
+        hook(
+            &current_messages,
+            rolled_back,
+            paused,
+            paused_explicit_continuation,
+        );
     }
 
     emit(AgentEvent::AgentEnd {
@@ -673,7 +697,15 @@ pub(crate) async fn agent_loop_with_queues(
         new_messages,
         user_message_kept,
         last_error,
+        paused,
     }
+}
+
+#[derive(Debug, Default, Clone, Copy)]
+struct FinishTurnDecisions {
+    end: bool,
+    pause: bool,
+    continue_requested: bool,
 }
 
 async fn run_finish_turn(
@@ -682,8 +714,8 @@ async fn run_finish_turn(
     tool_results: &[jimu_ai::ToolResultMessage],
     snapshot: &AgentContextSnapshot,
     cancel: &CancelToken,
-) -> Option<TurnDecision> {
-    let mut final_decision: Option<TurnDecision> = None;
+) -> FinishTurnDecisions {
+    let mut decisions = FinishTurnDecisions::default();
     for mw in middlewares {
         let ctx = FinishTurnCtx {
             assistant_message,
@@ -692,14 +724,20 @@ async fn run_finish_turn(
         };
         if let Some(decision) = mw.finish_turn(ctx, cancel.clone()).await {
             match decision {
-                TurnDecision::End => return Some(TurnDecision::End),
+                TurnDecision::End => {
+                    decisions.end = true;
+                    return decisions;
+                }
+                TurnDecision::Pause => {
+                    decisions.pause = true;
+                }
                 TurnDecision::Continue => {
-                    final_decision = Some(TurnDecision::Continue);
+                    decisions.continue_requested = true;
                 }
             }
         }
     }
-    final_decision
+    decisions
 }
 
 fn empty_assistant(

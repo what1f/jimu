@@ -27,8 +27,8 @@ jimu - 交互式终端助手、单次执行、JSONL RPC 和 ACP v1 服务
 会话与工作区
   -C, --cwd <目录>           工作目录，默认使用当前目录
   -c, --continue             继续工作区最近一次会话
-  -r, --resume               启动时选择会话（TUI）
-  --session <文件>           保存或恢复 JSONL 会话
+  -r, --resume [ID|路径]      按会话 ID/前缀或路径恢复，不传值时打开选择器（TUI）
+  --session <ID|路径>        按会话 ID/前缀或 JSONL 文件路径保存或恢复会话
   --no-session               使用临时会话
   --jimu-home <目录>         用户数据目录
   --skill-dir <目录>         添加技能目录，可重复
@@ -37,13 +37,12 @@ jimu - 交互式终端助手、单次执行、JSONL RPC 和 ACP v1 服务
   --instruction-file <文件>  添加指令文件，可重复
   --no-user-instructions     跳过用户指令
   --no-instructions          关闭指令发现
-  --extension <路径>         添加 JS 扩展文件或目录，可重复
   --mcp-config <文件>        从 JSON 文件读取 MCP 服务，可重复
   --mcp-server <名称>=<配置> 添加 MCP 服务，可用 URL、命令或 JSON 对象，可重复
   --settings <文件|JSON>     在用户、项目和本地设置之后按顺序加载，可重复。命令行选项优先。
   --setting-sources <列表>   选择自动加载的 user、project、local 层，用逗号分隔。空值跳过三层。
   -e, --env <名称=值>        设置会话环境变量，可重复
-  --trust-project            本次运行加载项目设置和扩展
+  --trust-project            本次运行加载项目设置
   --tools <列表>             普通名称替换工具集，+名称 添加，-名称 移除。逗号分隔，可重复。
                              默认开启 11 个工具，apply_patch 默认关闭。
   --no-tools                 关闭所有内置工具

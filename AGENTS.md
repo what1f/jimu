@@ -48,7 +48,6 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
 | `jimu-codemode` | 受限 QuickJS（`rquickjs` 纯解释模式，禁 JIT 满足 iOS App Store 合规）工具编排沙盒 | 零网络、零文件系统暴露，强制内存上限与执行超时 |
 | `jimu-session` | 追加式会话树（内存 / JSONL）、分支 `fork`、具名 `<system-reminder>` 去重、保前缀压缩 | 仅依赖 `jimu-agent` |
 | `jimu-durable` | 可选单机 SQLite WAL（`IMMEDIATE` + `synchronous=FULL`）事务级 Checkpoint、租约隔离与恢复 | 仅无外部调度器的嵌入式守护进程选用 |
-| `jimu-js` | QuickJS 动态扩展运行时（注册自定义工具、回合/工具级钩子、纯数据 `UiNode` UI Mod 协议与主题覆盖，支持热重载） | 流式高频 `delta` 事件严禁跨 JS 边界；UI Mod 协议严禁引入终端或图形依赖，无头模式零开销 |
 | `jimu-tools` | 模块化内置工具箱（`fs`、`patch`、`search`、`shell`、`monitor`、`sleep`、`web-fetch` + Schema 覆盖） | 子进程工具（`exec_command`、`write_stdin`、`monitor`）必须用 `#[cfg(not(target_os = "ios"))]` 隔离，确保全仓库可通过 `aarch64-apple-ios` 编译 |
 | `jimu-kit` | 高阶无头会话组装（可扩展 `SkillCatalog` + 回合前自动刷新与可选跨平台 `SkillWatcher`、增量 Diff、BM25 `tool_search`、MCP、后台唤醒收件箱） | 默认关 `stdio` 时零 `tokio`；`watch` feature 仅在非 Wasm / 非 iOS 平台引入 `notify` |
 | `jimu-tui` | 源自 Grok Build 原版引擎的 Inline / Fullscreen 双屏终端 UI 框架（默认零 `jimu-*` 依赖，含 `[Image #N]` 图片粘贴、默认隐藏顶栏 + 底部默认状态栏、`ThemeOverrides`、`ChromeSlots` 装饰钩子；可选 `jimu` feature 原生直连 `KitSession`） | 默认不含 `jimu-*` 依赖；重型媒体能力（`clipboard-image`/`inline-image`/`mermaid`）按 feature 可选；`syntect` 走纯 Rust `default-fancy`；隔离 iOS，严禁被 `jimu-ffi` 引用，在 `apps/jimu` 中仅允许通过可选 `tui` feature 引入 |
@@ -59,10 +58,12 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
 
 ### CLI 配置约定
 
+- CLI 默认把 OpenAI Responses / Codex Responses 的网络阶段诊断追加到 `$JIMU_HOME/model-network.log`，用进程 ID 与本地请求序号关联；进程启动环境 `JIMU_MODEL_TRACE=0` 可关闭。只记时序、状态码、允许列表内的上游请求 ID 与错误分类，禁止记录对话、凭据、完整 URL 或原始响应，不污染协议 stdout。
+
 - 配置按用户 `settings.json`、项目 `.jimu/settings.json`、项目 `.jimu/settings.local.json`、各次 `--settings <file|json>`、专用 CLI 参数的顺序合并。`--setting-sources` 只筛选前三个来源。文件中的资源路径相对文件目录，内联配置和 CLI 资源路径相对 CLI 工作目录。`--fast <on|off>` 必须显式指定值，映射到布尔配置 `fast`。
-- 项目配置、本地配置和项目 JS 扩展需要项目信任。TUI 同意后保存规范路径，`--trust-project` 仅对本次运行生效。未信任时跳过这些来源并提示。项目共享配置中的整个 `tui` 对象始终忽略并提示。TUI 偏好每次只修改用户文件中的对应字段。
-- 四个模式默认开启 11 个工具，包括 `exec`、`sleep`、`monitor`，默认关闭 `apply_patch`。配置 `tools` 和可重复的 `--tools` 共用规则，普通名称替换集合，`+name` / `-name` 增删，空数组或 `--no-tools` 清空内置集合。
-- `ResolvedEnv` 依次应用进程环境、各层 `env`、`-e/--env`。`null` 删除变量，子进程始终剥离 `OSC7577_TOKEN`。模型密钥、代理、Shell、stdio MCP 与 `tui.status_line` 使用同一份会话配置。代理设置通过库中立的 `jimu_http::ProxyConfig` 和 `ReqwestTransport::with_proxy_config` 传入。
+- 项目配置与本地配置（含其中的 `command_tools`、`hooks`、`mcp_servers`、`env`）需要项目信任。TUI 同意后保存规范路径，`--trust-project` 仅对本次运行生效。未信任时跳过这些来源并提示。项目共享配置中的整个 `tui` 对象始终忽略并提示。TUI 偏好每次只修改用户文件中的对应字段。
+- 四个模式默认开启 11 个工具，包括 `exec`、`sleep`、`monitor`，默认关闭 `apply_patch`。配置 `tools` 和可重复的 `--tools` 共用规则，普通名称替换集合，`+name` / `-name` 增删，空数组或 `--no-tools` 清空内置集合。`command_tools` 注册一次性外部命令工具（延迟加载），`hooks` 对标 Claude Code 协议支持 `PreToolUse` / `PostToolUse` / `Stop`（`command` / `http`）。
+- `ResolvedEnv` 依次应用进程环境、各层 `env`、`-e/--env`。`null` 删除变量，子进程始终剥离 `OSC7577_TOKEN`。模型密钥、代理、Shell、stdio MCP、`command_tools`、`hooks` 与 `tui.status_line` 使用同一份会话配置。代理设置通过库中立的 `jimu_http::ProxyConfig` 和 `ReqwestTransport::with_proxy_config` 传入。
 
 ## 4. Prompt Cache 前缀稳定与核心不变量（铁律）
 
@@ -75,14 +76,15 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
    - `set_context(name, text)` 同名同值严格去重，变化时只在两轮之间以 `<system-reminder>` 追加在对话末尾，绝不回改头部系统指令。
    - **Skills 增量 Diff 与自动热加载**：仅在新开会话和压缩后发送一次完整 `<available_skills>`（全量渲染所有可见 Skills，不做预算截断或路径别名压缩）；默认在每轮 `prompt` 前自动重扫 Skills（可由 `auto_reload_skills` 关闭），并在非 iOS / 非 Wasm 平台提供可选 `SkillWatcher` 实时感知目录变更（支持尚未创建的 root 祖先目录与防环软链）。会话中途增删、移动或重指向软链 Skill 只在末尾追加 `# Skills changed` 增量，单纯原地修改已有 `SKILL.md` 正文静默不刷屏（模型通过 `read` 直接读最新磁盘文件）。
 3. **压缩（Compaction）与 Token 估算**：
-   - 自动压缩生成摘要时，原样复用父请求完整前缀并在末尾追加摘要指令，最大化命中服务端缓存读取。
-   - Token 估算必须排除图片原始 base64 字节（单图按固定常量如 `1_200` tokens 计），输出预留上限封顶，防止 128k 输出上限模型过早触发压缩。
+   - 自动压缩在**每次调用 LLM 前**触发（含新回合发请求前的 Pre-Turn 检查与工具调用循环内的 Mid-Turn 暂停压缩），默认不做回合结束后的 Post-Turn 强制压缩（保护 Prompt Cache、避免闲置浪费）；若上游返回上下文超限错误（`is_context_overflow_error`），触发每步至多 1 次反应式压缩重试（摘要请求超限时自动对副本渐进裁剪后重试），并由连续失败熔断器（`MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3`）防死循环。
+   - 自动压缩生成摘要时，优先原样复用父请求完整前缀并在末尾追加摘要指令，最大化命中服务端缓存读取。
+   - Token 估算必须排除图片原始 base64 字节（单图按固定常量如 `1_200` tokens 计），默认预留采用双段安全垫 `min(max_output_tokens, 20_000) + 13_000`（如 200k 窗口 167k 触发、1M 窗口 967k 触发，同时受 `context_window / 2` 下限保护，可由 `compaction_reserve_tokens` / `--compact-tokens` 显式覆盖）。
 4. **线协议与模型兼容硬约束**：
    - **Anthropic Messages / Google Gemini / OpenAI Completions**：相邻的 `role: "user"` 消息（如多条 `<system-reminder>`、用户发言、`tool_result`/`functionResponse` 后紧跟的提醒或插话）在传输序列化层自动合并为单条 `user` 消息，避免触发上游或兼容网关的 `roles must alternate` 400 报错；Anthropic `is_error: true` 结果里的图片拆成后续独立图片块；Claude 4.7+/5.x 自动走 `adaptive` 思考模式，旧模型手动 `budget_tokens` 在 `max_tokens <= 1024` 时自动跳过思考块防 400 报错；保留根级 `$ref`/组合器工具 Schema。
    - **OpenAI Responses / Completions**：同模型保留 `item_id` 与加密推理签名，跨模型切换时自动剥离私有签名降级为纯文本；Completions 工具结果中的图片拆为紧随的用户多模态消息块保留视觉上下文。
    - **助手正文纯净**：严禁往助手 `text` 块拼接长度截断等系统提示，截断一律通过 `StopReason::Length` 表达。
 5. **进程、安全与取消收尾**：
-   - **零孤儿进程**：所有子进程（`exec_command`、`monitor`、stdio MCP、`status_line`）必须独立成进程组，超时、取消或会话关闭时对整个负进程组发送 `SIGKILL` 并回收句柄。
+   - **零孤儿进程与控制终端隔离**：所有子进程（`exec_command`、`monitor`、stdio MCP、`command_tools`、`hooks`、`status_line`、TUI `!cmd`）在 Unix 非 PTY 模式下必须通过 `setsid()`（`EPERM` 时回退 `setpgid(0, 0)`）脱离宿主控制终端 `/dev/tty` 并独立成进程组，防止交互式子 shell 抢占前台进程组触发 `SIGTTIN` 挂起宿主 TUI；超时、取消或会话关闭时对整个负进程组发送 `SIGKILL` 并回收句柄。
    - **取消收尾义务**：`abort()` 即使在事件流未被外部轮询时也必须推进底层取消收尾，清理未消费的 `steer` 队列，确保紧接着的下一轮调用绝不误报 `Busy`。
    - **网络与文件安全**：Swift `URLSession` 必须使用无痕会话（`ephemeral`、`urlCache = nil`）。`web_fetch` 逐跳检查目标，默认限制为公网访问，仅对域名解析结果放行 `198.18.0.0/15` TUN Fake-IP。ACP 的本地访问许可只覆盖同一协议、主机和端口。IPv4 和 IPv6 链路本地地址始终拦截。本地主机名的解析结果可丢弃 IPv6 链路本地地址，再用剩余地址执行审批和访问。`write`/`edit`/`apply_patch` 遇到软链接时写入真实目标文件而非破坏软链接本身。
 
@@ -106,4 +108,4 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
 
 - `jimu-ai::Model.server_tools` 保存协议原生 JSON 对象。请求按声明顺序把它们追加到常驻工具后面。工具由提供方执行。宿主在同一会话使用固定的声明快照。
 - 原生结果按协议、提供方、模型和端点回放。Anthropic 的 `pause_turn` 继续同一任务。Responses 的远程 MCP 审批由宿主决定，未提供决定时拒绝。
-- CLI 将 Codex 模型目录按账号、端点缓存。手工模型配置优先。Rust 库和 Swift SDK 由宿主选择存储位置。
+- 交互首屏和已选模型的首轮请求不得等待 Codex 模型目录；TUI/ACP 后台更新候选，不替换当前模型。CLI HTTP 客户端按实际请求初始化，保持原代理和证书策略。TUI 自动主题首帧后才发 OSC 11，由同一输入循环接收回包。CLI 将 Codex 模型目录按账号、端点缓存。手工模型配置优先。Rust 库和 Swift SDK 由宿主选择存储位置。

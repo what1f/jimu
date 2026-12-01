@@ -1,10 +1,13 @@
+pub mod command_tools;
 pub mod config;
 pub mod docs;
 pub mod env;
+pub mod hooks;
 pub mod mcp;
 pub mod prompt;
 pub mod providers;
 pub mod session;
+pub mod subprocess;
 pub mod tools;
 pub mod trust;
 

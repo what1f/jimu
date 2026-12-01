@@ -1,18 +1,18 @@
 //! Unified host runtime assembly shared across TUI, ACP, RPC, and one-shot (`-p`) modes.
 //!
 //! Every mode constructs its session through this single pipeline so built-in tools, deferred
-//! gateway (`tool_search` / `call_tool`), QuickJS extensions, MCP servers, skills, instructions,
-//! session file locking, and default system prompts stay 100% consistent regardless of interaction
-//! surface.
+//! gateway (`tool_search` / `call_tool`), command tools, lifecycle hooks, MCP servers, skills,
+//! instructions, and default system prompts stay 100% consistent regardless of interaction surface.
 
 use crate::{
+    command_tools::build_command_tools,
+    hooks::HookRuntime,
     mcp::{McpServerConfig, McpServerEntry, resolve_mcp_entries},
     providers::{AuthStreamProvider, ProviderStore, ProviderStoreConfig, now_ms, parse_base_url},
     tools::{ALL_BUILTIN_TOOL_NAMES, ToolSelection},
 };
 use jimu_agent::{AgentMiddleware, AgentTool};
 use jimu_ai::{ApiKind, Client, HttpTransport, Model, StreamProvider, ThinkingLevel};
-use jimu_js::{JsExtensionConfig, JsExtensionRuntime};
 use jimu_kit::{
     BackgroundEventSender, BackgroundNotification, InstructionDiscoveryConfig, KitSession,
     KitSessionConfig, KitToolSpec, SkillDiscoveryConfig, WalkBoundary,
@@ -32,7 +32,7 @@ use jimu_tools::{
 };
 use std::{
     collections::{BTreeMap, HashSet},
-    fs::{self, File, TryLockError},
+    fs,
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
@@ -109,33 +109,6 @@ impl HostConfig {
         host
     }
 
-    pub fn load_extensions(&self) -> Result<(Vec<PathBuf>, Option<LoadedExtensions>), String> {
-        self.reload_extensions(&[], None, &HashSet::new())
-    }
-
-    pub fn reload_extensions(
-        &self,
-        old_paths: &[PathBuf],
-        runtime: Option<Arc<JsExtensionRuntime>>,
-        existing: &HashSet<String>,
-    ) -> Result<(Vec<PathBuf>, Option<LoadedExtensions>), String> {
-        let paths = self.resolve_extension_paths();
-        let loaded = if paths == old_paths
-            && let Some(runtime) = runtime
-        {
-            runtime
-                .reload_excluding(reserved_extension_tool_names(existing))
-                .map_err(|e| e.to_string())?;
-            Some(LoadedExtensions {
-                tools: runtime.tools(),
-                runtime,
-            })
-        } else {
-            load_js_extensions(&paths, existing)?
-        };
-        Ok((paths, loaded))
-    }
-
     pub fn provider_store_config(&self) -> ProviderStoreConfig {
         ProviderStoreConfig {
             env: self.env.clone(),
@@ -164,19 +137,22 @@ impl HostConfig {
         )
     }
 
-    /// Resolve the full ordered list of QuickJS extension files for a specific workspace `cwd`,
-    /// combining auto-discovered user/trusted-project extensions with resolved settings and CLI paths.
-    pub fn resolve_extension_paths(&self) -> Vec<PathBuf> {
-        discover_extension_paths(
-            &self.jimu_home,
-            self.project_trusted.then_some(self.project_root.as_path()),
-            &self.extensions,
+    pub fn build_command_tools(
+        &self,
+        cwd: &Path,
+        existing_names: &HashSet<String>,
+    ) -> Result<Vec<Arc<dyn AgentTool>>, String> {
+        build_command_tools(
+            &self.command_tools,
+            cwd,
+            &self.env,
+            &reserved_custom_tool_names(existing_names),
         )
     }
 }
 
 pub async fn login(config: &HostConfig) -> Result<(), String> {
-    let http = config.env.transport()?;
+    let http = config.env.transport();
     crate::providers::login(&config.jimu_home, &http).await?;
     let store = ProviderStore::new(config.provider_store_config());
     store
@@ -247,83 +223,6 @@ pub fn canonical_jsonl_path(jsonl_path: &Path) -> PathBuf {
         }
     }
     jsonl_path.to_path_buf()
-}
-
-/// Error returned when acquiring an exclusive session file lock fails.
-#[derive(Debug)]
-pub enum SessionLockError {
-    Busy(String),
-    Io(String),
-}
-
-impl std::fmt::Display for SessionLockError {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Self::Busy(msg) | Self::Io(msg) => f.write_str(msg),
-        }
-    }
-}
-
-/// Exclusive advisory OS file lock guarding a persisted JSONL session file across TUI, RPC, and ACP.
-///
-/// Resolves symlinks (including dangling symlinks) before locking `<real_dir>/<real_stem>.lock`,
-/// and intentionally keeps the lock file stable on disk (never unlinking while active/closing) so
-/// concurrent Unix `flock` contenders always synchronize on the same inode.
-pub struct SessionFileLock {
-    _file: File,
-}
-
-impl SessionFileLock {
-    pub fn lock_path_for(jsonl_path: &Path) -> PathBuf {
-        let real = canonical_jsonl_path(jsonl_path);
-        let stem = real
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("session");
-        match real.parent() {
-            Some(dir) if !dir.as_os_str().is_empty() => dir.join(format!("{stem}.lock")),
-            _ => PathBuf::from(format!("{stem}.lock")),
-        }
-    }
-
-    pub fn try_acquire_typed(jsonl_path: &Path) -> Result<Self, SessionLockError> {
-        let lock_path = Self::lock_path_for(jsonl_path);
-        if let Some(dir) = lock_path.parent()
-            && !dir.as_os_str().is_empty()
-        {
-            fs::create_dir_all(dir).map_err(|err| {
-                SessionLockError::Io(format!("failed to open session directory: {err}"))
-            })?;
-        }
-        let mut options = fs::OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let file = options.open(&lock_path).map_err(|err| {
-            SessionLockError::Io(format!(
-                "failed to lock session `{}`: {err}",
-                jsonl_path.display()
-            ))
-        })?;
-        match file.try_lock() {
-            Ok(()) => Ok(Self { _file: file }),
-            Err(TryLockError::WouldBlock) => Err(SessionLockError::Busy(format!(
-                "session `{}` is already open in another jimu instance",
-                jsonl_path.display()
-            ))),
-            Err(err) => Err(SessionLockError::Io(format!(
-                "failed to lock session `{}`: {err}",
-                jsonl_path.display()
-            ))),
-        }
-    }
-
-    pub fn try_acquire(jsonl_path: &Path) -> Result<Self, String> {
-        Self::try_acquire_typed(jsonl_path).map_err(|err| err.to_string())
-    }
 }
 
 /// Returns `Ok(true)` if the resolved JSONL session file already exists and has non-empty content,
@@ -540,11 +439,8 @@ pub fn apply_session_model_on_open(
 pub fn build_http_transport(
     override_transport: Option<Arc<dyn HttpTransport>>,
     env: &super::env::ResolvedEnv,
-) -> Result<Arc<dyn HttpTransport>, String> {
-    match override_transport {
-        Some(transport) => Ok(transport),
-        None => Ok(Arc::new(env.transport()?)),
-    }
+) -> Arc<dyn HttpTransport> {
+    override_transport.unwrap_or_else(|| Arc::new(env.transport()))
 }
 
 /// Wrap the base streaming client with shared `providers.json` + `auth.json` resolution.
@@ -767,127 +663,13 @@ pub fn build_workspace_tools(
     }
 }
 
-/// Loaded QuickJS extensions runtime and its validated tools.
-pub struct LoadedExtensions {
-    pub runtime: Arc<JsExtensionRuntime>,
-    pub tools: Vec<Arc<dyn AgentTool>>,
-}
-
-/// Reserved names that QuickJS extensions may never claim (gateway tools + all built-in tools,
+/// Reserved names that custom command tools may never claim (gateway tools + all built-in tools,
 /// even when a built-in tool is disabled via `--tools`).
-pub fn reserved_extension_tool_names(extra_existing: &HashSet<String>) -> HashSet<String> {
+pub fn reserved_custom_tool_names(extra_existing: &HashSet<String>) -> HashSet<String> {
     let mut forbidden = extra_existing.clone();
     forbidden.extend(["call_tool", "tool_search"].map(str::to_owned));
     forbidden.extend(ALL_BUILTIN_TOOL_NAMES.iter().map(|name| (*name).to_owned()));
     forbidden
-}
-
-/// Validate extension tool names against reserved gateway/built-in names and existing tools.
-pub fn validate_extension_tools(
-    tools: &[Arc<dyn AgentTool>],
-    existing_names: &HashSet<String>,
-) -> Result<(), String> {
-    let mut seen = reserved_extension_tool_names(existing_names);
-    for tool in tools {
-        let name = tool.definition().name;
-        if !seen.insert(name.clone()) {
-            return Err(format!(
-                "extension tool `{name}` uses a reserved or duplicate name"
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// Discover user and trusted project extensions. Project files override user files of the same
-/// name. Append the resolved explicit entries, expand directories, and deduplicate by canonical path.
-pub fn discover_extension_paths(
-    jimu_home: &Path,
-    project_root: Option<&Path>,
-    explicit: &[PathBuf],
-) -> Vec<PathBuf> {
-    let mut by_name: std::collections::BTreeMap<String, PathBuf> =
-        std::collections::BTreeMap::new();
-
-    let user_dir = jimu_home.join("extensions");
-    let project_dir = project_root.map(|p| p.join(".jimu/extensions"));
-
-    let mut auto_dirs = vec![user_dir.clone()];
-    if let Some(project_dir) = project_dir
-        && !paths_same_dir(&user_dir, &project_dir)
-    {
-        auto_dirs.push(project_dir);
-    }
-
-    for dir in auto_dirs {
-        let Ok(read_dir) = fs::read_dir(&dir) else {
-            continue;
-        };
-        let mut files: Vec<PathBuf> = read_dir
-            .flatten()
-            .map(|entry| entry.path())
-            .filter(|path| path.is_file() && is_js_extension_file(path))
-            .collect();
-        files.sort();
-        for path in files {
-            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-                by_name.insert(name.to_owned(), path);
-            }
-        }
-    }
-
-    let mut result = Vec::new();
-    let mut seen: HashSet<PathBuf> = HashSet::new();
-    let mut push_unique = |path: PathBuf| {
-        let key = fs::canonicalize(&path).unwrap_or_else(|_| path.clone());
-        if seen.insert(key) {
-            result.push(path);
-        }
-    };
-
-    for (_, path) in by_name {
-        push_unique(path);
-    }
-    for path in explicit {
-        push_expanded_extension_path(path.clone(), &mut push_unique);
-    }
-
-    result
-}
-
-pub(super) fn is_js_extension_file(path: &Path) -> bool {
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("js") || ext.eq_ignore_ascii_case("mjs"))
-}
-
-fn push_expanded_extension_path(path: PathBuf, push_unique: &mut impl FnMut(PathBuf)) {
-    if path.is_dir() {
-        let Ok(read_dir) = fs::read_dir(&path) else {
-            return;
-        };
-        let mut files: Vec<PathBuf> = Vec::new();
-        for entry in read_dir.flatten() {
-            let entry_path = entry.path();
-            if entry_path.is_file() && is_js_extension_file(&entry_path) {
-                files.push(entry_path);
-            } else if entry_path.is_dir() {
-                let index_js = entry_path.join("index.js");
-                let index_mjs = entry_path.join("index.mjs");
-                if index_js.is_file() {
-                    files.push(index_js);
-                } else if index_mjs.is_file() {
-                    files.push(index_mjs);
-                }
-            }
-        }
-        files.sort();
-        for file in files {
-            push_unique(file);
-        }
-    } else {
-        push_unique(path);
-    }
 }
 
 pub(super) fn expand_user_path(path: &Path, base_dir: &Path) -> PathBuf {
@@ -904,36 +686,15 @@ pub(super) fn expand_user_path(path: &Path, base_dir: &Path) -> PathBuf {
     }
 }
 
-/// Load QuickJS extensions and validate their registered tool names.
-pub fn load_js_extensions(
-    paths: &[PathBuf],
-    existing_names: &HashSet<String>,
-) -> Result<Option<LoadedExtensions>, String> {
-    if paths.is_empty() {
-        return Ok(None);
-    }
-    let js_cfg = paths
-        .iter()
-        .fold(JsExtensionConfig::new(), |cfg, path| cfg.with_file(path));
-    let runtime = Arc::new(
-        JsExtensionRuntime::new(js_cfg)
-            .map_err(|err| format!("failed to load JS extensions: {err}"))?,
-    );
-    let tools = runtime.tools();
-    validate_extension_tools(&tools, existing_names)?;
-    Ok(Some(LoadedExtensions { runtime, tools }))
-}
-
 /// Consistent deferred gateway policy shared by all modes:
-/// expose resident `tool_search` & `call_tool` whenever built-in tools, codemode, extension
-/// tools, or MCP are enabled; omit them in pure `--no-tools` chat-only runs (including runs that
-/// only load UI-only / hook-only JS extensions with zero registered tools).
+/// expose resident `tool_search` & `call_tool` whenever built-in tools, codemode, command
+/// tools, or MCP are enabled; omit them in pure `--no-tools` chat-only runs.
 pub fn should_enable_deferred_gateway(
     selection: &ToolSelection,
-    has_extension_tools: bool,
+    has_command_tools: bool,
     has_mcp: bool,
 ) -> bool {
-    !selection.is_empty() || has_extension_tools || has_mcp
+    !selection.is_empty() || has_command_tools || has_mcp
 }
 
 /// Materialize built-in user docs (when `read` is enabled and no custom prompt was provided) and
@@ -960,6 +721,7 @@ pub type ToolWrapper<'a> = dyn Fn(Arc<dyn AgentTool>) -> Arc<dyn AgentTool> + 'a
 
 /// Provider and MCP connections for one resolved configuration snapshot.
 pub struct HostConnections {
+    _catalog: crate::providers::CatalogRefresh,
     pub host: HostConfig,
     pub transport: Arc<dyn HttpTransport>,
     pub provider_store: Arc<ProviderStore>,
@@ -972,11 +734,9 @@ impl HostConnections {
         host: HostConfig,
         cancel: jimu_ai::CancelToken,
     ) -> Result<(Self, Vec<String>), String> {
-        let transport = build_http_transport(host.transport_override.clone(), &host.env)?;
+        let transport = build_http_transport(host.transport_override.clone(), &host.env);
         let provider_store = Arc::new(ProviderStore::new(host.provider_store_config()));
-        provider_store
-            .refresh_catalog(&*transport, cancel.clone())
-            .await;
+        let catalog = provider_store.refresh_in_background(transport.clone());
         let mut warnings = provider_store.warnings();
         let provider = build_auth_provider(
             provider_store.clone(),
@@ -997,6 +757,7 @@ impl HostConnections {
         warnings.extend(mcp_warnings);
         Ok((
             Self {
+                _catalog: catalog,
                 host,
                 transport,
                 provider_store,
@@ -1015,14 +776,15 @@ pub struct SessionResources<'a> {
     pub additional_directories: &'a [PathBuf],
     pub web_fetch: Option<Arc<WebFetchTool>>,
     pub wrap_tool: Option<&'a ToolWrapper<'a>>,
-    pub extensions: Option<&'a LoadedExtensions>,
-    pub extension_middleware: Option<Arc<dyn AgentMiddleware>>,
+    pub hook_runtime: Option<Arc<HookRuntime>>,
     pub has_mcp: bool,
 }
 
 pub struct OpenSession {
     pub session: KitSession,
     pub built_tools: BuiltWorkspaceTools,
+    pub command_tool_names: Vec<String>,
+    pub hook_runtime: Option<Arc<HookRuntime>>,
     pub system_prompt: String,
 }
 
@@ -1075,26 +837,41 @@ impl HostConfig {
             };
             opts.tools.push(KitToolSpec::resident(tool));
         }
-        let mut js_middleware = resources.extension_middleware;
-        if let Some(ext) = resources.extensions {
-            validate_extension_tools(
-                &ext.tools,
-                &opts
-                    .tools
-                    .iter()
-                    .map(|t| t.tool.definition().name)
-                    .collect(),
-            )?;
-            opts.tools
-                .extend(ext.tools.iter().cloned().map(KitToolSpec::deferred));
-            js_middleware.get_or_insert_with(|| ext.runtime.clone());
+
+        let existing_names: HashSet<String> = opts
+            .tools
+            .iter()
+            .map(|t| t.tool.definition().name)
+            .collect();
+        let command_tools = self.build_command_tools(cwd, &existing_names)?;
+        let command_tool_names: Vec<String> =
+            command_tools.iter().map(|t| t.definition().name).collect();
+        for tool in command_tools {
+            let tool = match resources.wrap_tool {
+                Some(wrap) => wrap(tool),
+                None => tool,
+            };
+            opts.tools.push(KitToolSpec::deferred(tool));
         }
-        if let Some(hook) = js_middleware {
-            opts.middlewares.insert(0, hook);
+
+        let hook_runtime = resources.hook_runtime.or_else(|| {
+            (!self.hooks.is_empty()).then(|| {
+                Arc::new(HookRuntime::new(
+                    self.hooks.clone(),
+                    cwd.to_path_buf(),
+                    self.env.clone(),
+                    resources.transport.clone(),
+                ))
+            })
+        });
+        if let Some(hooks) = &hook_runtime {
+            opts.middlewares
+                .insert(0, hooks.clone() as Arc<dyn AgentMiddleware>);
         }
+
         opts.enable_deferred_gateway = should_enable_deferred_gateway(
             &self.tools,
-            resources.extensions.is_some_and(|e| !e.tools.is_empty()),
+            !command_tool_names.is_empty(),
             resources.has_mcp,
         );
         opts.system_prompt = resolve_system_prompt(
@@ -1107,10 +884,15 @@ impl HostConfig {
         let system_prompt = opts.system_prompt.clone();
         let session =
             KitSession::new(provider, opts).map_err(|e| format!("Could not open session: {e}"))?;
+        if let Some(hooks) = &hook_runtime {
+            hooks.set_session_id(session.session_id());
+        }
         let _ = sender.set(session.background_sender());
         Ok(OpenSession {
             session,
             built_tools,
+            command_tool_names,
+            hook_runtime,
             system_prompt,
         })
     }

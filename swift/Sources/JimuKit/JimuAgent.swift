@@ -454,16 +454,6 @@ public actor JimuAgent {
         try fetchInfo().fast
     }
 
-    /// Reloads file-backed QuickJS extensions atomically while idle.
-    public func reloadExtensions() throws {
-        let session = try requireSession()
-        var errorPtr: UnsafeMutablePointer<CChar>?
-        let status = jimu_session_reload_extensions(session, &errorPtr)
-        if status != JIMU_OK {
-            throw mapStatusError(status, message: takeOwnedCString(errorPtr))
-        }
-    }
-
     /// Re-scans configured `skillRoots` and updates the `"skills"` context block if changed.
     @discardableResult
     public func reloadSkills() throws -> Bool {

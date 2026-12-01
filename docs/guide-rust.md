@@ -30,9 +30,11 @@ jimu-kit = { path = "../jimu/crates/jimu-kit" }
 jimu-tools = { path = "../jimu/crates/jimu-tools", default-features = false, features = ["fs", "patch", "search", "shell", "monitor", "sleep", "web-fetch"] }
 ```
 
-`ReqwestTransport::new()` 使用默认代理发现。要指定代理，调用 `ReqwestTransport::with_proxy_config(proxy)`。参数 `jimu_http::ProxyConfig` 有四个可选字符串字段：`http_proxy`、`https_proxy`、`all_proxy`、`no_proxy`。传入 `ProxyConfig::default()` 会关闭该传输的自动代理。
+独立 Rust 宿主调用 `ReqwestTransport::new()` 时创建客户端；`apps/jimu` 则把同样的构造延迟到该会话首次发 HTTP 请求。`ReqwestTransport::new()` 使用默认代理发现。要指定代理，调用 `ReqwestTransport::with_proxy_config(proxy)`。参数 `jimu_http::ProxyConfig` 有四个可选字符串字段：`http_proxy`、`https_proxy`、`all_proxy`、`no_proxy`。传入 `ProxyConfig::default()` 会关闭该传输的自动代理。
 
 进程内嵌入时用布尔字段 `KitSessionConfig.fast` 设置初始快速模式，或在空闲时调用 `KitSession::set_fast(bool)`。`--fast <on|off>` 是 `jimu` 的命令行参数。
+
+OpenAI Responses / Codex Responses 的网络阶段通过 tracing 目标 `jimu::model_network` 发出。Rust 进程内宿主可自行订阅；库不初始化 subscriber 或创建日志文件。
 
 创建带持久化、内置工具与流式输出的会话：
 
@@ -188,7 +190,7 @@ let skill_cfg = SkillDiscoveryConfig {
 };
 ```
 
-- **保前缀缓存 + 自动热加载 + 压缩防遗忘**：`AGENTS.md` 通过具名上下文块注入，首轮进入缓存前缀，触发自动压缩（Compaction）后原样保留不会丢失；`Skills` 默认在每轮 `prompt` 前自动重扫（可通过 `with_auto_reload_skills(false)` 关闭），增删、移动或软链重定向时只在末尾追加 `# Skills changed` 增量，原地修改正文静默不刷屏；桌面端如需在空闲时实时刷新 UI（如 `/` 命令列表），可调用 `let _watcher = session.watch_skills(|catalog| { ... })?;`（基于 `watch` feature，自动监听尚不存在的祖先目录与防环软链，Drop 即停止）。
+- **保前缀缓存 + 自动热加载 + 压缩防遗忘**：`AGENTS.md` 通过具名上下文块注入，首轮进入缓存前缀，触发自动压缩（Pre-Turn / Mid-Turn 每次发请求前按 `cw - (min(max_output, 20k) + 13k)` 阈值触发，遇超窗报错自动反应式压缩重试，不做 Post-Turn 空转压缩）后原样保留不会丢失；`Skills` 默认在每轮 `prompt` 前自动重扫（可通过 `with_auto_reload_skills(false)` 关闭），增删、移动或软链重定向时只在末尾追加 `# Skills changed` 增量，原地修改正文静默不刷屏；桌面端如需在空闲时实时刷新 UI（如 `/` 命令列表），可调用 `let _watcher = session.watch_skills(|catalog| { ... })?;`（基于 `watch` feature，自动监听尚不存在的祖先目录与防环软链，Drop 即停止）。
 
 ### 5.2 延迟加载海量工具与 MCP
 - 固定高频工具用 `KitToolSpec::resident(tool)`；
@@ -226,20 +228,8 @@ let chat_history = session.visible_messages();
 
 ---
 
-## 7. QuickJS 动态扩展与纯数据 UI Mod（`jimu-js`）
 
-`jimu-js` 在纯解释模式 QuickJS VM 中加载用户扩展脚本，支持注册自定义工具、5 阶 Agent 生命周期钩子、热重载（`reload` / `reload_excluding`），以及**完全终端/平台无关的纯数据 UI Mod 协议**：
-
-- **JS 扩展 API**：
-  - `jimu.registerTool(spec)` / `jimu.on(hook, fn)`（`prepare_request`、`transform_context`、`before_tool_call`、`after_tool_call`、`finish_turn`）。
-  - `jimu.ui.theme(overrides)`：声明主题色 token 覆盖，宿主通过 `runtime.ui_theme_overrides()` 读取并注入渲染层。
-  - `jimu.on("ui.render", (e, next) => ...)`：同步洋葱链拦截器，覆盖 `UiComponent`（`StatusLine` / `AbovePrompt` / `Header` / `Footer` / `UserMessage` / `ToolRow` / `Spinner`）；返回纯数据 `UiNode`（`Native` / `Text` / `Box` / `Divider`，可通过 `jimu.ui.text/box/row/divider/native` 构造），内置深度（`MAX_UI_NODE_DEPTH`）、节点数（`MAX_UI_NODE_COUNT`）与单次渲染超时（`DEFAULT_UI_RENDER_TIMEOUT_MS`）硬上限。
-  - `jimu.ui.invalidate()`：递增无锁版本号 `runtime.ui_generation()`，通知交互宿主刷新 UI 缓存。
-- **无头零开销契约**：`jimu-js` 不依赖任何终端或 GUI 库；当无扩展注册 `ui.render`（`!runtime.has_ui_render()`）或运行在无头宿主（RPC / ACP / `-p` / 服务端）时，绝不进入 QuickJS UI 渲染分支，工具与 Agent Hook 正常运行、零额外开销。交互宿主（如 `apps/jimu` TUI）通过异步缓存任务调用 `runtime.render_ui(component, props, DEFAULT_UI_RENDER_TIMEOUT_MS)` 并在渲染热路径只做 O(1) 缓存读取。
-
----
-
-## 8. Rust 原生终端入口
+## 7. Rust 原生终端入口
 
 将现有 `KitSession` 包装为 `JimuHarness` 交给 `TuiApp`（需启用 `jimu-tui` 的 `jimu` feature；不启用时 `jimu-tui` 零 `jimu-*` 依赖，可直接对接其他自定义 Harness）：
 

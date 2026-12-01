@@ -308,13 +308,42 @@ where
                 continue_last = true;
             }
             "-r" | "--resume" => {
-                if inline_val.is_some() {
-                    return Err(format!("`{flag}` does not take a value"));
+                if let Some(val) = inline_val {
+                    if val.trim().is_empty() {
+                        return Err(format!("missing value for `{flag}`"));
+                    }
+                    if session.is_some() {
+                        return Err(
+                            "cannot combine `--resume` with `--session` or multiple session targets"
+                                .to_string(),
+                        );
+                    }
+                    session = Some(PathBuf::from(val));
+                } else if let Some(next) = raw.get(i + 1)
+                    && !next.is_empty()
+                    && !next.starts_with('-')
+                    && !next.chars().any(char::is_whitespace)
+                {
+                    if session.is_some() {
+                        return Err(
+                            "cannot combine `--resume` with `--session` or multiple session targets"
+                                .to_string(),
+                        );
+                    }
+                    i += 1;
+                    session = Some(PathBuf::from(next));
+                } else {
+                    open_resume_picker = true;
                 }
-                open_resume_picker = true;
             }
             "--session" => {
                 let val = take_value(flag, inline_val, &mut i, &raw)?;
+                if session.is_some() {
+                    return Err(
+                        "cannot combine `--session` with `--resume` or multiple session targets"
+                            .to_string(),
+                    );
+                }
                 session = Some(PathBuf::from(val));
             }
             "--no-session" => {
@@ -361,13 +390,6 @@ where
                 } else {
                     flags["instructions"]["enabled"] = json!(false);
                 }
-            }
-            "--extension" => {
-                let val = take_value(flag, inline_val, &mut i, &raw)?;
-                resume_passthrough_args.push("--extension".to_string());
-                resource_args.push((resume_passthrough_args.len(), true));
-                resume_passthrough_args.push(val.clone());
-                push_path(&mut flags["extensions"], val);
             }
             "--mcp-config" => {
                 let val = take_value(flag, inline_val, &mut i, &raw)?;

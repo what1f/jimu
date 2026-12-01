@@ -1,8 +1,8 @@
 //! OpenAI Responses API (`POST {base_url}/responses`) streaming adapter.
 
 use crate::providers::{
-    drive_event_stream, emit_protocol_error, emit_transport_error, new_assistant_message, now_ms,
-    send_cancellable, thinking_level_effort_str,
+    drive_responses_stream, emit_protocol_error, emit_transport_error, new_assistant_message,
+    now_ms, send_cancellable, thinking_level_effort_str,
 };
 use crate::sse::SseStream;
 use crate::transform::{normalize_tool_call_id_openai_responses, short_hash, transform_messages};
@@ -336,8 +336,9 @@ pub fn stream(
     context: TranscriptContext,
     options: SimpleStreamOptions,
 ) -> AssistantEventStream {
-    drive_event_stream(move |sink| async move {
+    drive_responses_stream("openai-responses", move |sink| async move {
         let started_at = now_ms();
+        tracing::info!(target: "jimu::model_network", stage = "model_start");
         let cancel = options.cancel.clone();
         let output = new_assistant_message(&model, options.reasoning);
 
@@ -407,6 +408,7 @@ pub(crate) async fn consume_responses_sse_stream(
     let mut reasoning_by_id: HashMap<String, usize> = HashMap::new();
     let mut finished = std::collections::HashSet::new();
     let mut saw_terminal = false;
+    let mut saw_typed_event = false;
 
     while let Some(frame) = sse.next().await {
         let ev = match frame {
@@ -441,8 +443,16 @@ pub(crate) async fn consume_responses_sse_stream(
             .or(ev.event.as_deref())
             .unwrap_or("");
 
+        if !saw_typed_event && !ev_type.is_empty() {
+            saw_typed_event = true;
+            tracing::info!(target: "jimu::model_network", stage = "sse_first_event",
+                elapsed_ms = now_ms().saturating_sub(started_at));
+        }
+
         match ev_type {
             "response.created" => {
+                tracing::info!(target: "jimu::model_network", stage = "sse_response_created",
+                    elapsed_ms = now_ms().saturating_sub(started_at));
                 if let Some(id) = parsed
                     .get("response")
                     .and_then(|r| r.get("id"))
@@ -786,7 +796,10 @@ pub(crate) async fn consume_responses_sse_stream(
         return;
     }
 
-    output.duration_ms = Some(now_ms().saturating_sub(started_at));
+    let elapsed_ms = now_ms().saturating_sub(started_at);
+    tracing::info!(target: "jimu::model_network", stage = "model_done", elapsed_ms,
+        stop = ?output.stop_reason);
+    output.duration_ms = Some(elapsed_ms);
     sink.send(AssistantMessageEvent::Done {
         reason: output.stop_reason,
         message: output,

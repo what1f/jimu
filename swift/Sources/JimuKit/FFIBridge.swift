@@ -27,49 +27,6 @@ struct WireToolSpec: Encodable {
     }
 }
 
-struct WireJsExtensionSource: Encodable {
-    let type: String
-    let name: String?
-    let code: String?
-    let path: String?
-
-    init(_ source: JimuJsExtensionSource) {
-        switch source {
-        case .inline(let name, let code):
-            self.type = "inline"
-            self.name = name
-            self.code = code
-            self.path = nil
-        case .file(let url):
-            self.type = "file"
-            self.name = nil
-            self.code = nil
-            self.path = url.path
-        }
-    }
-}
-
-struct WireJsExtensionConfig: Encodable {
-    let sources: [WireJsExtensionSource]
-    let memoryLimitBytes: Int
-    let maxStackSizeBytes: Int
-    let timeoutMs: UInt64
-
-    enum CodingKeys: String, CodingKey {
-        case sources
-        case memoryLimitBytes = "memory_limit_bytes"
-        case maxStackSizeBytes = "max_stack_size_bytes"
-        case timeoutMs = "timeout_ms"
-    }
-
-    init(_ cfg: JimuJsExtensionConfig) {
-        self.sources = cfg.sources.map(WireJsExtensionSource.init)
-        self.memoryLimitBytes = cfg.memoryLimitBytes
-        self.maxStackSizeBytes = cfg.maxStackSizeBytes
-        self.timeoutMs = cfg.timeoutMs
-    }
-}
-
 struct WireHeaderOverride: Encodable {
     let name: String
     let value: String?
@@ -112,7 +69,6 @@ struct WireSessionConfig: Encodable {
     let steeringMode: JimuQueueMode
     let followUpMode: JimuQueueMode
     let rollbackFirstTurnOnFailure: Bool
-    let jsExtensions: WireJsExtensionConfig?
 
     enum CodingKeys: String, CodingKey {
         case model
@@ -141,7 +97,6 @@ struct WireSessionConfig: Encodable {
         case steeringMode = "steering_mode"
         case followUpMode = "follow_up_mode"
         case rollbackFirstTurnOnFailure = "rollback_first_turn_on_failure"
-        case jsExtensions = "js_extensions"
     }
 
     init(_ config: JimuConfiguration) {
@@ -171,7 +126,6 @@ struct WireSessionConfig: Encodable {
         self.steeringMode = config.steeringMode
         self.followUpMode = config.followUpMode
         self.rollbackFirstTurnOnFailure = config.rollbackFirstTurnOnFailure
-        self.jsExtensions = config.jsExtensions.map(WireJsExtensionConfig.init)
     }
 }
 

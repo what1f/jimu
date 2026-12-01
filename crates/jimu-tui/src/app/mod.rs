@@ -1,4 +1,5 @@
 //! Harness-independent terminal conversation host.
+mod background_color;
 mod commands;
 mod dialogs;
 mod external_editor;
@@ -15,9 +16,7 @@ use crate::{
     engine::{
         input::KeyboardNormalizer,
         terminal::{osc7501::ProgramStatus, osc7577::ProgramResumeCommand},
-        theme::{
-            Theme, ThemeKind, ThemeOverrides, cache, env_appearance, osc11, system_appearance,
-        },
+        theme::{Theme, ThemeKind, ThemeOverrides, cache, env_appearance, system_appearance},
         x10_filter::X10ReassemblyFilter,
     },
     harness::{
@@ -186,6 +185,7 @@ pub struct TuiApp {
     normalizer: KeyboardNormalizer,
     theme: Theme,
     auto_palette: ThemeKind,
+    background_probe: background_color::BackgroundColorProbe,
     active_custom_theme: Option<String>,
     overlay_overrides: Option<ThemeOverrides>,
     native: bool,
@@ -266,6 +266,7 @@ impl TuiApp {
             normalizer: KeyboardNormalizer::from_terminal_context(),
             theme: Theme::current(),
             auto_palette: ThemeKind::Dark,
+            background_probe: Default::default(),
             active_custom_theme: None,
             overlay_overrides,
             native: false,
@@ -325,14 +326,8 @@ impl TuiApp {
         {
             self.active_custom_theme = Some(key);
         }
-        let osc = if native && self.effective_base_kind().is_auto() {
-            osc11::detect_via_osc11()
-        } else {
-            None
-        };
-        let appearance = osc
-            .or_else(|| env_appearance::parse_colorfgbg(std::env::var("COLORFGBG").ok().as_deref()))
-            .or_else(|| native.then(system_appearance::detect_desktop).flatten());
+        let appearance =
+            env_appearance::parse_colorfgbg(std::env::var("COLORFGBG").ok().as_deref());
         self.auto_palette = appearance.map_or(ThemeKind::Dark, |a| {
             system_appearance::to_theme_kind(a, None, None)
         });
@@ -411,7 +406,6 @@ impl TuiApp {
         let base_kind = self.effective_base_kind();
         if self.native && base_kind.is_auto() && self.appearance.is_none() {
             self.appearance = system_appearance::SystemAppearanceWatcher::start_if_auto(true);
-            self.observed = self.appearance.as_ref().and_then(|w| w.current());
         }
         let concrete_kind = if base_kind.is_auto() {
             self.auto_palette
@@ -497,7 +491,13 @@ impl TuiApp {
         if current == self.observed {
             return false;
         }
+        // The desktop watcher's initial sample can race the live terminal reply.
+        // It is a fallback, not an appearance change overriding that reply.
+        let initial = self.observed.is_none();
         self.observed = current;
+        if initial && self.background_probe.received() {
+            return false;
+        }
         let Some(a) = current else { return false };
         self.auto_palette = system_appearance::to_theme_kind(a, None, None);
         if self.effective_base_kind().is_auto() {

@@ -43,22 +43,13 @@ pub(super) fn project_sources(
     local: bool,
 ) -> Vec<&'static str> {
     let dir = root.join(".jimu");
-    let shared = super::session::paths_same_dir(&dir, home);
+    let _ = home;
     let mut sources = Vec::new();
     if project && dir.join("settings.json").is_file() {
         sources.push(".jimu/settings.json");
     }
     if local && dir.join("settings.local.json").is_file() {
         sources.push(".jimu/settings.local.json");
-    }
-    if !shared
-        && fs::read_dir(dir.join("extensions")).is_ok_and(|entries| {
-            entries
-                .flatten()
-                .any(|e| super::session::is_js_extension_file(&e.path()) && e.path().is_file())
-        })
-    {
-        sources.push(".jimu/extensions/");
     }
     sources
 }
@@ -76,7 +67,7 @@ pub fn describe(root: &Path, source: &str) -> String {
                 .filter(|k| {
                     matches!(
                         k.as_str(),
-                        "env" | "mcp_servers" | "extensions" | "tui" | "tools"
+                        "env" | "mcp_servers" | "command_tools" | "hooks" | "tui" | "tools"
                     )
                 })
                 .cloned()

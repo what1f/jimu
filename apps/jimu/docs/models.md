@@ -11,6 +11,8 @@ jimu login
 
 This opens a browser sign-in flow and saves credentials to `~/.jimu/auth.json`. If you are already signed in with the Codex CLI (`~/.codex/auth.json`), Jimu can use those credentials automatically.
 
+Interactive startup uses the saved model and local catalog, even when the catalog is stale. Discovery updates the choices in the background; reopening `/model` reads the new list without changing your active model. RPC discovers models on `get_available_models`; RPC prompts and one-shot execution wait for discovery only if it cannot select a model locally.
+
 To remove stored credentials:
 
 ```bash

@@ -5,7 +5,11 @@
 //! timeout/output bounds, and Unix process-group isolation so timed-out or dropped commands never
 //! leak orphan processes.
 
-use crate::config::StatusLineConfig;
+use crate::{
+    config::StatusLineConfig,
+    core::subprocess::{ShellRunOptions, run_shell_command},
+};
+use jimu_ai::CancelToken;
 use ratatui::{
     style::{Color, Modifier, Style},
     text::{Line, Span},
@@ -15,20 +19,13 @@ use std::{
     collections::hash_map::DefaultHasher,
     hash::{Hash, Hasher},
     path::{Path, PathBuf},
-    process::Stdio,
     sync::{
         Arc, Mutex, RwLock,
         atomic::{AtomicBool, Ordering},
     },
     time::Duration,
 };
-use tokio::{
-    io::{AsyncReadExt, AsyncWriteExt},
-    process::{Child, Command},
-    sync::Notify,
-    task::JoinHandle,
-    time,
-};
+use tokio::{sync::Notify, task::JoinHandle, time};
 use vte::{Params, Parser, Perform};
 
 /// Default per-execution timeout for the external status-line command.
@@ -330,46 +327,6 @@ async fn execute_and_cache(
     }
 }
 
-/// Kill an entire Unix process group (`-pgid`) with `SIGKILL`.
-#[cfg(unix)]
-fn kill_process_group(pid: u32) {
-    if let Ok(pgid) = i32::try_from(pid)
-        && pgid > 0
-    {
-        // SAFETY: `pgid > 0` targets only the child process group created via `process_group(0)`.
-        unsafe {
-            libc::kill(-pgid, libc::SIGKILL);
-        }
-    }
-}
-
-#[cfg(not(unix))]
-fn kill_process_group(_pid: u32) {}
-
-/// Drop guard guaranteeing the spawned process group is killed on every exit path (normal exit,
-/// non-zero exit, timeout, wait failure, or future cancellation).
-struct ProcessGroupGuard {
-    pid: Option<u32>,
-}
-
-impl ProcessGroupGuard {
-    fn new(child: &Child) -> Self {
-        Self { pid: child.id() }
-    }
-
-    fn kill_now(&mut self) {
-        if let Some(pid) = self.pid.take() {
-            kill_process_group(pid);
-        }
-    }
-}
-
-impl Drop for ProcessGroupGuard {
-    fn drop(&mut self) {
-        self.kill_now();
-    }
-}
-
 /// Execute a status-line shell command once with JSON piped to `stdin`, bounded `stdout`, strict
 /// timeout, and process-group cleanup on timeout or cancellation.
 pub async fn run_command_once(
@@ -380,89 +337,28 @@ pub async fn run_command_once(
     timeout_ms: u64,
 ) -> Result<Vec<Line<'static>>, String> {
     let input_bytes = serde_json::to_vec(input_json).map_err(|e| e.to_string())?;
+    let output = run_shell_command(
+        ShellRunOptions {
+            command,
+            cwd,
+            env,
+            extra_env: &[],
+            stdin: &input_bytes,
+            timeout_ms,
+            max_stdout_bytes: MAX_STATUS_LINE_STDOUT_BYTES,
+            max_stderr_bytes: 0,
+            capture_stderr: false,
+        },
+        CancelToken::new(),
+    )
+    .await
+    .map_err(|err| format!("status_line {err}"))?;
 
-    let mut cmd = {
-        #[cfg(unix)]
-        {
-            let mut c = Command::new("sh");
-            c.arg("-c").arg(command);
-            c.process_group(0);
-            c
-        }
-        #[cfg(not(unix))]
-        {
-            let mut c = Command::new("cmd");
-            c.arg("/C").arg(command);
-            c
-        }
-    };
-
-    cmd.envs(env.values());
-    for key in env.removed() {
-        cmd.env_remove(key);
+    if output.exit_code != 0 {
+        return Err(format!("status_line exited with {}", output.exit_code));
     }
-    cmd.env_remove("OSC7577_TOKEN")
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true);
-
-    let mut child = cmd
-        .spawn()
-        .map_err(|err| format!("failed to spawn status_line command: {err}"))?;
-    let mut pg_guard = ProcessGroupGuard::new(&child);
-
-    let mut stdin = child.stdin.take();
-    let mut stdout = child.stdout.take();
-
-    let timeout = Duration::from_millis(timeout_ms.max(1));
-    let io_future = async {
-        let write_fut = async {
-            if let Some(mut handle) = stdin.take() {
-                // Ignore BrokenPipe when fast scripts exit without reading stdin.
-                let _ = handle.write_all(&input_bytes).await;
-                let _ = handle.shutdown().await;
-            }
-        };
-        let read_fut = async {
-            let mut buf = Vec::new();
-            if let Some(handle) = stdout.take() {
-                let mut limited = handle.take(MAX_STATUS_LINE_STDOUT_BYTES as u64);
-                let _ = limited.read_to_end(&mut buf).await;
-            }
-            buf
-        };
-        let (_, output) = tokio::join!(write_fut, read_fut);
-        let status = child.wait().await;
-        (output, status)
-    };
-
-    match time::timeout(timeout, io_future).await {
-        Ok((output, Ok(status))) => {
-            // Reap any lingering background grandchildren in the child's process group even on
-            // normal or non-zero exit (harmless ESRCH when no descendants remain).
-            pg_guard.kill_now();
-            if !status.success() {
-                return Err(format!("status_line exited with {status}"));
-            }
-            let text = String::from_utf8_lossy(&output);
-            Ok(parse_ansi_lines(&text))
-        }
-        Ok((_, Err(err))) => {
-            pg_guard.kill_now();
-            let _ = child.start_kill();
-            let _ = time::timeout(Duration::from_millis(250), child.wait()).await;
-            Err(format!("status_line wait error: {err}"))
-        }
-        Err(_) => {
-            // Timed out: kill the entire process group and reap the child handle.
-            pg_guard.kill_now();
-            let _ = child.start_kill();
-            let _ = time::timeout(Duration::from_millis(250), child.wait()).await;
-            Err(format!("status_line timed out after {timeout_ms}ms"))
-        }
-    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    Ok(parse_ansi_lines(&text))
 }
 
 /// Parse ANSI-colored stdout text into styled `ratatui` lines using a byte-safe VT100/UTF-8

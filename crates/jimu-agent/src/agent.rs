@@ -218,6 +218,22 @@ impl QueueSource for SharedQueues {
             .unwrap_or_else(|e| e.into_inner())
             .clear();
     }
+
+    fn has_pending(&self) -> bool {
+        let has_steer = !self
+            .steering
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty();
+        if has_steer {
+            return true;
+        }
+        !self
+            .follow_up
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .is_empty()
+    }
 }
 
 struct SharedRunDriver {
@@ -289,6 +305,8 @@ struct AgentInner {
     streaming_message: Option<AgentMessage>,
     pending_tool_calls: Vec<String>,
     error_message: Option<String>,
+    last_run_paused: bool,
+    paused_explicit_continuation: bool,
     active_run: Option<ActiveRun>,
     listeners: Vec<(SubscriptionId, EventListener)>,
 }
@@ -361,12 +379,16 @@ impl RunGuard {
         state_lock: &Mutex<RunGuardState>,
         final_messages: &[AgentMessage],
         rolled_back: bool,
+        paused: bool,
+        paused_explicit_continuation: bool,
     ) {
         let waiters = {
             let mut inner = inner_lock.lock().unwrap_or_else(|e| e.into_inner());
             if rolled_back {
                 inner.messages = final_messages.to_vec();
             }
+            inner.last_run_paused = paused;
+            inner.paused_explicit_continuation = paused_explicit_continuation;
             if inner
                 .active_run
                 .as_ref()
@@ -552,6 +574,8 @@ impl Agent {
             streaming_message: None,
             pending_tool_calls: Vec::new(),
             error_message: None,
+            last_run_paused: false,
+            paused_explicit_continuation: false,
             active_run: None,
             listeners: Vec::new(),
         }));
@@ -698,6 +722,14 @@ impl Agent {
         s || f
     }
 
+    /// Returns `true` if the most recent completed run paused cleanly via [`TurnDecision::Pause`].
+    pub fn last_run_paused(&self) -> bool {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .last_run_paused
+    }
+
     // ---- State Mutations (Guarded against Busy) ----
 
     fn with_idle_inner<R>(&self, f: impl FnOnce(&mut AgentInner) -> R) -> Result<R, AgentError> {
@@ -759,6 +791,8 @@ impl Agent {
             inner.streaming_message = None;
             inner.pending_tool_calls.clear();
             inner.error_message = None;
+            inner.last_run_paused = false;
+            inner.paused_explicit_continuation = false;
         })?;
         self.clear_all_queues();
         Ok(())
@@ -1155,6 +1189,8 @@ impl Agent {
         inner.streaming_message = None;
         inner.pending_tool_calls.clear();
         inner.error_message = None;
+        inner.last_run_paused = false;
+        inner.paused_explicit_continuation = false;
 
         let config = inner.snapshot_loop_config();
         let existing_messages = inner.messages.clone();
@@ -1179,7 +1215,15 @@ impl Agent {
         with_shared_driver: bool,
     ) -> Result<(PreparedRun, Option<SharedDriverInit>), AgentError> {
         // Acquire active_run atomically under `inner` lock before touching queues.
-        let (run_id, last_is_assistant, config, existing_messages, cancel, driver_init) = {
+        let (
+            run_id,
+            last_is_assistant,
+            allow_explicit_continuation,
+            config,
+            existing_messages,
+            cancel,
+            driver_init,
+        ) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.active_run.is_some() {
                 return Err(AgentError::Busy);
@@ -1214,6 +1258,7 @@ impl Agent {
                 None
             };
 
+            let allow_explicit_continuation = inner.paused_explicit_continuation;
             inner.active_run = Some(ActiveRun {
                 run_id,
                 cancel: cancel.clone(),
@@ -1223,10 +1268,13 @@ impl Agent {
             inner.streaming_message = None;
             inner.pending_tool_calls.clear();
             inner.error_message = None;
+            inner.last_run_paused = false;
+            inner.paused_explicit_continuation = false;
 
             (
                 run_id,
                 last_is_assistant,
+                allow_explicit_continuation,
                 inner.snapshot_loop_config(),
                 inner.messages.clone(),
                 cancel,
@@ -1261,6 +1309,20 @@ impl Agent {
                 return Ok((
                     PreparedRun {
                         prompts: msgs,
+                        initial_steers: Vec::new(),
+                        existing_messages,
+                        config,
+                        cancel,
+                        skip_initial_steering: false,
+                        guard,
+                    },
+                    driver_init,
+                ));
+            }
+            if allow_explicit_continuation {
+                return Ok((
+                    PreparedRun {
+                        prompts: Vec::new(),
                         initial_steers: Vec::new(),
                         existing_messages,
                         config,
@@ -1388,16 +1450,19 @@ async fn drive_prepared_run(
     let run_id = prepared.guard.run_id;
     let inner_for_sync = Arc::clone(&inner);
     let guard_state_for_sync = Arc::clone(&prepared.guard.state);
-    let before_agent_end: crate::loop_runner::BeforeAgentEndHook =
-        Box::new(move |final_messages, rolled_back| {
+    let before_agent_end: crate::loop_runner::BeforeAgentEndHook = Box::new(
+        move |final_messages, rolled_back, paused, paused_explicit_continuation| {
             RunGuard::clear_active_for_agent_end(
                 run_id,
                 &inner_for_sync,
                 &guard_state_for_sync,
                 final_messages,
                 rolled_back,
+                paused,
+                paused_explicit_continuation,
             );
-        });
+        },
+    );
 
     let queues_dyn: Arc<dyn QueueSource> = queues as Arc<dyn QueueSource>;
     let outcome = agent_loop_with_queues(

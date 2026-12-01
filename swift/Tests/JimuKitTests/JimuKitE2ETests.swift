@@ -259,7 +259,7 @@ struct JimuKitE2ETests {
     }
 
 
-    @Test("1. Multi-turn streaming, cache prefix stability, deferred tools, approval, codemode exec, JS extension & auto-compaction")
+    @Test("1. Multi-turn streaming, cache prefix stability, deferred tools, approval, codemode exec & auto-compaction")
     func multiTurnFullStackE2E() async throws {
         // Verify default URLSession client is strictly ephemeral (zero persistent disk state).
         #expect(JimuURLSessionHTTPClient().permitsPersistentHTTPState == false)
@@ -370,12 +370,12 @@ struct JimuKitE2ETests {
             { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.toolCallChunks(id: "tc_s1", name: "tool_search", argumentsJSON: "{\"query\":\"multiply\"}")) },
             // Req 7: Turn 3 step 2 -> direct call_tool on deferred tool
             { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.toolCallChunks(id: "tc_c1", name: "call_tool", argumentsJSON: "{\"name\":\"multiply_deferred\",\"arguments\":{\"a\":6,\"b\":7}}")) },
-            // Req 8: Turn 3 step 3 -> codemode exec calling resident + deferred + JS extension tool
+            // Req 8: Turn 3 step 3 -> codemode exec calling resident + deferred + native double tool
             { _, _ in
                 let code = """
                 const r = await tools.read_val({ key: "alpha" });
                 const m = await tools.multiply_deferred({ a: r.value, b: 2 });
-                const j = await tools.js_double({ n: m.product });
+                const j = await tools.double_val({ n: m.product });
                 return { read: r.value, mult: m.product, doubled: j };
                 """
                 let args = try String(data: JSONSerialization.data(withJSONObject: ["code": code]), encoding: .utf8)!
@@ -391,28 +391,26 @@ struct JimuKitE2ETests {
             { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "Post-compaction turn done")) },
         ])
 
-        let jsExt = JimuJsExtensionConfig(sources: [
-            .inline(
-                name: "double.js",
-                code: """
-                jimu.registerTool({
-                    name: "js_double",
-                    description: "Doubles an integer in QuickJS",
-                    parameters: { type: "object", properties: { n: { type: "integer" } }, required: ["n"] },
-                    execute: async (_id, args) => String((args.n || 0) * 2)
-                });
-                """
-            )
-        ])
+        let doubleTool = JimuTool(
+            name: "double_val",
+            description: "Doubles an integer",
+            parameters: .object([
+                "type": .string("object"),
+                "properties": .object(["n": .object(["type": .string("integer")])]),
+                "required": .array([.string("n")]),
+            ])
+        ) { _, args in
+            let n = args["n"]?.intValue ?? 0
+            return .text(String(n * 2))
+        }
 
         let config = JimuConfiguration(
             model: testModel(contextWindow: 1_500, maxOutputTokens: 200),
             systemPrompt: "You are Jimu test agent.",
-            tools: [readTool, writeTool, dangerousTool],
+            tools: [readTool, writeTool, dangerousTool, doubleTool],
             enableDeferredGateway: true,
             enableCodemode: true,
             compaction: JimuCompactionConfig(enabled: true, reserveTokens: 200, keepRecentTokens: 10),
-            jsExtensions: jsExt,
             httpClient: mockClient,
             beforeRequest: { body in
                 await beforeRequestBodies.append(body)
@@ -466,15 +464,17 @@ struct JimuKitE2ETests {
         }.first
         #expect(execFinish?.contains("84") == true)
         #expect(execFinish?.contains("42") == true)
-        // Verify auto-compaction fired inside Turn 3!
-        #expect(turn3Events.contains { if case .compactionStarted = $0 { return true }; return false })
-        #expect(turn3Events.contains { if case .compactionEnded = $0 { return true }; return false })
+        // Turn 3 finishes over threshold with NO Post-Turn compaction; compaction fires Pre-Turn on Turn 4.
+        #expect(!turn3Events.contains { if case .compactionStarted = $0 { return true }; return false })
 
-        // Revoke write grant and run Turn 4 -> verifies named context blocks are restored after compaction AND revoke re-prompts!
+        // Revoke write grant and run Turn 4 -> verifies Pre-Turn auto-compaction fires before Turn 4,
+        // restores named context blocks, AND revoke re-prompts!
         await approval.revoke(pluginID: "workspace")
         #expect(await approval.allowedPlugins.isEmpty)
 
         let turn4Events = try await collectEvents(try await agent.prompt("Turn 4"))
+        #expect(turn4Events.contains { if case .compactionStarted = $0 { return true }; return false })
+        #expect(turn4Events.contains { if case .compactionEnded = $0 { return true }; return false })
         #expect(turn4Events.contains { if case .contextAppended(let n, let t) = $0 { return n == "env" && t == "region=us-west" }; return false })
         #expect(turn4Events.last == .turnEnded(stopReason: .stop, userMessageKept: true, errorMessage: nil))
 
@@ -1758,19 +1758,23 @@ struct JimuKitE2ETests {
         let followupText = "Followup sent during auto compaction"
 
         let mockClient = MockSSEClient(handlers: [
-            // Turn 1: high prompt token usage triggers auto-compaction immediately after assistant finishes.
+            // Turn 1: high prompt token usage leaves history above threshold (no Post-Turn compaction).
             { _, _ in
                 MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "Turn 1 reply", promptTokens: 1_450))
             },
-            // Auto-compaction summary request: pause deterministically until test invokes steer().
+            // Turn 2 Pre-Turn auto-compaction summary request: pause deterministically until test invokes steer().
             { _, _ in
                 await compactionEntered.fire()
                 await compactionRelease.wait()
                 return MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "Summary of turn 1"))
             },
-            // Turn 2: host sends the rejected message as a normal next turn.
+            // Turn 2 model response after Pre-Turn compaction completes.
             { _, _ in
                 MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "Turn 2 reply"))
+            },
+            // Turn 3: host sends the rejected message as a normal next turn.
+            { _, _ in
+                MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "Turn 3 reply"))
             },
         ])
 
@@ -1784,26 +1788,29 @@ struct JimuKitE2ETests {
             )
         )
 
-        let t1Stream = try await agent.prompt("Start turn 1")
-        let t1Task = Task { try await collectEvents(t1Stream) }
+        let t1Events = try await collectEvents(try await agent.prompt("Start turn 1"))
+        #expect(!t1Events.contains { if case .compactionStarted = $0 { return true }; return false })
+
+        let t2Stream = try await agent.prompt("Start turn 2")
+        let t2Task = Task { try await collectEvents(t2Stream) }
 
         await compactionEntered.wait()
         let accepted = await agent.steer(text: followupText)
         #expect(accepted == false)
         await compactionRelease.fire()
 
-        let t1Events = try await t1Task.value
-        #expect(t1Events.contains { if case .compactionStarted = $0 { return true }; return false })
-        #expect(t1Events.contains { if case .compactionEnded = $0 { return true }; return false })
-        #expect(!t1Events.contains { if case .steered = $0 { return true }; return false })
+        let t2Events = try await t2Task.value
+        #expect(t2Events.contains { if case .compactionStarted = $0 { return true }; return false })
+        #expect(t2Events.contains { if case .compactionEnded = $0 { return true }; return false })
+        #expect(!t2Events.contains { if case .steered = $0 { return true }; return false })
 
-        let t2Events = try await collectEvents(try await agent.prompt(followupText))
-        #expect(t2Events.last == .turnEnded(stopReason: .stop, userMessageKept: true, errorMessage: nil))
+        let t3Events = try await collectEvents(try await agent.prompt(followupText))
+        #expect(t3Events.last == .turnEnded(stopReason: .stop, userMessageKept: true, errorMessage: nil))
 
         let requests = await mockClient.recordedRequests()
-        #expect(requests.count == 3)
-        let t2Body = String(decoding: requests[2].body, as: UTF8.self)
-        let occurrences = t2Body.components(separatedBy: followupText).count - 1
+        #expect(requests.count == 4)
+        let t3Body = String(decoding: requests[3].body, as: UTF8.self)
+        let occurrences = t3Body.components(separatedBy: followupText).count - 1
         #expect(occurrences == 1)
 
         await agent.close()

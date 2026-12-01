@@ -2,37 +2,13 @@
 
 use jimu::{
     config::{ConfigLoader, StatusLineConfig},
-    session::{
-        HostConfig, discover_extension_paths, load_js_extensions, should_enable_deferred_gateway,
-    },
+    session::should_enable_deferred_gateway,
     tools::ToolSelection,
     tui::status_line::{StatusLineRunner, StatusLineSnapshot, parse_ansi_lines, run_command_once},
     tui::themes::discover_custom_themes,
-    tui::ui_mod::{
-        MAX_RENDERED_UI_LINES, UiModBridge, render_node_to_decoration, render_node_to_lines,
-    },
-};
-use jimu_agent::AgentTool;
-use jimu_ai::CancelToken;
-use jimu_js::{UiComponent, UiDirection, UiNode, UiTextStyle};
-use jimu_tui::{
-    engine::theme::{Theme, ThemeKind},
-    harness::{
-        ChromeState, ContextMeterSnapshot, ToolRowView, UsageStats, render_default_status_line,
-    },
 };
 use ratatui::style::{Color, Modifier};
-use serde_json::json;
-use std::{
-    collections::HashSet,
-    fs,
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-    time::Duration,
-};
+use std::{fs, path::Path, sync::Arc, time::Duration};
 use tempfile::tempdir;
 use tokio::sync::Notify;
 
@@ -291,14 +267,19 @@ fn custom_theme_discovery_project_overrides_user_and_skips_invalid_json() {
         Some("#abcdef")
     );
 
-    // UserSettings accepts custom theme names, status_line, show_header, and extensions.
+    // Settings accepts custom theme names, status_line, show_header, command_tools, and hooks.
     fs::write(
         home.path().join("settings.json"),
         r#"{
             "tui": {"theme": "Ocean",
             "show_header": true,
             "status_line": { "command": "echo hi", "refresh_ms": 2000, "timeout_ms": 1000 }},
-            "extensions": ["./ext/custom.js"]
+            "command_tools": {
+                "ping_cmd": { "command": "echo pong", "description": "Ping command tool" }
+            },
+            "hooks": {
+                "Stop": [{ "hooks": [{ "type": "command", "command": "true" }] }]
+            }
         }"#,
     )
     .unwrap();
@@ -318,370 +299,16 @@ fn custom_theme_discovery_project_overrides_user_and_skips_invalid_json() {
             timeout_ms: Some(1000),
         })
     );
-    assert_eq!(settings.extensions.len(), 1);
-}
-
-#[tokio::test]
-async fn ui_mod_bridge_translates_onion_wrappers_and_full_replacements() {
-    let dir = tempdir().expect("tempdir");
-    let ext_path = dir.path().join("ui-mod.js");
-    fs::write(
-        &ext_path,
-        r##"
-export default function (jimu) {
-  jimu.ui.theme({ accent: "#00ff88" });
-
-  jimu.on("ui.render", (e, next) => {
-    if (e.component === "StatusLine") {
-      return jimu.ui.row({ gap: 1 }, [
-        next(e),
-        jimu.ui.text("[mod]", { color: "accent_success", bold: true }),
-      ]);
-    }
-    if (e.component === "UserMessage") {
-      return jimu.ui.box(
-        { border: "left", border_color: "#ff5500" },
-        [
-          jimu.ui.text("USER_PREFIX", { color: "muted" }),
-          next(e),
-          jimu.ui.text("USER_SUFFIX", { dim: true }),
-        ]
-      );
-    }
-    if (e.component === "ToolRow") {
-      return jimu.ui.text("TOOL:" + e.props.name, { color: "#11aaee" });
-    }
-    return next(e);
-  });
-}
-"##,
-    )
-    .unwrap();
-
-    let loaded = load_js_extensions(&[ext_path], &HashSet::new())
-        .expect("load ui-mod.js")
-        .expect("loaded extensions");
-    assert!(loaded.runtime.has_ui_render());
-    assert_eq!(
-        loaded
-            .runtime
-            .ui_theme_overrides()
-            .get("accent")
-            .map(String::as_str),
-        Some("#00ff88")
-    );
-
-    let chrome_updated = Arc::new(Notify::new());
-    let history_updated = Arc::new(Notify::new());
-    let chrome_count = Arc::new(AtomicUsize::new(0));
-    let history_count = Arc::new(AtomicUsize::new(0));
-    let chrome_cb = {
-        let n = Arc::clone(&chrome_updated);
-        let c = Arc::clone(&chrome_count);
-        Arc::new(move || {
-            c.fetch_add(1, Ordering::Relaxed);
-            n.notify_one();
-        })
-    };
-    let history_cb = {
-        let n = Arc::clone(&history_updated);
-        let c = Arc::clone(&history_count);
-        Arc::new(move || {
-            c.fetch_add(1, Ordering::Relaxed);
-            n.notify_one();
-        })
-    };
-    let bridge =
-        UiModBridge::with_callbacks(Some(Arc::clone(&loaded.runtime)), chrome_cb, history_cb);
-
-    let theme = Theme::for_kind(ThemeKind::Dark);
-    let usage = UsageStats::default();
-    let ctx = ContextMeterSnapshot {
-        tokens: Some(1_000),
-        estimated_tokens: 1_000,
-        context_window: 100_000,
-        percent: Some(1.0),
-        compaction_threshold: None,
-    };
-    let chrome_state = ChromeState {
-        running: false,
-        usage: &usage,
-        context: Some(&ctx),
-        model_name: Some("GPT-5.4"),
-        queued_count: 0,
-        theme: &theme,
-        width: 80,
-        cwd: dir.path(),
-        git_branch: Some("main"),
-        effort: Some("high"),
-        permission_mode: Some("default"),
-        fast_mode: false,
-        session_id: Some("sess-1"),
-    };
-
-    // 1. Trigger StatusLine async render via O(1) cache miss -> fires lightweight chrome callback
-    //    (NOT history layout invalidation) and preserves default status line via `next(e)`.
-    assert!(
-        bridge
-            .slot_node(UiComponent::StatusLine, &chrome_state)
-            .is_none()
-    );
-    tokio::time::timeout(Duration::from_secs(3), chrome_updated.notified())
-        .await
-        .expect("UiModBridge should finish StatusLine render");
-    assert_eq!(history_count.load(Ordering::Relaxed), 0);
-    assert!(chrome_count.load(Ordering::Relaxed) >= 1);
-
-    let native_default = vec![render_default_status_line(&chrome_state)];
-    let rendered = bridge
-        .render_chrome_slot(UiComponent::StatusLine, &chrome_state, &native_default)
-        .expect("rendered StatusLine wrapping native default bar");
-    assert_eq!(rendered.len(), 1);
-    let text: String = rendered[0]
-        .spans
-        .iter()
-        .map(|s| s.content.as_ref())
-        .collect();
-    assert!(
-        text.contains("GPT-5.4") && text.contains("[mod]"),
-        "wrapped StatusLine must keep default model name and custom badge, got: {text:?}"
-    );
-    let badge = rendered[0]
-        .spans
-        .iter()
-        .find(|s| s.content.as_ref() == "[mod]")
-        .expect("badge span");
-    assert_eq!(badge.style.fg, Some(theme.accent_success));
-    assert!(badge.style.add_modifier.contains(Modifier::BOLD));
-
-    // 2. Trigger UserMessage onion-wrapper render -> fires history invalidation callback.
-    assert!(
-        bridge
-            .user_message_decoration("hello world", 1, 80, &theme)
-            .is_none()
-    );
-    tokio::time::timeout(Duration::from_secs(3), history_updated.notified())
-        .await
-        .expect("UiModBridge should finish UserMessage render");
-    assert!(history_count.load(Ordering::Relaxed) >= 1);
-    let user_dec = bridge
-        .user_message_decoration("hello world", 1, 80, &theme)
-        .expect("cached UserMessage decoration");
-    assert!(
-        user_dec.replace.is_none(),
-        "onion wrapper must preserve native message"
-    );
-    assert_eq!(user_dec.left_border, Some(Color::Rgb(0xff, 0x55, 0x00)));
-    assert_eq!(user_dec.prefix_lines.len(), 1);
-    assert_eq!(
-        user_dec.prefix_lines[0].spans[0].content.as_ref(),
-        "USER_PREFIX"
-    );
-    assert_eq!(user_dec.suffix_lines.len(), 1);
-    assert_eq!(
-        user_dec.suffix_lines[0].spans[0].content.as_ref(),
-        "USER_SUFFIX"
-    );
-
-    // 3. Trigger ToolRow full replacement -> SurfaceDecoration with replace: Some(...).
-    let tool_view = ToolRowView {
-        name: "grep",
-        running: false,
-        is_error: false,
-        width: 80,
-    };
-    assert!(bridge.tool_row_decoration(&tool_view, &theme).is_none());
-    tokio::time::timeout(Duration::from_secs(3), history_updated.notified())
-        .await
-        .expect("UiModBridge should finish ToolRow render");
-    let tool_dec = bridge
-        .tool_row_decoration(&tool_view, &theme)
-        .expect("cached ToolRow decoration");
-    let replaced = tool_dec
-        .replace
-        .expect("full replacement should populate replace");
-    assert_eq!(replaced.len(), 1);
-    assert_eq!(replaced[0].spans[0].content.as_ref(), "TOOL:grep");
-    assert_eq!(
-        replaced[0].spans[0].style.fg,
-        Some(Color::Rgb(0x11, 0xaa, 0xee))
-    );
-
-    // 4. Hard line cap bounds huge expansions cleanly.
-    let huge_column = UiNode::Box {
-        direction: UiDirection::Column,
-        gap: 0,
-        border: jimu_js::UiBorder::None,
-        border_color: None,
-        bg: None,
-        padding_left: 0,
-        padding_right: 0,
-        children: (0..200)
-            .map(|i| UiNode::Text {
-                text: format!("line-{i}"),
-                style: UiTextStyle::default(),
-            })
-            .collect(),
-    };
-    let capped = render_node_to_lines(&huge_column, &[], &theme, 80);
-    assert_eq!(capped.len(), MAX_RENDERED_UI_LINES);
-
-    // Pure Native node produces None decoration.
-    assert!(render_node_to_decoration(&jimu_js::UiNode::Native, &theme, 80).is_none());
-}
-
-#[tokio::test]
-async fn headless_extension_discovery_and_ui_mod_zero_side_effects() {
-    let home = tempdir().expect("home tempdir");
-    let cwd = tempdir().expect("cwd tempdir");
-
-    let user_ext_dir = home.path().join("extensions");
-    let proj_ext_dir = cwd.path().join(".jimu").join("extensions");
-    fs::create_dir_all(&user_ext_dir).unwrap();
-    fs::create_dir_all(&proj_ext_dir).unwrap();
-
-    // Same-named file in user & project: project version must win.
-    fs::write(
-        user_ext_dir.join("shared.js"),
-        r#"
-export default function (jimu) {
-  jimu.registerTool({
-    name: "ping_ext",
-    description: "user version",
-    execute() { return "from-user"; }
-  });
-}
-"#,
-    )
-    .unwrap();
-    fs::write(
-        proj_ext_dir.join("shared.js"),
-        r##"
-export default function (jimu) {
-  jimu.ui.theme({ accent: "#ff00ff" });
-  jimu.on("ui.render", (e, next) => jimu.ui.box([next(e), jimu.ui.text("ui")]));
-  jimu.on("before_tool_call", () => undefined);
-  jimu.registerTool({
-    name: "ping_ext",
-    description: "project version",
-    parameters: {
-      type: "object",
-      properties: { msg: { type: "string" } },
-      required: ["msg"]
-    },
-    execute(_id, args) { return "from-project:" + (args.msg || ""); }
-  });
-}
-"##,
-    )
-    .unwrap();
-
-    let discovered = discover_extension_paths(home.path(), Some(cwd.path()), &[]);
-    assert_eq!(discovered.len(), 1);
-    assert!(discovered[0].starts_with(&proj_ext_dir));
-
-    // Load in headless mode: tool works, UI render is never invoked, zero errors.
-    let loaded = load_js_extensions(&discovered, &HashSet::new())
-        .expect("headless load should succeed")
-        .expect("loaded extension");
-    assert_eq!(loaded.runtime.ui_render_invocations(), 0);
-    assert!(loaded.runtime.last_error().is_none());
-
-    let tool: Arc<dyn AgentTool> = loaded
-        .tools
-        .iter()
-        .find(|t| t.definition().name == "ping_ext")
-        .cloned()
-        .expect("ping_ext tool");
-    let result = tool
-        .execute(
-            "call-1".to_owned(),
-            json!({ "msg": "ok" }),
-            CancelToken::new(),
-            Arc::new(|_| {}),
-        )
-        .await
-        .expect("ping_ext execution");
-    let text = result
-        .content
-        .iter()
-        .filter_map(|p| match p {
-            jimu_ai::ContentPart::Text(t) => Some(t.text.as_str()),
-            _ => None,
-        })
-        .collect::<Vec<_>>()
-        .join("");
-    assert_eq!(text, "from-project:ok");
-    assert_eq!(loaded.runtime.ui_render_invocations(), 0);
-
-    // Settings-relative paths resolve against `jimu_home` (NOT `cwd`), and explicit directories
-    // overlapping with auto-discovered directories are expanded and deduplicated by canonical path.
-    let home_custom_dir = home.path().join("custom-exts");
-    fs::create_dir_all(&home_custom_dir).unwrap();
-    let ui_only_path = home_custom_dir.join("ui-only.js");
-    fs::write(
-        &ui_only_path,
-        r##"
-export default function (jimu) {
-  jimu.ui.theme({ accent: "#123456" });
-  jimu.on("ui.render", (e, next) => next(e));
-}
-"##,
-    )
-    .unwrap();
-
-    let deduped = discover_extension_paths(
-        home.path(),
-        Some(cwd.path()),
-        &[
-            home_custom_dir.join("ui-only.js"),
-            proj_ext_dir.clone(),
-            home_custom_dir.clone(),
-        ],
-    );
-    assert_eq!(
-        deduped.len(),
-        2,
-        "overlapping directory entries must deduplicate canonically: {deduped:?}"
-    );
-    assert!(deduped.iter().any(|p| p.ends_with("shared.js")));
-    assert!(deduped.iter().any(|p| p.ends_with("ui-only.js")));
-
-    // Pure UI extension registers zero tools -> must NOT trigger deferred gateway under `--no-tools`.
-    let ui_only_loaded = load_js_extensions(&[ui_only_path], &HashSet::new())
-        .expect("load ui-only.js")
-        .expect("loaded ui-only");
-    assert!(ui_only_loaded.tools.is_empty());
-    assert!(!should_enable_deferred_gateway(
+    assert!(settings.command_tools.contains_key("ping_cmd"));
+    assert_eq!(settings.hooks.handler_count(), 1);
+    assert!(should_enable_deferred_gateway(
         &ToolSelection::none(),
-        !ui_only_loaded.tools.is_empty(),
+        !settings.command_tools.is_empty(),
         false,
     ));
-
-    // HostConfig::resolve_extension_paths isolates project extensions per workspace cwd (ACP).
-    let other_cwd = tempdir().expect("other cwd");
-    let other_proj_dir = other_cwd.path().join(".jimu").join("extensions");
-    fs::create_dir_all(&other_proj_dir).unwrap();
-    fs::write(
-        other_proj_dir.join("other-only.js"),
-        "export default function () {}",
-    )
-    .unwrap();
-    let host_cfg = HostConfig {
-        cwd: cwd.path().to_path_buf(),
-        jimu_home: home.path().to_path_buf(),
-        loader: ConfigLoader {
-            trust_project: true,
-            ..Default::default()
-        },
-        ..HostConfig::default()
-    };
-    let resolved_other = host_cfg
-        .for_workspace(other_cwd.path())
-        .resolve_extension_paths();
-    assert!(resolved_other.iter().any(|p| p.ends_with("other-only.js")));
-    assert!(
-        !resolved_other.iter().any(|p| p.starts_with(&proj_ext_dir)),
-        "session in other_cwd must not inherit startup cwd's project extensions: {resolved_other:?}"
-    );
+    assert!(!should_enable_deferred_gateway(
+        &ToolSelection::none(),
+        false,
+        false,
+    ));
 }

@@ -339,11 +339,6 @@ JimuStatus jimu_session_info(
     char **out_error
 );
 
-JimuStatus jimu_session_reload_extensions(
-    JimuSession *session,
-    char **out_error
-);
-
 JimuStatus jimu_session_reload_skills(
     JimuSession *session,
     bool *out_changed,

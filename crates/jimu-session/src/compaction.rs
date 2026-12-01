@@ -1,11 +1,15 @@
 use crate::error::SessionError;
+use crate::manager::SessionManager;
 use crate::types::{SessionEntry, SessionEntryPayload, now_ms};
-use jimu_agent::AgentMessage;
+use jimu_agent::{AgentMessage, AgentMiddleware, FinishTurnCtx, TurnDecision};
 use jimu_ai::{
-    AssistantBlock, BoxFuture, ContentPart, Message, Model, SimpleStreamOptions, StopReason,
-    StreamProvider, TranscriptContext, Usage, UserMessage, complete,
+    AssistantBlock, BoxFuture, CancelToken, ContentPart, Message, Model, SimpleStreamOptions,
+    StopReason, StreamProvider, TranscriptContext, Usage, UserMessage, complete,
+    is_context_overflow_error,
 };
 use serde::{Deserialize, Serialize};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex};
 
 /// Fixed token estimate per image content part (excludes raw base64 bytes).
 pub const IMAGE_TOKEN_ESTIMATE: u64 = 1_200;
@@ -13,11 +17,14 @@ pub const IMAGE_TOKEN_ESTIMATE: u64 = 1_200;
 /// Default maximum character length for a persisted compaction summary.
 pub const DEFAULT_MAX_SUMMARY_CHARS: usize = 24_000;
 
-/// Default minimum output reserve when deriving from `model.max_output_tokens`.
-pub const MIN_AUTO_RESERVE_TOKENS: u32 = 16_384;
-
-/// Default maximum output reserve when deriving from `model.max_output_tokens`.
+/// Default ceiling reserved for compaction summary output tokens.
 pub const MAX_AUTO_RESERVE_TOKENS: u32 = 20_000;
+
+/// Default safety buffer reserved for per-step tool-output deltas and token estimation drift.
+pub const DEFAULT_AUTOCOMPACT_BUFFER_TOKENS: u32 = 13_000;
+
+/// Maximum consecutive proactive auto-compaction failures before the circuit breaker trips.
+pub const MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES: u32 = 3;
 
 /// Default recent token budget kept verbatim across compaction boundaries.
 pub const DEFAULT_KEEP_RECENT_TOKENS: u64 = 20_000;
@@ -86,7 +93,8 @@ pub struct CompactionConfig {
     /// Whether auto-compaction is enabled.
     pub enabled: bool,
     /// Optional explicit output reserve tokens (e.g. `Some(33_000)`).
-    /// When `None`, derived as `model.max_output_tokens.min(20_000).max(16_384)`.
+    /// When `None`, derived as `min(model.max_output_tokens, 20_000) + 13_000`
+    /// (treating `max_output_tokens == 0` as `20_000`, i.e. `33_000` by default).
     pub compaction_reserve_tokens: Option<u32>,
     /// Target token budget of recent turns to retain verbatim after the compaction checkpoint.
     pub keep_recent_tokens: u64,
@@ -275,12 +283,19 @@ pub struct ContextUsage {
     pub compaction_threshold: Option<u64>,
 }
 
-/// Compute the effective output reserve tokens for a model and compaction config.
+/// Compute the effective reserve tokens for a model and compaction config.
+///
+/// Defaults to `min(model.max_output_tokens, MAX_AUTO_RESERVE_TOKENS) + DEFAULT_AUTOCOMPACT_BUFFER_TOKENS`
+/// (with `max_output_tokens == 0` treated as `MAX_AUTO_RESERVE_TOKENS`), matching the dual-margin
+/// budget of summary output ceiling (20k) + per-step safety buffer (13k).
 pub fn effective_reserve_tokens(model: &Model, config: &CompactionConfig) -> u32 {
     config.compaction_reserve_tokens.unwrap_or_else(|| {
-        model
-            .max_output_tokens
-            .clamp(MIN_AUTO_RESERVE_TOKENS, MAX_AUTO_RESERVE_TOKENS)
+        let summary_output = if model.max_output_tokens == 0 {
+            MAX_AUTO_RESERVE_TOKENS
+        } else {
+            model.max_output_tokens.min(MAX_AUTO_RESERVE_TOKENS)
+        };
+        summary_output.saturating_add(DEFAULT_AUTOCOMPACT_BUFFER_TOKENS)
     })
 }
 
@@ -451,6 +466,88 @@ pub struct CompactionResult {
     pub usage: Option<Usage>,
 }
 
+/// Shared circuit-breaker and loop-prevention state for proactive automatic compaction.
+#[derive(Debug, Default)]
+pub struct AutoCompactionGuard {
+    consecutive_failures: AtomicU32,
+    skip_next_pause: AtomicBool,
+}
+
+impl AutoCompactionGuard {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns `true` when proactive auto-compaction has tripped its failure circuit breaker.
+    pub fn circuit_open(&self) -> bool {
+        self.consecutive_failures.load(Ordering::Acquire) >= MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES
+    }
+
+    pub fn record_success(&self) {
+        self.consecutive_failures.store(0, Ordering::Release);
+    }
+
+    pub fn record_failure(&self) {
+        self.consecutive_failures.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub fn reset(&self) {
+        self.consecutive_failures.store(0, Ordering::Release);
+        self.skip_next_pause.store(false, Ordering::Release);
+    }
+
+    pub fn skip_next_pause(&self) {
+        self.skip_next_pause.store(true, Ordering::Release);
+    }
+
+    pub fn take_skip_next_pause(&self) -> bool {
+        self.skip_next_pause.swap(false, Ordering::AcqRel)
+    }
+}
+
+/// [`AgentMiddleware`] that requests [`TurnDecision::Pause`] before the next model step whenever
+/// the live transcript crosses the active session's auto-compaction threshold.
+pub struct MidTurnCompactionMiddleware {
+    session: Arc<Mutex<SessionManager>>,
+    guard: Arc<AutoCompactionGuard>,
+}
+
+impl MidTurnCompactionMiddleware {
+    pub fn new(session: Arc<Mutex<SessionManager>>, guard: Arc<AutoCompactionGuard>) -> Self {
+        Self { session, guard }
+    }
+}
+
+impl AgentMiddleware for MidTurnCompactionMiddleware {
+    fn finish_turn<'a>(
+        &'a self,
+        ctx: FinishTurnCtx<'a>,
+        _cancel: CancelToken,
+    ) -> BoxFuture<'a, Option<TurnDecision>> {
+        Box::pin(async move {
+            if matches!(
+                ctx.assistant_message.stop_reason,
+                StopReason::Error | StopReason::Aborted
+            ) {
+                return None;
+            }
+            if self.guard.take_skip_next_pause() || self.guard.circuit_open() {
+                return None;
+            }
+            let config = {
+                let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+                session.compaction_config().clone()
+            };
+            let est = estimate_context_tokens(&ctx.snapshot.messages);
+            if should_compact(est.total_tokens, &ctx.snapshot.model, &config) {
+                Some(TurnDecision::Pause)
+            } else {
+                None
+            }
+        })
+    }
+}
+
 /// Pluggable strategy trait allowing hosts/extensions to override compaction behavior completely.
 pub trait CompactionStrategy: Send + Sync {
     fn compact<'a>(
@@ -494,7 +591,36 @@ impl CompactionStrategy for DefaultCompactionStrategy {
             ctx.messages
                 .push(Message::User(UserMessage::text(prompt, now_ms())));
 
-            let response = complete(provider, &input.model, &ctx, input.options).await;
+            let mut response = complete(provider, &input.model, &ctx, input.options.clone()).await;
+
+            // If the transcript already exceeded the provider's hard context limit (reactive
+            // compaction recovery), progressively trim a working copy of the middle conversation
+            // while keeping the leading SystemMessage and trailing summarization prompt intact.
+            if response.stop_reason == StopReason::Error
+                && response
+                    .error_message
+                    .as_deref()
+                    .is_some_and(is_context_overflow_error)
+                && !input.options.cancel.is_cancelled()
+            {
+                let mut trimmed = ctx;
+                for pass in 0..3u8 {
+                    if !trim_transcript_for_overflow_compaction(&mut trimmed, pass) {
+                        break;
+                    }
+                    response =
+                        complete(provider, &input.model, &trimmed, input.options.clone()).await;
+                    if response.stop_reason != StopReason::Error
+                        || !response
+                            .error_message
+                            .as_deref()
+                            .is_some_and(is_context_overflow_error)
+                        || input.options.cancel.is_cancelled()
+                    {
+                        break;
+                    }
+                }
+            }
 
             match response.stop_reason {
                 StopReason::Error => {
@@ -535,4 +661,116 @@ impl CompactionStrategy for DefaultCompactionStrategy {
             })
         })
     }
+}
+
+fn truncate_middle_utf8(text: &str, max_bytes: usize) -> Option<String> {
+    const MARKER: &str = "\n...[truncated for compaction]...\n";
+    if text.len() <= max_bytes {
+        return None;
+    }
+    if max_bytes <= MARKER.len() + 8 {
+        let mut end = max_bytes.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return Some(text[..end].to_string());
+    }
+    let budget = max_bytes - MARKER.len();
+    let mut head_end = budget / 2;
+    while head_end > 0 && !text.is_char_boundary(head_end) {
+        head_end -= 1;
+    }
+    let tail_budget = budget - head_end;
+    let mut tail_start = text.len().saturating_sub(tail_budget);
+    while tail_start < text.len() && !text.is_char_boundary(tail_start) {
+        tail_start += 1;
+    }
+    let mut out = String::with_capacity(head_end + MARKER.len() + (text.len() - tail_start));
+    out.push_str(&text[..head_end]);
+    out.push_str(MARKER);
+    out.push_str(&text[tail_start..]);
+    Some(out)
+}
+
+fn trim_transcript_for_overflow_compaction(ctx: &mut TranscriptContext, pass: u8) -> bool {
+    // Expected shape: [optional System, ...middle..., trailing summarization User].
+    if ctx.messages.len() < 2 {
+        return false;
+    }
+    let has_leading_system = matches!(ctx.messages.first(), Some(Message::System(_)));
+    let middle_start = usize::from(has_leading_system);
+    let middle_end = ctx.messages.len().saturating_sub(1);
+    if middle_start >= middle_end {
+        return false;
+    }
+
+    let (tool_cap, msg_cap, drop_num, drop_den) = match pass {
+        0 => (4_000usize, 16_000usize, 1usize, 4usize),
+        1 => (1_200, 4_000, 1, 2),
+        _ => (400, 1_200, 3, 4),
+    };
+
+    let mut changed = false;
+
+    for msg in &mut ctx.messages[middle_start..middle_end] {
+        match msg {
+            Message::ToolResult(tr) => {
+                for part in &mut tr.content {
+                    if let ContentPart::Text(t) = part
+                        && let Some(shortened) = truncate_middle_utf8(&t.text, tool_cap)
+                    {
+                        t.text = shortened;
+                        changed = true;
+                    }
+                }
+            }
+            Message::User(u) => {
+                for part in &mut u.content {
+                    if let ContentPart::Text(t) = part
+                        && let Some(shortened) = truncate_middle_utf8(&t.text, msg_cap)
+                    {
+                        t.text = shortened;
+                        changed = true;
+                    }
+                }
+            }
+            Message::Assistant(a) => {
+                for block in &mut a.content {
+                    match block {
+                        AssistantBlock::Text(t) => {
+                            if let Some(shortened) = truncate_middle_utf8(&t.text, msg_cap) {
+                                t.text = shortened;
+                                changed = true;
+                            }
+                        }
+                        AssistantBlock::Thinking(th) => {
+                            if let Some(shortened) = truncate_middle_utf8(&th.thinking, tool_cap) {
+                                th.thinking = shortened;
+                                changed = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Message::System(_) => {}
+        }
+    }
+
+    let middle_len = middle_end - middle_start;
+    if middle_len > 1 {
+        let target_drop = ((middle_len * drop_num) / drop_den).max(1);
+        let mut drop_end = (middle_start + target_drop).min(middle_end - 1);
+        // Never leave orphaned ToolResult messages at the front of the kept middle slice.
+        while drop_end < middle_end - 1 && matches!(ctx.messages[drop_end], Message::ToolResult(_))
+        {
+            drop_end += 1;
+        }
+        if drop_end > middle_start {
+            ctx.messages.drain(middle_start..drop_end);
+            changed = true;
+        }
+    }
+
+    changed
 }

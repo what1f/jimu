@@ -10,26 +10,27 @@ use crate::{
 };
 use jimu_ai::{ApiKind, CancelToken, HttpTransport, Model, ThinkingLevel};
 use serde_json::Value;
+use std::sync::Arc;
 
 pub(crate) use crate::providers::{
     model_key, now_ms, parse_base_url as base_url, read_optional, save,
 };
 
 pub(crate) struct Auth {
-    store: ProviderStore,
+    store: Arc<ProviderStore>,
 }
 
 impl Auth {
     pub(crate) fn new(config: &HostConfig, parent: Option<&Auth>) -> Self {
         Self {
-            store: match parent {
+            store: Arc::new(match parent {
                 Some(auth) => auth.store.with_config(config.provider_store_config()),
                 None => ProviderStore::new(config.provider_store_config()),
-            },
+            }),
         }
     }
 
-    pub(crate) fn store(&self) -> &ProviderStore {
+    pub(crate) fn store(&self) -> &Arc<ProviderStore> {
         &self.store
     }
 

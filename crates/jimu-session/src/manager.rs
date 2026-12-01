@@ -742,8 +742,18 @@ impl SessionManager {
 
     /// Returns `true` when auto-compaction should run for `model`.
     pub fn needs_compaction(&self, model: &Model) -> bool {
+        self.needs_compaction_with_extra(model, 0)
+    }
+
+    /// Returns `true` when auto-compaction should run for `model` after accounting for
+    /// `extra_tokens` (such as an incoming user prompt not yet appended to the branch).
+    pub fn needs_compaction_with_extra(&self, model: &Model, extra_tokens: u64) -> bool {
         let est = self.estimate_tokens();
-        should_compact(est.total_tokens, model, &self.compaction_config)
+        should_compact(
+            est.total_tokens.saturating_add(extra_tokens),
+            model,
+            &self.compaction_config,
+        )
     }
 
     // ---- Compaction Lifecycle (Split Prepare/Run/Commit for Lock-Free Async Hosts) ----

@@ -15,7 +15,6 @@ jimu-ai.workspace = true
 jimu-agent.workspace = true
 jimu-session.workspace = true
 jimu-codemode.workspace = true
-jimu-js.workspace = true
 jimu-kit.workspace = true
 jimu-tools = { path = "../jimu-tools", default-features = false, features = ["fs", "patch", "search", "sleep", "web-fetch"] }
 tokio = { version = "1.54", features = ["rt-multi-thread", "sync", "time"] }

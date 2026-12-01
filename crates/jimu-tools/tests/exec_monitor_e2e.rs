@@ -574,6 +574,34 @@ mod subprocesses {
             0o700
         );
 
+        // Non-PTY exec_command must detach into a new session (`setsid`) so interactive
+        // subshells (e.g. `zsh -ic`) cannot open `/dev/tty` and grab the parent TUI's
+        // foreground process group.
+        let detach_res = call(
+            &exec,
+            json!({
+                "command": "ps -o pid=,pgid= -p $$; if (: </dev/tty) 2>/dev/null; then echo HAS_TTY; else echo NO_TTY; fi",
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(detach_res.details["status"], "exited");
+        assert_eq!(detach_res.details["exit_code"], 0);
+        let out = text(&detach_res);
+        assert!(
+            out.contains("NO_TTY"),
+            "child still had controlling tty: {out}"
+        );
+        let cols: Vec<i32> = out
+            .lines()
+            .next()
+            .unwrap_or_default()
+            .split_whitespace()
+            .filter_map(|part| part.parse::<i32>().ok())
+            .collect();
+        assert_eq!(cols.len(), 2, "unexpected ps output: {out}");
+        assert_eq!(cols[0], cols[1]);
+
         proc_mgr.shutdown().await;
         mon_mgr.shutdown().await;
     }

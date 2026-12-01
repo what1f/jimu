@@ -209,20 +209,38 @@ fn jsonl_persistence_reopen_fork_and_context_deduplication() {
 
 #[test]
 fn base64_image_exclusion_and_compaction_threshold_math() {
-    // 200k window with huge 128k max_output_tokens must clamp reserve to 20k -> threshold 180k.
+    // 200k window with huge 128k max_output_tokens reserves 20k summary + 13k buffer = 33k -> 167k.
     let huge_out_model = test_model(200_000, 128_000);
     let default_cfg = CompactionConfig::default();
     assert_eq!(
         effective_reserve_tokens(&huge_out_model, &default_cfg),
-        20_000
+        33_000
     );
-    assert_eq!(compaction_threshold(200_000, 20_000), 180_000);
-    assert!(!should_compact(179_999, &huge_out_model, &default_cfg));
-    assert!(should_compact(180_000, &huge_out_model, &default_cfg));
+    assert_eq!(compaction_threshold(200_000, 33_000), 167_000);
+    assert!(!should_compact(166_999, &huge_out_model, &default_cfg));
+    assert!(should_compact(167_000, &huge_out_model, &default_cfg));
+
+    // 1M window reserves 33k -> threshold 967k (96.7%).
+    let one_m_model = test_model(1_000_000, 128_000);
+    assert_eq!(effective_reserve_tokens(&one_m_model, &default_cfg), 33_000);
+    assert!(!should_compact(966_999, &one_m_model, &default_cfg));
+    assert!(should_compact(967_000, &one_m_model, &default_cfg));
+
+    // Explicit reserve_tokens override is honored verbatim.
+    let explicit_cfg = CompactionConfig {
+        compaction_reserve_tokens: Some(25_000),
+        ..Default::default()
+    };
+    assert_eq!(
+        effective_reserve_tokens(&huge_out_model, &explicit_cfg),
+        25_000
+    );
+    assert!(!should_compact(174_999, &huge_out_model, &explicit_cfg));
+    assert!(should_compact(175_000, &huge_out_model, &explicit_cfg));
 
     // Tiny window falls back to context_window / 2.
     let tiny_model = test_model(10_000, 16_384);
-    assert_eq!(compaction_threshold(10_000, 16_384), 5_000);
+    assert_eq!(compaction_threshold(10_000, 33_000), 5_000);
     assert!(!should_compact(4_999, &tiny_model, &default_cfg));
     assert!(should_compact(5_000, &tiny_model, &default_cfg));
 

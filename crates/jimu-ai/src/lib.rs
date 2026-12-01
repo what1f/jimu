@@ -14,9 +14,9 @@ pub use transcript::{ResolvedTranscript, render_system_message_text};
 pub use transform::{
     ERROR_TOOL_IMAGE_PLACEHOLDER, NON_VISION_TOOL_IMAGE_PLACEHOLDER,
     NON_VISION_USER_IMAGE_PLACEHOLDER, SplitErrorToolResult, clamp_max_tokens_to_context,
-    normalize_tool_call_id_anthropic, normalize_tool_call_id_openai_completions,
-    normalize_tool_call_id_openai_responses, short_hash, split_error_tool_result_images,
-    transform_messages,
+    is_context_overflow_error, normalize_tool_call_id_anthropic,
+    normalize_tool_call_id_openai_completions, normalize_tool_call_id_openai_responses, short_hash,
+    split_error_tool_result_images, transform_messages,
 };
 pub use usage::{calculate_cost, clamp_prompt_cache_key, parse_tool_call_arguments};
 

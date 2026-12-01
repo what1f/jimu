@@ -1,34 +1,35 @@
 use super::framing::JsonlWriter;
 use super::protocol::{
-    AgentSettledEvent, CompactionResponseData, ExtensionErrorEvent, RpcCommand, RpcImageInput,
-    RpcResponse, RpcStateData, StreamingBehavior,
+    AgentSettledEvent, ApprovalDecisionKind, ApprovalRequestEvent, CompactionResponseData,
+    HookErrorEvent, RpcCommand, RpcImageInput, RpcResponse, RpcStateData, StreamingBehavior,
 };
 use crate::args::{CliArgs, CliMode};
 use futures_util::StreamExt;
+use jimu::hooks::{HookPermissionOverride, HookPermissionOverrides, HookRuntime};
 use jimu::mcp::{McpHub, McpServerEntry, has_cwd_dependent_stdio};
 use jimu::providers::ProviderStore;
 use jimu::session::{
-    BuiltWorkspaceTools, HostConfig, SessionFileLock, apply_session_model_on_open,
-    build_auth_provider, build_http_transport, canonical_jsonl_path, has_existing_session_content,
-    paths_same_dir, reserved_extension_tool_names, resolve_existing_session_cwd,
-    resolve_model_metadata, set_model_atomic, validate_base_url,
+    BuiltWorkspaceTools, HostConfig, apply_session_model_on_open, build_auth_provider,
+    build_http_transport, canonical_jsonl_path, has_existing_session_content, paths_same_dir,
+    resolve_existing_session_cwd, resolve_model_metadata, set_model_atomic, validate_base_url,
 };
-use jimu_agent::{AgentEvent, AgentMessage, QueueMode};
+use jimu_agent::{
+    AgentEvent, AgentMessage, AgentMiddleware, BeforeToolCallCtx, BeforeToolCallResult, QueueMode,
+};
 use jimu_ai::{
-    ApiKind, AssistantMessageEvent, CancelToken, ContentPart, HttpTransport, ImageContent, Message,
-    Model, StopReason, StreamProvider, TextContent,
+    ApiKind, AssistantMessageEvent, BoxFuture, CancelToken, ContentPart, HttpTransport,
+    ImageContent, Message, Model, StopReason, StreamProvider, TextContent,
 };
-use jimu_js::JsExtensionRuntime;
-use jimu_kit::{KitError, KitEvent, KitSession};
+use jimu_kit::{CALL_TOOL_NAME, CODEMODE_EXEC_TOOL_NAME, KitError, KitEvent, KitSession};
 use jimu_session::{
     CompactionConfig, JsonlSessionStore, MemorySessionStore, SessionEvent, SessionStore,
 };
-use serde_json::json;
-use std::collections::{HashSet, VecDeque};
+use serde_json::{Value, json};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::Mutex as AsyncMutex;
+use tokio::sync::{Mutex as AsyncMutex, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -118,11 +119,232 @@ fn build_content_parts(message: String, images: Option<Vec<RpcImageInput>>) -> V
     parts
 }
 
-fn flush_js_errors(js_runtime: Option<&Arc<JsExtensionRuntime>>, writer: &JsonlWriter) {
-    if let Some(rt) = js_runtime {
-        for err in rt.take_errors() {
-            writer.send_json(&ExtensionErrorEvent::new(err.to_string()));
+fn flush_hook_errors(hook_runtime: &Arc<HookRuntime>, writer: &JsonlWriter) {
+    for err in hook_runtime.take_errors() {
+        writer.send_json(&HookErrorEvent::new(err));
+    }
+}
+
+#[derive(Debug, Clone)]
+struct PendingApprovalResolution {
+    decision: ApprovalDecisionKind,
+    reason: Option<String>,
+    updated_input: Option<Value>,
+}
+
+struct RpcApprovalController {
+    enabled: AtomicBool,
+    permission_mode: Mutex<String>,
+    pending: Mutex<HashMap<String, oneshot::Sender<PendingApprovalResolution>>>,
+    writer: JsonlWriter,
+}
+
+impl RpcApprovalController {
+    fn new(initial_mode: String, writer: JsonlWriter) -> Self {
+        Self {
+            enabled: AtomicBool::new(false),
+            permission_mode: Mutex::new(initial_mode),
+            pending: Mutex::new(HashMap::new()),
+            writer,
         }
+    }
+
+    fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    fn set_enabled(&self, enabled: bool) {
+        self.enabled.store(enabled, Ordering::Release);
+    }
+
+    fn permission_mode(&self) -> String {
+        self.permission_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+    }
+
+    fn set_permission_mode(&self, mode: &str) -> Result<(), String> {
+        if !matches!(mode, "default" | "acceptEdits" | "bypassPermissions") {
+            return Err(format!(
+                "unsupported permission mode `{mode}` (expected default, acceptEdits, or bypassPermissions)"
+            ));
+        }
+        *self
+            .permission_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = mode.to_owned();
+        Ok(())
+    }
+
+    fn resolve(
+        &self,
+        request_id: &str,
+        decision: ApprovalDecisionKind,
+        reason: Option<String>,
+        updated_input: Option<Value>,
+    ) -> Result<(), String> {
+        let tx = self
+            .pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(request_id)
+            .ok_or_else(|| {
+                format!("unknown or already resolved approval request `{request_id}`")
+            })?;
+        let _ = tx.send(PendingApprovalResolution {
+            decision,
+            reason,
+            updated_input,
+        });
+        Ok(())
+    }
+
+    async fn request(
+        &self,
+        event: ApprovalRequestEvent,
+        cancel: CancelToken,
+    ) -> Result<PendingApprovalResolution, String> {
+        let request_id = event.request_id.clone();
+        let (tx, rx) = oneshot::channel();
+        self.pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(request_id.clone(), tx);
+        self.writer.send_json(&event);
+
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                self.pending.lock().unwrap_or_else(|e| e.into_inner()).remove(&request_id);
+                Err("Approval cancelled".to_owned())
+            }
+            res = rx => {
+                match res {
+                    Ok(decision) => Ok(decision),
+                    Err(_) => Err("Approval request closed without response".to_owned()),
+                }
+            }
+        }
+    }
+}
+
+fn rpc_tool_requires_approval(
+    mode: &str,
+    tool_name: &str,
+    enabled_builtins: &HashSet<String>,
+) -> bool {
+    if mode == "bypassPermissions" {
+        return false;
+    }
+    let is_builtin = enabled_builtins.contains(tool_name);
+    if is_builtin
+        && matches!(
+            tool_name,
+            "read" | "find" | "grep" | "sleep" | "web_fetch" | "exec"
+        )
+    {
+        return false;
+    }
+    if matches!(tool_name, "tool_search" | "call_tool") {
+        return false;
+    }
+    if mode == "acceptEdits" && is_builtin && matches!(tool_name, "write" | "edit" | "apply_patch")
+    {
+        return false;
+    }
+    true
+}
+
+struct RpcApprovalMiddleware {
+    controller: Arc<RpcApprovalController>,
+    enabled_builtins: Arc<HashSet<String>>,
+    hook_overrides: HookPermissionOverrides,
+}
+
+impl AgentMiddleware for RpcApprovalMiddleware {
+    fn approve_server_tool<'a>(
+        &'a self,
+        request: &'a jimu_ai::ServerToolApproval,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Option<bool>> {
+        Box::pin(async move {
+            if !self.controller.is_enabled() {
+                return Some(false);
+            }
+            let request_id = format!("apr_{}", Uuid::now_v7());
+            let input = serde_json::from_str::<Value>(&request.arguments)
+                .unwrap_or_else(|_| Value::String(request.arguments.clone()));
+            let event = ApprovalRequestEvent::server_tool(
+                request_id,
+                request.name.clone(),
+                request.server_label.clone(),
+                input,
+            );
+            match self.controller.request(event, cancel).await {
+                Ok(res) => Some(res.decision == ApprovalDecisionKind::Allow),
+                Err(_) => Some(false),
+            }
+        })
+    }
+
+    fn before_tool_call<'a>(
+        &'a self,
+        ctx: BeforeToolCallCtx<'a>,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Option<BeforeToolCallResult>> {
+        Box::pin(async move {
+            let hook_override = self.hook_overrides.take(&ctx.tool_call.id);
+            if !self.controller.is_enabled() {
+                return None;
+            }
+            let needs_approval = match hook_override {
+                Some(HookPermissionOverride::Allow) => false,
+                Some(HookPermissionOverride::Ask) => true,
+                None => {
+                    let mode = self.controller.permission_mode();
+                    rpc_tool_requires_approval(&mode, &ctx.tool_call.name, &self.enabled_builtins)
+                }
+            };
+            if !needs_approval {
+                return None;
+            }
+
+            let request_id = format!("apr_{}", Uuid::now_v7());
+            let event = ApprovalRequestEvent::tool(
+                request_id,
+                ctx.tool_call.name.clone(),
+                ctx.tool_call.id.clone(),
+                ctx.args.clone(),
+            );
+            match self.controller.request(event, cancel).await {
+                Ok(res) => match res.decision {
+                    ApprovalDecisionKind::Allow => {
+                        res.updated_input.map(|args| BeforeToolCallResult {
+                            block: false,
+                            reason: None,
+                            terminate: false,
+                            args_override: Some(args),
+                        })
+                    }
+                    ApprovalDecisionKind::Deny => Some(BeforeToolCallResult {
+                        block: true,
+                        reason: Some(
+                            res.reason
+                                .unwrap_or_else(|| "Denied by RPC host approval".to_owned()),
+                        ),
+                        terminate: false,
+                        args_override: None,
+                    }),
+                },
+                Err(reason) => Some(BeforeToolCallResult {
+                    block: true,
+                    reason: Some(reason),
+                    terminate: false,
+                    args_override: None,
+                }),
+            }
+        })
     }
 }
 
@@ -142,7 +364,6 @@ struct SessionRuntimeState {
     built_tools: Arc<BuiltWorkspaceTools>,
     mcp_hub: Arc<McpHub>,
     session_file: Option<PathBuf>,
-    _file_lock: Option<SessionFileLock>,
     cwd: PathBuf,
 }
 
@@ -151,17 +372,14 @@ struct RpcWorkspace {
     transport: Arc<dyn HttpTransport>,
     provider_store: Arc<ProviderStore>,
     provider: Arc<dyn StreamProvider>,
-    js_runtime: Option<Arc<JsExtensionRuntime>>,
+    hook_runtime: Arc<HookRuntime>,
     mcp_entries: Vec<McpServerEntry>,
 }
 
 impl RpcWorkspace {
-    async fn open(host: HostConfig, startup_cancel: CancelToken) -> Result<Self, String> {
-        let transport = build_http_transport(host.transport_override.clone(), &host.env)?;
+    fn open(host: HostConfig) -> Result<Self, String> {
+        let transport = build_http_transport(host.transport_override.clone(), &host.env);
         let provider_store = Arc::new(ProviderStore::new(host.provider_store_config()));
-        provider_store
-            .refresh_catalog(&*transport, startup_cancel.clone())
-            .await;
         for warning in provider_store.warnings() {
             eprintln!("warning: {warning}");
         }
@@ -175,30 +393,50 @@ impl RpcWorkspace {
         );
 
         let mcp_entries = host.resolve_mcp_entries(&[])?;
-        let (_, loaded_extensions) = host.load_extensions()?;
-        let js_runtime = loaded_extensions.map(|ext| ext.runtime);
+        let hook_runtime = Arc::new(HookRuntime::new(
+            host.hooks.clone(),
+            host.cwd.clone(),
+            host.env.clone(),
+            Arc::clone(&transport),
+        ));
 
         Ok(Self {
             host,
             transport,
             provider_store,
             provider,
-            js_runtime,
+            hook_runtime,
             mcp_entries,
         })
     }
-    fn extension_names(&self) -> Vec<String> {
-        self.js_runtime
-            .as_ref()
-            .map(|rt| rt.tools().iter().map(|t| t.definition().name).collect())
-            .unwrap_or_default()
+    // Only a prompt with no local or restored model needs discovery. If another
+    // operation (e.g. get_available_models) populated the cache, use that first.
+    async fn resolve_missing_model(
+        &self,
+        session: &KitSession,
+        cancel: CancelToken,
+    ) -> Result<(), String> {
+        if session.model().id.is_empty() {
+            let mut model = self.provider_store.startup_model();
+            if model.is_none() {
+                self.provider_store
+                    .refresh_catalog(&*self.transport, cancel)
+                    .await;
+                model = self.provider_store.startup_model();
+            }
+            if let Some(model) = model {
+                set_model_atomic(session, model)?;
+            }
+        }
+        Ok(())
     }
 }
 
 pub struct RpcRuntime {
     launch_cwd: PathBuf,
     workspace: RpcWorkspace,
-    extension_tool_names: Mutex<Vec<String>>,
+    command_tool_names: Mutex<Vec<String>>,
+    approval: Arc<RpcApprovalController>,
     no_session: bool,
     compaction_config: Mutex<CompactionConfig>,
     state: Mutex<SessionRuntimeState>,
@@ -216,40 +454,24 @@ impl RpcRuntime {
         writer: JsonlWriter,
         startup_cancel: CancelToken,
     ) -> Result<Self, String> {
-        let (store, session_file, file_lock, session_cwd): (
-            Arc<dyn SessionStore>,
-            Option<PathBuf>,
-            Option<SessionFileLock>,
-            PathBuf,
-        ) = if args.no_session {
-            (
-                Arc::new(MemorySessionStore::new()),
-                None,
-                None,
-                host.cwd.clone(),
-            )
-        } else if let Some(path) = &args.session {
-            let resolved_path = canonical_jsonl_path(path);
-            let lock = SessionFileLock::try_acquire(&resolved_path)?;
-            let resolved_cwd = resolve_existing_session_cwd(&resolved_path, &host.cwd)?;
-            (
-                Arc::new(JsonlSessionStore::new(resolved_path.clone())),
-                Some(resolved_path),
-                Some(lock),
-                resolved_cwd,
-            )
-        } else {
-            (
-                Arc::new(MemorySessionStore::new()),
-                None,
-                None,
-                host.cwd.clone(),
-            )
-        };
+        let (store, session_file, session_cwd): (Arc<dyn SessionStore>, Option<PathBuf>, PathBuf) =
+            if args.no_session {
+                (Arc::new(MemorySessionStore::new()), None, host.cwd.clone())
+            } else if let Some(path) = &args.session {
+                let resolved_path = canonical_jsonl_path(path);
+                let resolved_cwd = resolve_existing_session_cwd(&resolved_path, &host.cwd)?;
+                (
+                    Arc::new(JsonlSessionStore::new(resolved_path.clone())),
+                    Some(resolved_path),
+                    resolved_cwd,
+                )
+            } else {
+                (Arc::new(MemorySessionStore::new()), None, host.cwd.clone())
+            };
 
         let launch_cwd = host.cwd.clone();
         let host = host.for_workspace(&session_cwd);
-        let workspace = RpcWorkspace::open(host, startup_cancel.clone()).await?;
+        let workspace = RpcWorkspace::open(host)?;
         let host = &workspace.host;
         let (mcp_hub, mcp_warnings) = McpHub::connect(
             workspace.mcp_entries.clone(),
@@ -275,14 +497,19 @@ impl RpcRuntime {
             compaction.compaction_reserve_tokens = Some(reserve);
         }
 
+        let approval = Arc::new(RpcApprovalController::new(
+            host.initial_mode.clone(),
+            writer.clone(),
+        ));
         let explicit_model_override = host.provider.is_some() || host.explicit_model.is_some();
-        let (session, built_tools) = match build_kit_session(
+        let (session, built_tools, command_tool_names) = match build_kit_session(
             host,
             &session_cwd,
             &workspace.transport,
             &workspace.provider_store,
             Arc::clone(&workspace.provider),
-            workspace.js_runtime.as_ref(),
+            &workspace.hook_runtime,
+            &approval,
             &mcp_hub,
             store,
             compaction.clone(),
@@ -296,7 +523,7 @@ impl RpcRuntime {
             QueueMode::OneAtATime,
             QueueMode::OneAtATime,
             None,
-            startup_cancel,
+            startup_cancel.clone(),
         )
         .await
         {
@@ -307,8 +534,19 @@ impl RpcRuntime {
             }
         };
 
+        if matches!(args.mode, CliMode::Text | CliMode::Json)
+            && let Err(error) = workspace
+                .resolve_missing_model(&session, startup_cancel)
+                .await
+        {
+            built_tools.shutdown().await;
+            mcp_hub.shutdown().await;
+            return Err(error);
+        }
+
         Ok(Self {
-            extension_tool_names: Mutex::new(workspace.extension_names()),
+            command_tool_names: Mutex::new(command_tool_names),
+            approval,
             launch_cwd,
             workspace,
             no_session: args.no_session,
@@ -318,7 +556,6 @@ impl RpcRuntime {
                 built_tools: Arc::new(built_tools),
                 mcp_hub,
                 session_file,
-                _file_lock: file_lock,
                 cwd: session_cwd,
             }),
             queued_steering: Arc::new(Mutex::new(VecDeque::new())),
@@ -667,16 +904,43 @@ impl RpcRuntime {
                     Some(json!({ "text": text })),
                 ));
             }
-            RpcCommand::ReloadExtensions => {
+            RpcCommand::SetPermissionMode { mode } => {
+                let res = self
+                    .approval
+                    .set_permission_mode(&mode)
+                    .map(|()| json!({ "permission_mode": mode }));
+                self.send_result(id, command_name, res);
+            }
+            RpcCommand::SetApprovalEnabled { enabled } => {
+                self.approval.set_enabled(enabled);
+                self.writer.send_json(&RpcResponse::ok(
+                    id,
+                    command_name,
+                    Some(json!({ "approval_enabled": enabled })),
+                ));
+            }
+            RpcCommand::ApprovalResponse {
+                request_id,
+                decision,
+                reason,
+                updated_input,
+            } => {
+                let res = self
+                    .approval
+                    .resolve(&request_id, decision, reason, updated_input)
+                    .map(|()| json!({ "request_id": request_id }));
+                self.send_result(id, command_name, res);
+            }
+            RpcCommand::Reload => {
                 if self.is_busy().await {
                     self.writer.send_json(&RpcResponse::error(
                         id,
                         command_name,
-                        "Cannot reload extensions while session is busy",
+                        "Cannot reload while session is busy",
                     ));
                     return;
                 }
-                let res = self.handle_reload_extensions();
+                let res = self.handle_reload();
                 self.send_result(id, command_name, res);
             }
         }
@@ -769,6 +1033,15 @@ impl RpcRuntime {
         }
 
         let session = self.current_session();
+        if let Err(error) = self
+            .workspace
+            .resolve_missing_model(&session, CancelToken::new())
+            .await
+        {
+            self.writer
+                .send_json(&RpcResponse::error(id, "prompt", error));
+            return;
+        }
         if let Some(bg_prompt) = session.drain_background_prompt() {
             session.append_meta(bg_prompt);
         }
@@ -792,7 +1065,7 @@ impl RpcRuntime {
 
         let running = Arc::new(AtomicBool::new(true));
         let aborted = Arc::new(AtomicBool::new(false));
-        let task_js = self.workspace.js_runtime.clone();
+        let task_hooks = Arc::clone(&self.workspace.hook_runtime);
         let task_steering = Arc::clone(&self.queued_steering);
         let task_follow_up = Arc::clone(&self.queued_follow_up);
         let task_running = Arc::clone(&running);
@@ -843,7 +1116,7 @@ impl RpcRuntime {
                             _ => {}
                         }
                         task_writer.send_json(&agent_ev);
-                        flush_js_errors(task_js.as_ref(), &task_writer);
+                        flush_hook_errors(&task_hooks, &task_writer);
                     }
                     KitEvent::Error(err) => {
                         if stream_error.is_none() {
@@ -1074,46 +1347,69 @@ impl RpcRuntime {
         serde_json::to_value(resolved).map_err(|e| e.to_string())
     }
 
-    fn handle_reload_extensions(&self) -> Result<serde_json::Value, String> {
-        let Some(rt) = &self.workspace.js_runtime else {
-            return Ok(json!({ "extensions": Vec::<String>::new() }));
-        };
+    fn handle_reload(&mut self) -> Result<serde_json::Value, String> {
         let session = self.current_session();
+        let cwd = self
+            .state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .cwd
+            .clone();
         let old_names: Vec<String> = self
-            .extension_tool_names
+            .command_tool_names
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let old_name_set: HashSet<&str> = old_names.iter().map(String::as_str).collect();
 
-        let mut non_extension_names: HashSet<String> = session
+        let mut existing_names: HashSet<String> = session
             .resident_tool_definitions()
             .into_iter()
             .map(|def| def.name)
             .collect();
         for def in session.deferred_tools() {
             if !old_name_set.contains(def.name.as_str()) {
-                non_extension_names.insert(def.name);
+                existing_names.insert(def.name);
             }
         }
-        let forbidden = reserved_extension_tool_names(&non_extension_names);
-        rt.reload_excluding(forbidden).map_err(|e| e.to_string())?;
 
-        let new_tools = rt.tools();
+        let mut next_host = self.workspace.host.clone();
+        next_host.resolve();
+        let new_tools = next_host.build_command_tools(&cwd, &existing_names)?;
         let old_refs: Vec<&str> = old_names.iter().map(String::as_str).collect();
         if !old_refs.is_empty() {
             session.remove_tools(&old_refs).map_err(|e| e.to_string())?;
         }
-        let next_names: Vec<String> = new_tools.iter().map(|t| t.definition().name).collect();
-        if !new_tools.is_empty() {
-            session.upsert_tools(new_tools).map_err(|e| e.to_string())?;
-        }
-        *self
-            .extension_tool_names
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = next_names;
 
-        Ok(json!({ "extensions": rt.loaded_extensions() }))
+        let has_gateway = session
+            .resident_tool_definitions()
+            .into_iter()
+            .any(|def| def.name == CALL_TOOL_NAME || def.name == CODEMODE_EXEC_TOOL_NAME);
+        let next_names = if new_tools.is_empty() {
+            Vec::new()
+        } else if has_gateway {
+            let names: Vec<String> = new_tools.iter().map(|t| t.definition().name).collect();
+            session.upsert_tools(new_tools).map_err(|e| e.to_string())?;
+            names
+        } else {
+            Vec::new()
+        };
+
+        self.workspace
+            .hook_runtime
+            .replace_config(next_host.hooks.clone(), next_host.env.clone());
+        let hook_count = self.workspace.hook_runtime.handler_count();
+        self.workspace.host = next_host;
+        *self
+            .command_tool_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = next_names.clone();
+        let _ = session.reload_skills();
+
+        Ok(json!({
+            "command_tools": next_names,
+            "hook_count": hook_count,
+        }))
     }
 
     async fn handle_manual_compact(&self, id: Option<String>, custom_instructions: Option<String>) {
@@ -1226,17 +1522,6 @@ impl RpcRuntime {
                 (Arc::new(MemorySessionStore::new()), None)
             };
 
-        let same_as_current = match (&new_file, &current_file) {
-            (Some(a), Some(b)) => same_file_path(a, b),
-            _ => false,
-        };
-        let next_lock = match (&new_file, same_as_current) {
-            (Some(path), false) => Some(SessionFileLock::try_acquire(path)?),
-            _ => None,
-        };
-
-        // Inspect target file content and cwd only after acquiring the exclusive session file lock
-        // so another process cannot finish writing between inspection and lock acquisition.
         let has_existing = match &new_file {
             Some(path) => has_existing_session_content(path)?,
             None => false,
@@ -1249,13 +1534,9 @@ impl RpcRuntime {
         let changed_project =
             jimu::core::trust::project_root(&next_cwd) != self.workspace.host.project_root;
         let replacement = if changed_project {
-            Some(
-                RpcWorkspace::open(
-                    self.workspace.host.for_workspace(&next_cwd),
-                    CancelToken::new(),
-                )
-                .await?,
-            )
+            Some(RpcWorkspace::open(
+                self.workspace.host.for_workspace(&next_cwd),
+            )?)
         } else {
             None
         };
@@ -1297,13 +1578,14 @@ impl RpcRuntime {
         } else {
             (current_model, current_thinking, current_fast)
         };
-        let (next_session, next_tools) = match build_kit_session(
+        let (next_session, next_tools, next_command_tools) = match build_kit_session(
             &workspace.host,
             &next_cwd,
             &workspace.transport,
             &workspace.provider_store,
             Arc::clone(&workspace.provider),
-            workspace.js_runtime.as_ref(),
+            &workspace.hook_runtime,
+            &self.approval,
             &target_hub,
             store,
             compaction.clone(),
@@ -1330,11 +1612,11 @@ impl RpcRuntime {
             }
         };
 
+        *self
+            .command_tool_names
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = next_command_tools;
         if let Some(workspace) = replacement {
-            *self
-                .extension_tool_names
-                .get_mut()
-                .unwrap_or_else(|e| e.into_inner()) = workspace.extension_names();
             *self
                 .compaction_config
                 .get_mut()
@@ -1346,9 +1628,6 @@ impl RpcRuntime {
             guard.session = Arc::clone(&next_session);
             guard.session_file = new_file.clone();
             guard.cwd = next_cwd;
-            if !same_as_current {
-                guard._file_lock = next_lock;
-            }
             let prev_hub = if replaced_hub {
                 Some(std::mem::replace(&mut guard.mcp_hub, target_hub))
             } else {
@@ -1429,12 +1708,12 @@ impl RpcRuntime {
             .into_iter()
             .map(|t| t.name)
             .collect();
-        let extensions = self
-            .workspace
-            .js_runtime
-            .as_ref()
-            .map(|rt| rt.loaded_extensions())
-            .unwrap_or_default();
+        let command_tools = self
+            .command_tool_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let hook_count = self.workspace.hook_runtime.handler_count();
 
         RpcStateData {
             model: session.model(),
@@ -1451,8 +1730,11 @@ impl RpcRuntime {
             auto_compaction_enabled: session.compaction_config().enabled,
             message_count: session.messages().len(),
             pending_message_count,
+            permission_mode: self.approval.permission_mode(),
+            approval_enabled: self.approval.is_enabled(),
             tools,
-            extensions,
+            command_tools,
+            hook_count,
         }
     }
 
@@ -1535,7 +1817,7 @@ impl RpcRuntime {
                     match mode {
                         CliMode::Json => {
                             self.writer.send_json(&agent_ev);
-                            flush_js_errors(self.workspace.js_runtime.as_ref(), &self.writer);
+                            flush_hook_errors(&self.workspace.hook_runtime, &self.writer);
                         }
                         CliMode::Text => {
                             if let AgentEvent::MessageUpdate {
@@ -1550,10 +1832,8 @@ impl RpcRuntime {
                                 let _ = stdout.flush();
                                 printed_any_text = true;
                             }
-                            if let Some(rt) = &self.workspace.js_runtime {
-                                for err in rt.take_errors() {
-                                    eprintln!("[jimu] extension error: {err}");
-                                }
+                            for err in self.workspace.hook_runtime.take_errors() {
+                                eprintln!("[jimu] hook error: {err}");
                             }
                         }
                         CliMode::Rpc | CliMode::Acp | CliMode::Tui => {}
@@ -1598,10 +1878,6 @@ impl RpcRuntime {
     }
 }
 
-fn same_file_path(a: &std::path::Path, b: &std::path::Path) -> bool {
-    canonical_jsonl_path(a) == canonical_jsonl_path(b)
-}
-
 #[allow(clippy::too_many_arguments)]
 async fn build_kit_session(
     host: &HostConfig,
@@ -1609,7 +1885,8 @@ async fn build_kit_session(
     transport: &Arc<dyn HttpTransport>,
     provider_store: &ProviderStore,
     provider: Arc<dyn StreamProvider>,
-    js_runtime: Option<&Arc<JsExtensionRuntime>>,
+    hook_runtime: &Arc<HookRuntime>,
+    approval: &Arc<RpcApprovalController>,
     mcp_hub: &McpHub,
     store: Arc<dyn SessionStore>,
     compaction: CompactionConfig,
@@ -1624,7 +1901,7 @@ async fn build_kit_session(
     follow_up_mode: QueueMode,
     parent_session: Option<String>,
     cancel: CancelToken,
-) -> Result<(Arc<KitSession>, BuiltWorkspaceTools), String> {
+) -> Result<(Arc<KitSession>, BuiltWorkspaceTools, Vec<String>), String> {
     let requested_model = fallback_model.clone();
     let mut cfg = host.session_options(fallback_model);
     cfg.store = Some(store);
@@ -1634,26 +1911,45 @@ async fn build_kit_session(
     cfg.compaction = compaction;
     cfg.steering_mode = steering_mode;
     cfg.follow_up_mode = follow_up_mode;
-    let extensions = js_runtime.map(|rt| jimu::session::LoadedExtensions {
-        runtime: rt.clone(),
-        tools: rt.tools(),
-    });
+    let enabled_builtins = Arc::new(
+        jimu::tools::ALL_BUILTIN_TOOL_NAMES
+            .iter()
+            .filter(|name| host.tools.is_enabled(name))
+            .map(|s| (*s).to_owned())
+            .collect(),
+    );
+    cfg.middlewares.push(Arc::new(RpcApprovalMiddleware {
+        controller: Arc::clone(approval),
+        enabled_builtins,
+        hook_overrides: hook_runtime.permission_overrides(),
+    }));
     let opened = host.open_session(
         provider,
         cfg,
         jimu::session::SessionResources {
             cwd,
             transport,
-            extensions: extensions.as_ref(),
+            hook_runtime: Some(Arc::clone(hook_runtime)),
             has_mcp: !mcp_hub.is_empty(),
             additional_directories: &[],
             wrap_tool: None,
             web_fetch: None,
-            extension_middleware: None,
         },
     )?;
     let session = Arc::new(opened.session);
     let built_tools = opened.built_tools;
+    let command_tool_names = opened.command_tool_names;
+    {
+        let weak = Arc::downgrade(&session);
+        hook_runtime.bind_session(
+            session.session_id(),
+            Arc::new(move |reason| {
+                if let Some(s) = weak.upgrade() {
+                    s.follow_up_meta(format!("stop_hook_{}", Uuid::now_v7()), reason);
+                }
+            }),
+        );
+    }
 
     if let Err(err) = apply_session_model_on_open(
         &session,
@@ -1682,5 +1978,5 @@ async fn build_kit_session(
         }
     }
 
-    Ok((session, built_tools))
+    Ok((session, built_tools, command_tool_names))
 }

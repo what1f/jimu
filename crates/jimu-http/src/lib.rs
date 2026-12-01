@@ -7,12 +7,13 @@ use jimu_ai::{
     HttpTransport, TransportError,
 };
 use reqwest::header::{HeaderName, HeaderValue};
+use std::error::Error;
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 use std::task::{Context, Poll};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 const MAX_ERROR_BODY_BYTES: usize = 64 * 1024;
 const TRUNCATED_SUFFIX: &str = "...[truncated]";
@@ -191,11 +192,57 @@ fn build_client(
         .or_else(|_| configured()?.tls_built_in_native_certs(false).build())
 }
 
+fn model_trace_active() -> bool {
+    tracing::Span::current().metadata().is_some_and(|meta| {
+        meta.target() == "jimu::model_network" && meta.name() == "model_request"
+    })
+}
+
+fn trace_http_error(stage: &'static str, start: Instant, err: &reqwest::Error) {
+    // Error Display/Debug can include URLs or upstream data. Only inspect typed causes.
+    let mut source = err.source();
+    let mut io = None;
+    while let Some(cause) = source {
+        if let Some(cause) = cause.downcast_ref::<std::io::Error>() {
+            io = Some(cause);
+        }
+        source = cause.source();
+    }
+    tracing::info!(target: "jimu::model_network", stage, elapsed_ms = start.elapsed().as_millis() as u64,
+        connect = err.is_connect(), timeout = err.is_timeout(), body = err.is_body(),
+        io_kind = ?io.map(std::io::Error::kind), os_error = ?io.and_then(std::io::Error::raw_os_error));
+}
+
+fn upstream_request_id(headers: &reqwest::header::HeaderMap) -> Option<&str> {
+    ["x-request-id", "openai-request-id", "cf-ray"]
+        .into_iter()
+        .find_map(|name| {
+            let value = headers.get(name)?.to_str().ok()?;
+            (!value.is_empty()
+                && value.len() <= 128
+                && value
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b':')))
+            .then_some(value)
+        })
+}
+
+fn trace_first_chunk(start: &mut Option<Instant>, bytes: &Bytes, error_body: bool) {
+    if !bytes.is_empty()
+        && let Some(start) = start.take()
+    {
+        tracing::info!(target: "jimu::model_network", stage = "http_first_chunk",
+            elapsed_ms = start.elapsed().as_millis() as u64, bytes = bytes.len(), error_body);
+    }
+}
+
 struct CancellableByteStream {
     inner: Pin<Box<dyn Stream<Item = Result<Bytes, reqwest::Error>> + Send>>,
     cancel: CancelToken,
     cancel_fut: Pin<Box<CancelledFuture>>,
     terminated: bool,
+    trace_start: Option<Instant>,
+    first_chunk: Option<Instant>,
 }
 
 impl Stream for CancellableByteStream {
@@ -212,9 +259,15 @@ impl Stream for CancellableByteStream {
 
         let this = self.as_mut().get_mut();
         match this.inner.as_mut().poll_next(cx) {
-            Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(bytes))),
+            Poll::Ready(Some(Ok(bytes))) => {
+                trace_first_chunk(&mut this.first_chunk, &bytes, false);
+                Poll::Ready(Some(Ok(bytes)))
+            }
             Poll::Ready(Some(Err(err))) => {
                 this.terminated = true;
+                if let Some(start) = this.trace_start {
+                    trace_http_error("http_body_error", start, &err);
+                }
                 let mapped = if err.is_timeout() {
                     TransportError::Timeout
                 } else {
@@ -306,10 +359,18 @@ impl HttpTransport for ReqwestTransport {
                 builder = builder.body(request.body);
             }
 
+            let trace_start = model_trace_active().then(Instant::now);
+            if trace_start.is_some() {
+                tracing::info!(target: "jimu::model_network", stage = "http_request_start",
+                    request_timeout_ms = ?request.timeout_ms);
+            }
             let response = tokio::select! {
                 biased;
                 () = cancel.cancelled() => return Err(TransportError::Aborted),
                 res = builder.send() => res.map_err(|err| {
+                    if let Some(start) = trace_start {
+                        trace_http_error("http_send_error", start, &err);
+                    }
                     if err.is_timeout() {
                         TransportError::Timeout
                     } else {
@@ -319,6 +380,12 @@ impl HttpTransport for ReqwestTransport {
             };
 
             let status = response.status().as_u16();
+            if let Some(start) = trace_start {
+                tracing::info!(target: "jimu::model_network", stage = "http_headers", status,
+                    elapsed_ms = start.elapsed().as_millis() as u64,
+                    upstream_id = ?upstream_request_id(response.headers()));
+            }
+            let mut first_chunk = trace_start;
             let headers: Vec<(String, String)> = response
                 .headers()
                 .iter()
@@ -338,6 +405,7 @@ impl HttpTransport for ReqwestTransport {
                     };
                     match next {
                         Ok(Some(chunk)) => {
+                            trace_first_chunk(&mut first_chunk, &chunk, true);
                             let remaining = MAX_ERROR_BODY_BYTES.saturating_sub(buf.len());
                             if chunk.len() > remaining {
                                 buf.extend_from_slice(&chunk[..remaining]);
@@ -346,7 +414,13 @@ impl HttpTransport for ReqwestTransport {
                             }
                             buf.extend_from_slice(&chunk);
                         }
-                        Ok(None) | Err(_) => break,
+                        Ok(None) => break,
+                        Err(err) => {
+                            if let Some(start) = trace_start {
+                                trace_http_error("http_error_body_read_error", start, &err);
+                            }
+                            break;
+                        }
                     }
                 }
                 let mut body = decode_capped_utf8(&buf);
@@ -366,6 +440,8 @@ impl HttpTransport for ReqwestTransport {
                 cancel,
                 cancel_fut,
                 terminated: false,
+                trace_start,
+                first_chunk,
             });
 
             Ok(HttpStreamResponse {

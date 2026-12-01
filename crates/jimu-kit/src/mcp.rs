@@ -585,6 +585,26 @@ mod stdio {
     const MAX_STDIO_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
     #[cfg(unix)]
+    fn detach_from_tty() -> std::io::Result<()> {
+        unsafe extern "C" {
+            fn setsid() -> i32;
+            fn setpgid(pid: i32, pgid: i32) -> i32;
+        }
+        // SAFETY: `setsid` and `setpgid` are async-signal-safe POSIX syscalls.
+        if unsafe { setsid() } != -1 {
+            return Ok(());
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() != std::io::ErrorKind::PermissionDenied {
+            return Err(err);
+        }
+        if unsafe { setpgid(0, 0) } == -1 {
+            return Err(std::io::Error::last_os_error());
+        }
+        Ok(())
+    }
+
+    #[cfg(unix)]
     fn kill_process_group(pid: u32) {
         if pid == 0 || pid > i32::MAX as u32 {
             return;
@@ -825,7 +845,12 @@ mod stdio {
                 cmd.current_dir(cwd);
             }
             #[cfg(unix)]
-            cmd.process_group(0);
+            // SAFETY: `detach_from_tty` calls only async-signal-safe POSIX functions
+            // (`setsid` / `setpgid`), detaching the MCP server from any controlling TTY
+            // while still isolating it in its own process group for teardown.
+            unsafe {
+                cmd.pre_exec(detach_from_tty);
+            }
             #[cfg(windows)]
             cmd.creation_flags(CREATE_NO_WINDOW);
 

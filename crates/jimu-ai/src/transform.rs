@@ -12,6 +12,58 @@ const CONTEXT_SAFETY_RATIO_PCT: u64 = 15;
 const MIN_OUTPUT_WITH_RATIO_MARGIN: u64 = 32_768;
 const IMAGE_INPUT_TOKEN_ESTIMATE: u64 = 1_200;
 
+/// Return `true` when an upstream provider error message indicates the request exceeded the
+/// model's context window / input token limit (excluding rate-limit / TPM / quota errors).
+pub fn is_context_overflow_error(message: &str) -> bool {
+    let lower = message.to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    // Exclude rate-limit / tokens-per-minute / quota errors that also mention "tokens" or "limit".
+    const NON_OVERFLOW_MARKERS: &[&str] = &[
+        "rate limit",
+        "rate_limit",
+        "too many requests",
+        "tokens per minute",
+        "tokens per min",
+        "requests per minute",
+        "tpm",
+        "quota",
+        "billing",
+        "status 429",
+        "http 429",
+        "429 ",
+    ];
+    if NON_OVERFLOW_MARKERS.iter().any(|m| lower.contains(m)) {
+        return false;
+    }
+
+    const OVERFLOW_MARKERS: &[&str] = &[
+        "context_length_exceeded",
+        "context_window_exceeded",
+        "context window",
+        "maximum context length",
+        "exceeds the context",
+        "exceed context limit",
+        "prompt is too long",
+        "prompt too long",
+        "input is too long",
+        "input too long",
+        "too many tokens",
+        "token count exceeds",
+        "exceeds the maximum number of tokens",
+        "input token count",
+        "input tokens exceed",
+        "maximum token limit",
+        "payload too large",
+        "request too large",
+        "request entity too large",
+        "http 413",
+        "status 413",
+    ];
+    OVERFLOW_MARKERS.iter().any(|m| lower.contains(m))
+}
+
 /// Clamp `max_tokens` into the remaining context window while leaving a safety margin for
 /// upstream tokenizer variance (matching Pi's `clampMaxTokensToContext`).
 pub fn clamp_max_tokens_to_context(

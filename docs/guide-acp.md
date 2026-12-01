@@ -13,6 +13,8 @@ cargo build --release -p jimu --no-default-features
 # 产物位于 ./target/release/jimu
 ```
 
+Responses / Codex Responses 的请求阶段可在 `$JIMU_HOME/model-network.log` 排查（默认 `~/.jimu/model-network.log`）。以启动环境 `JIMU_MODEL_TRACE=0` 关闭；文件诊断不进入 ACP stdout。
+
 ### 认证方式（任选其一）
 
 1. **环境变量 API Key（零配置自动识别）**：
@@ -137,4 +139,4 @@ where
 
 ## 服务端工具与订阅目录
 
-ACP 创建和重新打开会话时刷新 Codex 账号的可见模型。客户端可从模型选择项中读取目录。全局配置的 `server_tools` 同样适用于 ACP。通过认证配置提供服务商时，也可在该请求的 `_meta` 传入 `server_tools` 和 `discover_models`。服务商要求审批的远程 MCP 调用使用当前 ACP 权限模式和标准权限请求。
+ACP 创建和重新打开会话时先用本地模型和缓存；目录在后台刷新，不阻塞协议响应，也不会替换当前模型。之后生成的配置选项可见更新后的候选。客户端可从模型选择项中读取目录。全局配置的 `server_tools` 同样适用于 ACP。通过认证配置提供服务商时，也可在该请求的 `_meta` 传入 `server_tools` 和 `discover_models`。服务商要求审批的远程 MCP 调用使用当前 ACP 权限模式和标准权限请求。

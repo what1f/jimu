@@ -13,7 +13,10 @@ use crate::{
         input::terminal::hyperlinks::SchemeFilter,
         render::{link_opener, osc8::LinkTarget},
     },
-    ui::views::{prompt_widget::PromptEvent, welcome::WelcomeTarget},
+    ui::{
+        scrollback::viewport::FoldHit,
+        views::{prompt_widget::PromptEvent, welcome::WelcomeTarget},
+    },
 };
 
 use super::{Focus, ScreenMode, TuiApp};
@@ -99,10 +102,7 @@ impl TuiApp {
                     .is_some_and(|rect| rect.contains(pos)))
             || self.hits.transcript.as_deref().is_some_and(|frame| {
                 frame.link_target_at(col, row).is_some()
-                    || frame.block_at(col, row).is_some_and(|hit| {
-                        (hit.foldable || hit.group_header)
-                            && hit.header.is_some_and(|area| area.contains(pos))
-                    })
+                    || frame.fold_hit_at(&self.history.state, col, row).is_some()
             })
     }
 
@@ -346,25 +346,27 @@ impl TuiApp {
             return;
         }
         let state = &mut self.history.state;
-        if let Some(hit) = frame.block_at(col, row)
-            && (hit.foldable || hit.group_header)
-            && hit
-                .header
-                .is_some_and(|header| header.contains((col, row).into()))
-        {
-            if clicks == 2 {
-                self.open_block(hit.entry_id);
-            } else {
+        match frame.fold_hit_at(state, col, row) {
+            Some(FoldHit::Header(id)) if clicks == 2 => {
+                self.open_block(id);
+            }
+            Some(FoldHit::Header(_)) => {
                 frame.toggle_block(state, col, row);
             }
-            self.focus_prompt();
-        } else if clicks == 2 && state.select_word(col, row)
-            || clicks == 3 && state.select_line(col, row)
-        {
-            self.copy_selection();
-        } else {
-            self.focus_prompt();
+            Some(FoldHit::Body(index)) if clicks == 1 => {
+                state.set_selected(Some(index));
+                state.collapse_selected();
+                self.mouse.last_click = None;
+            }
+            _ if clicks == 2 && state.select_word(col, row)
+                || clicks == 3 && state.select_line(col, row) =>
+            {
+                self.copy_selection();
+                return;
+            }
+            _ => {}
         }
+        self.focus_prompt();
     }
 
     fn open_link(&self, target: Option<LinkTarget>) {

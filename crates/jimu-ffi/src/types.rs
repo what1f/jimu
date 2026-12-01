@@ -3,12 +3,10 @@ use jimu_ai::{
     CacheRetention, ContentPart, Model, StopReason, ThinkingLevel, ToolDefinition, Usage,
 };
 use jimu_codemode::CodemodeSandboxOptions;
-use jimu_js::{ExtensionSource, JsExtensionConfig};
 use jimu_schema::Schema;
 use jimu_session::CompactionConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::path::PathBuf;
 
 /// C-ABI status codes matching `enum JimuStatus` in `include/jimu.h`.
 #[repr(C)]
@@ -126,58 +124,6 @@ impl From<FfiCodemodeOptions> for CodemodeSandboxOptions {
 }
 
 #[derive(Debug, Clone, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum FfiJsExtensionSource {
-    Inline { name: String, code: String },
-    File { path: String },
-}
-
-#[derive(Debug, Clone, Deserialize)]
-pub struct FfiJsExtensionConfig {
-    #[serde(default)]
-    pub sources: Vec<FfiJsExtensionSource>,
-    #[serde(default = "default_js_mem")]
-    pub memory_limit_bytes: usize,
-    #[serde(default = "default_js_stack")]
-    pub max_stack_size_bytes: usize,
-    #[serde(default = "default_js_timeout")]
-    pub timeout_ms: u64,
-}
-
-fn default_js_mem() -> usize {
-    jimu_js::DEFAULT_MEMORY_LIMIT_BYTES
-}
-
-fn default_js_stack() -> usize {
-    jimu_js::DEFAULT_MAX_STACK_SIZE_BYTES
-}
-
-fn default_js_timeout() -> u64 {
-    jimu_js::DEFAULT_TIMEOUT_MS
-}
-
-impl From<FfiJsExtensionConfig> for JsExtensionConfig {
-    fn from(cfg: FfiJsExtensionConfig) -> Self {
-        let sources = cfg
-            .sources
-            .into_iter()
-            .map(|s| match s {
-                FfiJsExtensionSource::Inline { name, code } => {
-                    ExtensionSource::Inline { name, code }
-                }
-                FfiJsExtensionSource::File { path } => ExtensionSource::File(PathBuf::from(path)),
-            })
-            .collect();
-        Self {
-            sources,
-            memory_limit_bytes: cfg.memory_limit_bytes,
-            max_stack_size_bytes: cfg.max_stack_size_bytes,
-            timeout_ms: cfg.timeout_ms,
-        }
-    }
-}
-
-#[derive(Debug, Clone, Deserialize)]
 pub struct FfiSessionConfig {
     pub model: Model,
     #[serde(default)]
@@ -227,8 +173,6 @@ pub struct FfiSessionConfig {
     pub follow_up_mode: QueueMode,
     #[serde(default)]
     pub rollback_first_turn_on_failure: bool,
-    #[serde(default)]
-    pub js_extensions: Option<FfiJsExtensionConfig>,
 }
 
 fn default_thinking_off() -> ThinkingLevel {

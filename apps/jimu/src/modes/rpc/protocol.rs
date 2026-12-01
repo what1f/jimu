@@ -133,7 +133,29 @@ pub enum RpcCommand {
         include_meta: Option<bool>,
     },
     GetLastAssistantText,
-    ReloadExtensions,
+    SetPermissionMode {
+        mode: String,
+    },
+    SetApprovalEnabled {
+        enabled: bool,
+    },
+    ApprovalResponse {
+        #[serde(alias = "requestId")]
+        request_id: String,
+        decision: ApprovalDecisionKind,
+        #[serde(default)]
+        reason: Option<String>,
+        #[serde(default, alias = "updatedInput")]
+        updated_input: Option<Value>,
+    },
+    Reload,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ApprovalDecisionKind {
+    Allow,
+    Deny,
 }
 
 impl RpcCommand {
@@ -163,7 +185,10 @@ impl RpcCommand {
             Self::GetTree => "get_tree",
             Self::GetMessages { .. } => "get_messages",
             Self::GetLastAssistantText => "get_last_assistant_text",
-            Self::ReloadExtensions => "reload_extensions",
+            Self::SetPermissionMode { .. } => "set_permission_mode",
+            Self::SetApprovalEnabled { .. } => "set_approval_enabled",
+            Self::ApprovalResponse { .. } => "approval_response",
+            Self::Reload => "reload",
         }
     }
 }
@@ -274,8 +299,11 @@ pub struct RpcStateData {
     pub auto_compaction_enabled: bool,
     pub message_count: usize,
     pub pending_message_count: usize,
+    pub permission_mode: String,
+    pub approval_enabled: bool,
     pub tools: Vec<String>,
-    pub extensions: Vec<String>,
+    pub command_tools: Vec<String>,
+    pub hook_count: usize,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -336,17 +364,62 @@ impl AgentSettledEvent {
 }
 
 #[derive(Debug, Clone, Serialize)]
-pub struct ExtensionErrorEvent {
+pub struct HookErrorEvent {
     #[serde(rename = "type")]
     pub record_type: &'static str,
     pub error: String,
 }
 
-impl ExtensionErrorEvent {
+impl HookErrorEvent {
     pub fn new(error: impl Into<String>) -> Self {
         Self {
-            record_type: "extension_error",
+            record_type: "hook_error",
             error: error.into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ApprovalRequestEvent {
+    #[serde(rename = "type")]
+    pub record_type: &'static str,
+    pub request_id: String,
+    pub kind: &'static str,
+    pub tool_name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_call_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub server_label: Option<String>,
+    pub input: Value,
+}
+
+impl ApprovalRequestEvent {
+    pub fn tool(request_id: String, tool_name: String, tool_call_id: String, input: Value) -> Self {
+        Self {
+            record_type: "approval_request",
+            request_id,
+            kind: "tool",
+            tool_name,
+            tool_call_id: Some(tool_call_id),
+            server_label: None,
+            input,
+        }
+    }
+
+    pub fn server_tool(
+        request_id: String,
+        tool_name: String,
+        server_label: String,
+        input: Value,
+    ) -> Self {
+        Self {
+            record_type: "approval_request",
+            request_id,
+            kind: "server_tool",
+            tool_name,
+            tool_call_id: None,
+            server_label: Some(server_label),
+            input,
         }
     }
 }

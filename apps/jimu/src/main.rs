@@ -1,4 +1,5 @@
 mod args;
+mod model_trace;
 #[path = "modes/print/mod.rs"]
 mod print;
 #[path = "modes/rpc/mod.rs"]
@@ -60,20 +61,49 @@ async fn async_main(osc7577_token: Option<String>, executable_arg0: Option<OsStr
         }
         CliAction::Login(cli) => run_auth(*cli, true).await,
         CliAction::Logout(cli) => run_auth(*cli, false).await,
-        CliAction::Run(cli) => match cli.mode {
-            CliMode::Tui => run_tui(*cli, osc7577_token, executable_arg0).await,
-            CliMode::Rpc => rpc::run_rpc(*cli).await,
-            CliMode::Acp => run_acp(*cli).await,
-            CliMode::Json | CliMode::Text => print::run_oneshot(*cli).await,
-        },
+        CliAction::Run(mut cli) => {
+            let home = resolve_jimu_home(&cli, &jimu::session::HostConfig::default());
+            if let Err(err) = model_trace::install(&home) {
+                eprintln!("warning: could not initialize model network log: {err}");
+            }
+            if let Some(raw_session) = cli.session.take() {
+                let Some(raw_str) = raw_session.to_str() else {
+                    eprintln!(
+                        "error: session path `{}` is not valid UTF-8",
+                        raw_session.display()
+                    );
+                    return ExitCode::FAILURE;
+                };
+                match jimu::resolve_session_target(&home.join("sessions"), raw_str) {
+                    Ok(resolved) => cli.session = Some(resolved),
+                    Err(err) => {
+                        eprintln!("error: {err}");
+                        return ExitCode::FAILURE;
+                    }
+                }
+            }
+            match cli.mode {
+                CliMode::Tui => run_tui(*cli, osc7577_token, executable_arg0).await,
+                CliMode::Rpc => rpc::run_rpc(*cli).await,
+                CliMode::Acp => run_acp(*cli).await,
+                CliMode::Json | CliMode::Text => print::run_oneshot(*cli).await,
+            }
+        }
     }
+}
+
+fn resolve_jimu_home(
+    cli: &args::CliArgs,
+    defaults: &jimu::session::HostConfig,
+) -> std::path::PathBuf {
+    defaults
+        .cwd
+        .join(cli.jimu_home.as_ref().unwrap_or(&defaults.jimu_home))
 }
 
 fn build_host_config(cli: &args::CliArgs) -> jimu::session::HostConfig {
     let defaults = jimu::session::HostConfig::default();
-    let jimu_home = defaults
-        .cwd
-        .join(cli.jimu_home.as_ref().unwrap_or(&defaults.jimu_home));
+    let jimu_home = resolve_jimu_home(cli, &defaults);
     let cwd = defaults.cwd.join(&cli.cwd);
     let mut host = jimu::session::HostConfig {
         cwd,

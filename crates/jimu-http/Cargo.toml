@@ -16,3 +16,4 @@ futures-util.workspace = true
 reqwest.workspace = true
 tokio.workspace = true
 thiserror.workspace = true
+tracing.workspace = true

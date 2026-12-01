@@ -1,3 +1,7 @@
+use futures_util::{FutureExt, future::Shared};
+use jimu_ai::{
+    BoxFuture, CancelToken, HttpRequest, HttpStreamResponse, HttpTransport, TransportError,
+};
 use jimu_http::{ProxyConfig, ReqwestTransport};
 use std::{collections::BTreeMap, sync::Arc};
 
@@ -91,11 +95,45 @@ impl ResolvedEnv {
             .map(|(k, _)| k)
     }
 
-    pub fn transport(&self) -> Result<ReqwestTransport, String> {
-        let result = match &self.proxy {
-            Some(proxy) => ReqwestTransport::with_proxy_config(proxy.clone()),
-            None => ReqwestTransport::new(),
-        };
-        result.map_err(|_| "Could not configure the network connection.".to_owned())
+    pub fn transport(&self) -> impl HttpTransport + use<> {
+        let proxy = self.proxy.clone();
+        SessionHttp(
+            async move {
+                tokio::task::spawn_blocking(move || match proxy {
+                    Some(proxy) => ReqwestTransport::with_proxy_config(proxy),
+                    None => ReqwestTransport::new(),
+                })
+                .await
+                .ok()
+                .and_then(Result::ok)
+                .map(Arc::new)
+                .ok_or_else(|| {
+                    TransportError::Network("Could not configure the network connection.".into())
+                })
+            }
+            .boxed()
+            .shared(),
+        )
+    }
+}
+
+// The workspace retains the future. Cancelling the first waiter cannot start a
+// second certificate load while the blocking constructor is still running.
+struct SessionHttp(Shared<BoxFuture<'static, Result<Arc<ReqwestTransport>, TransportError>>>);
+
+impl HttpTransport for SessionHttp {
+    fn send(
+        &self,
+        request: HttpRequest,
+        cancel: CancelToken,
+    ) -> BoxFuture<'_, Result<HttpStreamResponse, TransportError>> {
+        Box::pin(async move {
+            let client = tokio::select! {
+                biased;
+                () = cancel.cancelled() => return Err(TransportError::Aborted),
+                client = self.0.clone() => client?,
+            };
+            client.send(request, cancel).await
+        })
     }
 }

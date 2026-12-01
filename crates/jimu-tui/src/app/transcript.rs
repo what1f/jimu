@@ -11,6 +11,21 @@ use crate::{
 use serde_json::Value;
 use std::{collections::HashMap, time::Duration};
 
+/// Drop complete leading blank lines (spaces/tabs followed by `\n`) while preserving
+/// indentation on the first non-empty line.
+fn strip_leading_blank_lines(mut text: &str) -> &str {
+    loop {
+        let Some(nl) = text.find('\n') else {
+            return text;
+        };
+        if text[..nl].trim().is_empty() {
+            text = &text[nl + 1..];
+        } else {
+            return text;
+        }
+    }
+}
+
 #[derive(Default)]
 pub(super) struct Transcript {
     pub state: ScrollbackState,
@@ -154,24 +169,101 @@ impl Transcript {
     }
 
     fn delta(&mut self, thinking: bool, index: usize, text: &str) {
-        let id = *self.messages.entry((thinking, index)).or_insert_with(|| {
-            if thinking {
+        let key = (thinking, index);
+        let (id, chunk) = if let Some(&id) = self.messages.get(&key) {
+            (id, text)
+        } else {
+            if text.trim().is_empty() {
+                return;
+            }
+            if !thinking {
+                self.finish_active_thinking();
+            }
+            let trimmed = strip_leading_blank_lines(text);
+            let id = if thinking {
                 self.state.start_thinking()
             } else {
                 self.state.start_streaming_agent()
+            };
+            self.messages.insert(key, id);
+            (id, trimmed)
+        };
+        if thinking {
+            self.state.push_chunk_to_thinking(id, chunk);
+        } else {
+            self.state.push_chunk_to_agent(id, chunk);
+        }
+    }
+
+    fn finish_entry(&mut self, thinking: bool, id: EntryId) {
+        if thinking {
+            let is_empty = self.state.get_by_id(id).is_some_and(
+                |e| matches!(&e.block, RenderBlock::Thinking(t) if t.text().trim().is_empty()),
+            );
+            if is_empty {
+                self.state.remove_entry(id);
+                return;
+            }
+            self.state.finish_running(id);
+            return;
+        }
+
+        let trimmed_replacement = self.state.get_by_id(id).and_then(|e| {
+            let RenderBlock::AgentMessage(msg) = &e.block else {
+                return None;
+            };
+            let raw = msg.text();
+            let trimmed = strip_leading_blank_lines(raw.trim_end());
+            if trimmed.is_empty() {
+                Some(None)
+            } else if trimmed.len() < raw.len() {
+                Some(Some(trimmed.to_owned()))
+            } else {
+                None
             }
         });
-        if thinking {
-            self.state.push_chunk_to_thinking(id, text);
-        } else {
-            self.state.push_chunk_to_agent(id, text);
+
+        match trimmed_replacement {
+            Some(None) => {
+                self.state.remove_entry(id);
+            }
+            Some(Some(trimmed)) => {
+                if let Some(entry) = self.state.get_by_id_mut(id) {
+                    entry.block = RenderBlock::agent_message(trimmed);
+                    entry.invalidate_cache();
+                }
+                self.state.mark_height_dirty(id);
+                self.state.finish_running(id);
+            }
+            None => {
+                self.state.finish_running(id);
+            }
+        }
+    }
+
+    fn finish_active_thinking(&mut self) {
+        let thinking_keys: Vec<(bool, usize)> = self
+            .messages
+            .keys()
+            .copied()
+            .filter(|(is_thinking, _)| *is_thinking)
+            .collect();
+        for key in thinking_keys {
+            if let Some(id) = self.messages.remove(&key) {
+                self.finish_entry(true, id);
+            }
+        }
+    }
+
+    fn finish_active_messages(&mut self) {
+        let entries: Vec<((bool, usize), EntryId)> = self.messages.drain().collect();
+        for ((thinking, _), id) in entries {
+            self.finish_entry(thinking, id);
         }
     }
 
     fn finish_message(&mut self, error: Option<String>) {
-        for (_, id) in self.messages.drain() {
-            self.state.finish_running(id);
-        }
+        self.finish_active_messages();
         if let Some(error) = error {
             self.notice(NoticeLevel::Error, error);
         }
@@ -194,6 +286,7 @@ impl Transcript {
                 effective_name,
                 args,
             } => {
+                self.finish_active_messages();
                 let mut args = args;
                 let effective = effective_name.or_else(|| {
                     (name == "call_tool")

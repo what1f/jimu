@@ -8,7 +8,6 @@ use jimu_ai::{
     ThinkingLevel, TranscriptContext, Usage,
     oauth::{self, CodexCredentials},
 };
-use jimu_http::ReqwestTransport;
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use serde_json::Value;
 use std::{
@@ -28,6 +27,7 @@ use url::Url;
 
 #[path = "catalog.rs"]
 mod catalog;
+pub use catalog::CatalogRefresh;
 
 pub type Headers = BTreeMap<String, String>;
 
@@ -1362,7 +1362,7 @@ fn redact_value(value: &mut Value, secrets: &[String], freeform: bool) {
     }
 }
 
-pub async fn login(home: &Path, http: &ReqwestTransport) -> Result<(), String> {
+pub async fn login(home: &Path, http: &dyn HttpTransport) -> Result<(), String> {
     let auth = oauth::start_codex_authorization(None).map_err(|_| "Could not start sign-in.")?;
     let listener = TcpListener::bind(("127.0.0.1", 1455)).await.ok();
     eprintln!("Open this link to sign in with ChatGPT:\n{}", auth.url);

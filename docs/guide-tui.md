@@ -98,7 +98,7 @@ async fn run_jimu_tui(
 
 ## 4. 主题、图片粘贴、快捷键与扩展插槽
 
-- **6 套内置原版主题 + `Auto` + 外部 JSON 自定义主题**：`dark`（默认深色）、`light`（浅色）、`tokyonight`、`rosepine-moon`、`oscura-midnight`、`terminal`（透明跟随终端底色）、`auto`（自动探测 OSC11 / `COLORFGBG` / 系统暗亮并监听切换）。通过 `TuiAppConfig.custom_themes` / `initial_custom_theme` / `theme_overrides`（`ThemeOverrides { base, colors }`）或 `TuiController::register_custom_theme` / `set_theme_overrides` 注入外部自定义主题与增量覆盖；使用 `/theme <name>` 或 `/theme` 弹窗切换，`on_theme_name_change` 同步持久化内置与自定义主题名。
+- **6 套内置原版主题 + `Auto` + 外部 JSON 自定义主题**：`dark`（默认深色）、`light`（浅色）、`tokyonight`、`rosepine-moon`、`oscura-midnight`、`terminal`（透明跟随终端底色）、`auto`（先用 `COLORFGBG` 或默认色绘制，首帧后异步接收 OSC 11 背景色并监听系统明暗；终端不回包也能输入）。通过 `TuiAppConfig.custom_themes` / `initial_custom_theme` / `theme_overrides`（`ThemeOverrides { base, colors }`）或 `TuiController::register_custom_theme` / `set_theme_overrides` 注入外部自定义主题与增量覆盖；使用 `/theme <name>` 或 `/theme` 弹窗切换，`on_theme_name_change` 同步持久化内置与自定义主题名。
 - **图片粘贴与 `[Image #N]` 芯片**：按 `Ctrl+V`（终端拦截时可用 `Alt+V`）读取剪贴板图片，或在输入框粘贴/拖入本地图片路径，均自动转为原子 `[Image #N]` 芯片并在会话记录中保留 `[Image #N]` 占位标识。
 - **极简默认布局（居中单卡启动页 + 默认隐藏顶栏 + 极简底部默认状态栏）**：
   - 全屏启动页采用居中 72 列单卡片输入 Dock（内嵌当前模型/Effort 与 `⏎` 提示）+ 下方单行可点击/键盘聚焦的快捷操作条（`/resume`、`Alt+P`、`/theme`、`?`），彻底移除冗余顶栏与空闲提示行；宿主可通过 `ChromeConfig.welcome_logo`（`WelcomeBrandLogo`）传入内联 PNG（在 Kitty / Ghostty / WezTerm / Warp / Rex、启动探测确认支持 Kitty Graphics 的未知终端，或设置 `JIMU_TUI_GRAPHICS_PROTOCOL=kitty|iterm2` 显式覆盖时渲染高清图标；设置 `JIMU_TUI_GRAPHICS_PROTOCOL=none` 可强制关闭）与/或 Unicode 半块像素画（`PixelArtLogo`，在纯字符终端自动自适应亮/暗色降级）。
@@ -117,6 +117,7 @@ async fn run_jimu_tui(
   - `Shift+Tab`：循环切换权限模式（补全下拉打开时用于反向导航）
   - `Alt+T`：循环切换思考强度；`Alt+P`：打开模型选择器
   - `Ctrl+O`：展开/折叠全部工具与思考块；`Ctrl+R`：输入历史搜索；`Ctrl+G`：外置编辑器；`Ctrl+S` / `Alt+S`：暂存/恢复草稿
+  - 全屏对话区内，点击标题可切换展开状态；工具或思考块展开后，单击其内容也能收起，不需要滚回标题。拖选文字和点击链接仍按原有方式处理。
   - `Enter` 发送/插话、`Shift+Enter` / `Alt+Enter` / `Ctrl+J` / `\`+`Enter` 换行、`Ctrl+Enter` 排队 `follow_up`、`Alt+M` 切换持久多行、`Tab` 补全
 - **内置 Slash Commands、Skills 与高亮**：
   - 严格行首 `/` 触发命令与 Skill（保留前导空格；多段/带点绝对路径或已存在的单段路径自动放行作为普通消息；真实拼错给出编辑距离 ≤ 2 的相近命令提示）；粘贴事件主动关闭补全不打断输入。
@@ -125,7 +126,7 @@ async fn run_jimu_tui(
   - 会话：`/new`（别名 `/clear`，新建会话）、`/resume`、`/rewind`（别名 `/tree`）、`/export [path]`、`/exit`（别名 `/quit`）
   - 模型与权限：`/model [provider/id]`、`/effort`（别名 `/thinking`）、`/fast [on|off]`、`/compact`、`/context`、`/permissions`
   - 输入与历史：`/multiline`、`/edit`、`/history`
-  - 扩展与界面：`/skills`、`/mcp`、`/reload`（热重载 JS 扩展、UI Mod 与自定义主题）、`/copy`、`/theme`、`/help`（别名 `/hotkeys`）
+  - 扩展与界面：`/skills`、`/mcp`、`/reload`（热重载 Command Tools、Hooks、`status_line` 与自定义 JSON 主题）、`/copy`、`/theme`、`/help`（别名 `/hotkeys`）
 - **工具卡片与 `ChromeSlots` 装饰钩子**：
   - 通过 `config.tool_renderers.register(name, ...)` 覆盖或扩展任意工具卡片；
   - 通过 `config.chrome.slots`（`ChromeSlots`）同步定制 `welcome` / `header` / `above_prompt` / `footer` / `status_line` / 动态 `status_flags` / `spinner_override`，以及面向消息与工具行的 `decorate_user_message` / `decorate_tool_row`（返回 `SurfaceDecoration { prefix_lines, suffix_lines, left_border, replace }`：留空 `replace` 可在不丢失原生高亮、图片芯片与 Diff 渲染的前提下包裹前后缀与左侧色条，设置 `replace` 则整块替换）；
@@ -138,9 +139,11 @@ async fn run_jimu_tui(
 
 ## 5. 直接通过统一 CLI 启动（默认 `jimu`）
 
-`jimu` 默认进入交互 TUI。`jimu "问题"` 发送初始消息，`-c` 续接当前目录最近会话，`-r` 打开会话选择器。TUI 与 ACP、RPC、`-p` 共用 `core/` 的配置、认证和工具装配。默认启用 11 个工具，含 `exec`、`sleep`、`monitor`。用 `--tools +apply_patch` 开启补丁工具，用 `--tools=-exec` 移除脚本编排，用 `--no-tools` 清空内置工具。
+`jimu` 默认进入交互 TUI。`jimu "问题"` 发送初始消息，`-c` 续接当前目录最近会话，`-r` 打开会话选择器，`-r <id>` / `--resume <id>` 或 `--session <id|path>` 可直接按完整或前缀 session ID 恢复 `$JIMU_HOME/sessions` 中的会话（也支持显式 `.jsonl` 文件路径；OSC 7577 对默认目录下的会话统一上报 `--resume <session_id>`）。TUI 与 ACP、RPC、`-p` 共用 `core/` 的配置、认证和工具装配。默认启用 11 个工具，含 `exec`、`sleep`、`monitor`。用 `--tools +apply_patch` 开启补丁工具，用 `--tools=-exec` 移除脚本编排，用 `--no-tools` 清空内置工具。
 
-启动时依次读取用户、项目、本地配置和各次 `--settings <file|json>`，CLI 参数最后生效。用 `--fast on` 或 `--fast off` 覆盖启动配置；会话内仍用 `/fast [on|off]`。`--setting-sources` 选择自动读取的层，`-e/--env` 设置会话变量。TUI 遇到未信任的项目设置或项目 JS 扩展时先询问。拒绝后跳过，同意后记住目录并加载。`--trust-project` 允许单次加载。共享项目配置中的 `tui` 字段会收到警告并被忽略。OSC 7577 恢复命令保留这些启动参数，文件参数采用绝对路径。完整字段见 [配置手册](../apps/jimu/docs/customization.md)。
+启动时依次读取用户、项目、本地配置和各次 `--settings <file|json>`，CLI 参数最后生效。用 `--fast on` 或 `--fast off` 覆盖启动配置；会话内仍用 `/fast [on|off]`。`--setting-sources` 选择自动读取的层，`-e/--env` 设置会话变量。TUI 遇到未信任的项目设置时先询问。拒绝后跳过，同意后记住目录并加载。`--trust-project` 允许单次加载。共享项目配置中的 `tui` 字段会收到警告并被忽略。OSC 7577 恢复命令保留这些启动参数，文件参数采用绝对路径。完整字段见 [配置手册](../apps/jimu/docs/customization.md)。
+
+如果工具已完成但模型迟迟没回应，查看 `$JIMU_HOME/model-network.log`（默认 `~/.jimu/model-network.log`）。OpenAI Responses / Codex Responses 的发送、响应头、首个正文块、首条带类型的 SSE 事件和结束状态按请求关联。以启动环境 `JIMU_MODEL_TRACE=0` 关闭。
 
 ```bash
 # 默认启动交互 TUI（指定模型、思考强度与权限档位）
@@ -161,12 +164,12 @@ jimu -p --mode json "总结当前仓库结构"
 cargo build --release -p jimu --no-default-features
 ```
 
-TUI 权限模式保留 3 档（`default` / `acceptEdits` / `bypassPermissions`，可用 `Shift+Tab` 或 `/permissions` 实时切换），默认开启 `!` 本地快捷 Shell 模式（绑定当前工作目录）与 `~/.jimu/history.jsonl` 跨会话输入历史持久化，同时支持 `/fast [on|off]`、`/effort`、`/model`、`/resume`、`/new`、`/rewind`（双击 `Esc`）、`/multiline`、`/edit`、`/history`、`/copy`、`/export`、`/theme`、`/reload` 等全部命令，并提供两类零阻塞定制能力：
+TUI 权限模式保留 3 档（`default` / `acceptEdits` / `bypassPermissions`，可用 `Shift+Tab` 或 `/permissions` 实时切换），默认开启 `!` 本地快捷 Shell 模式（绑定当前工作目录）与 `~/.jimu/history.jsonl` 跨会话输入历史持久化，同时支持 `/fast [on|off]`、`/effort`、`/model`、`/resume`、`/new`、`/rewind`（双击 `Esc`）、`/multiline`、`/edit`、`/history`、`/copy`、`/export`、`/theme`、`/reload` 等全部命令，并提供零阻塞的终端定制与钩子能力：
 - **外部 `status_line` Shell 命令 & JSON 主题**：在 `~/.jimu/settings.json` 的 `tui` 对象中配置 `show_header` 与 `status_line`（`{ "command", "refresh_ms", "timeout_ms" }`），子进程以独立进程组在后台异步执行（stdin 接收标准状态 JSON，stdout 解析完整 ANSI SGR 样式，超时/退出强制 `SIGKILL` 回收进程组，渲染热路径 O(1) 读缓存）；将 `<name>.json` 放入 `~/.jimu/themes/` 或 `<cwd>/.jimu/themes/`（项目级覆盖用户级）即可直接通过 `--theme` 与 `/theme` 选用。
-- **JS UI Mod 异步桥接（`UiModBridge`）**：当加载的 QuickJS 扩展注册了 `jimu.on("ui.render", (e, next) => ...)` 或 `jimu.ui.theme(...)` 时，宿主在后台任务以 Latest-Only 合并执行 `render_ui` 并将纯数据 `UiNode` 翻译为 `ratatui` `Line` / `SurfaceDecoration` / `Span` 缓存供 `ChromeSlots` 同步读取（未注册 `ui.render` 时零后台任务开销；`StatusLine` 支持对 `status_line` Shell 输出二次洋葱包裹或整块替换）。首次启动时自动将内置用户使用手册同步到 `~/.jimu/docs/`，并在默认系统提示词中按需索引，用户可直接向 Jimu 询问配置、模型、Skills 或扩展用法。
+- **Command Tools & Claude Code 对标 Hooks**：在 `settings.json` 配置 `command_tools` 与 `hooks`（`PreToolUse` / `PostToolUse` / `Stop`），`PreToolUse` 返回的 `permissionDecision`（`allow` / `deny` / `ask`）自动与 TUI 权限弹窗协同；编辑后执行 `/reload` 即可热重载。首次启动时自动将内置用户使用手册同步到 `~/.jimu/docs/`，并在默认系统提示词中按需索引，用户可直接向 Jimu 询问配置、模型、Skills、Hooks 或工具用法。
 
 ## 订阅模型与服务端工具
 
-运行 `jimu login` 后打开模型选择器，即可选取当前 Codex 订阅可见的模型。已有有效 Codex 登录时，Jimu 在启动时读取同一目录。目录缓存有效期默认为一小时。刷新失败时使用上次的目录。可在 `providers.json` 的 `openai-codex` 项设置 `"discover_models": false` 仅使用手工配置。
+运行 `jimu login` 后打开模型选择器，即可选取当前 Codex 订阅可见的模型。启动首先使用本地配置和缓存（允许过期）；已有登录时后台刷新，随后打开 `/model` 可见新候选。刷新不切换当前模型，也不阻塞 `-c` 或已选模型的首轮请求。目录缓存有效期默认为一小时。刷新失败时使用上次的目录。可在 `providers.json` 的 `openai-codex` 项设置 `"discover_models": false` 仅使用手工配置。
 
 在服务商配置中填写 `server_tools`，然后启动会话。工具由提供方执行。服务商要求确认远程 MCP 调用时，TUI 展示服务名、工具名和参数，使用现有审批交互。

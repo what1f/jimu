@@ -6,8 +6,8 @@ use crate::providers::openai_responses::{
     consume_responses_sse_stream, convert_messages, convert_tools,
 };
 use crate::providers::{
-    drive_event_stream, emit_protocol_error, emit_transport_error, new_assistant_message, now_ms,
-    send_cancellable, thinking_level_effort_str,
+    drive_responses_stream, emit_protocol_error, emit_transport_error, new_assistant_message,
+    now_ms, send_cancellable, thinking_level_effort_str,
 };
 use crate::usage::{clamp_prompt_cache_key, has_header, merge_headers};
 use crate::{
@@ -115,8 +115,9 @@ pub fn stream(
     context: TranscriptContext,
     options: SimpleStreamOptions,
 ) -> AssistantEventStream {
-    drive_event_stream(move |sink| async move {
+    drive_responses_stream("openai-codex-responses", move |sink| async move {
         let started_at = now_ms();
+        tracing::info!(target: "jimu::model_network", stage = "model_start");
         let cancel = options.cancel.clone();
         let output = new_assistant_message(&model, options.reasoning);
 

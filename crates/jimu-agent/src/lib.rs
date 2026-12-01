@@ -146,6 +146,10 @@ pub struct AfterToolCallResult {
 pub enum TurnDecision {
     Continue,
     End,
+    /// Pause cleanly before the next model step (when tool calls, queued steering/follow-up, or
+    /// explicit continuation would otherwise keep the loop running), preserving queued inputs for
+    /// the host to perform mid-turn maintenance (such as auto-compaction) and resume.
+    Pause,
 }
 
 #[derive(Debug, Clone)]

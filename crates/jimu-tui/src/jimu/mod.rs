@@ -591,10 +591,7 @@ fn execute_local_shell(
         let mut c = Command::new("sh");
         c.args(["-c", command]);
         #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            c.process_group(0);
-        }
+        crate::engine::tty::detach_command(&mut c);
         c
     };
     if let Some(dir) = cwd {

@@ -27,7 +27,35 @@ impl Subscription {
     }
 }
 
+/// A workspace owns its refresh; closing or replacing it stops the pending request.
+#[must_use]
+pub struct CatalogRefresh {
+    cancel: CancelToken,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl CatalogRefresh {
+    pub(crate) fn is_finished(&self) -> bool {
+        self.task.is_finished()
+    }
+}
+
+impl Drop for CatalogRefresh {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        self.task.abort();
+    }
+}
+
 impl ProviderStore {
+    pub fn refresh_in_background(self: &Arc<Self>, http: Arc<dyn HttpTransport>) -> CatalogRefresh {
+        let store = self.clone();
+        let cancel = CancelToken::new();
+        let token = cancel.clone();
+        let task = tokio::spawn(async move { store.refresh_catalog(&*http, token).await });
+        CatalogRefresh { cancel, task }
+    }
+
     fn subscription(&self, routes: &BTreeMap<String, ResolvedRoute>) -> Option<Subscription> {
         let route = routes.get("openai-codex");
         if route.is_some_and(|r| {
@@ -164,7 +192,9 @@ impl ProviderStore {
             return;
         };
         models.sort_by_key(|model| model.priority.unwrap_or(i64::MAX));
-        let Ok(_lock) = lock_credentials(&self.config.jimu_home) else {
+        let home = self.config.jimu_home.clone();
+        let Ok(Ok(_lock)) = tokio::task::spawn_blocking(move || lock_credentials(&home)).await
+        else {
             return;
         };
         if cancel.is_cancelled()

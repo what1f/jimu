@@ -90,6 +90,8 @@ for try await event in stream {
 
 ---
 
+CLI 的 `model-network.log` 不适用于 Swift SDK；Swift 使用宿主的 `URLSession` 传输，不创建该文件。
+
 ## 3. 选用内置工具与编写 Swift 自定义工具
 
 ### 3.1 按需挂载内置工作区工具（自动死代码裁剪）
@@ -138,7 +140,7 @@ let clipboardTool = JimuTool(
 
 ## 订阅模型与服务端工具
 
-用 `try await subscription.availableModels()` 读取当前 Codex 账号的可见模型。结果按服务端优先级排序。此方法只查询目录，宿主可将结果写入自己的缓存。
+用 `try await subscription.availableModels()` 读取当前 Codex 账号的可见模型。结果按服务端优先级排序。此方法只查询目录，宿主可将结果写入自己的缓存。CLI 的后台刷新与惰性 reqwest 客户端不影响 Swift；`URLSession` 传输和目录刷新时机仍由原生宿主控制。
 
 ```swift
 model.serverTools = [["codeExecution": .object([:])]]  // Gemini

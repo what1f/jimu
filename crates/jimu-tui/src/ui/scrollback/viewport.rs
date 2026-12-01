@@ -12,7 +12,9 @@ use crate::engine::render::scrollbar::{
 };
 use crate::engine::theme::Theme;
 
-use super::{EntryId, RenderOutput, ScrollbackState, VisibleLinkMap};
+use super::{
+    EntryId, RenderOutput, ScrollbackState, VisibleLinkMap, block::BlockContent, types::DisplayMode,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlockHit {
@@ -22,6 +24,11 @@ pub struct BlockHit {
     pub header: Option<Rect>,
     pub foldable: bool,
     pub group_header: bool,
+}
+
+pub(crate) enum FoldHit {
+    Header(EntryId),
+    Body(usize),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +56,28 @@ impl ScrollbackFrame {
             .iter()
             .copied()
             .find(|hit| hit.rect.contains(pos))
+    }
+
+    pub(crate) fn fold_hit_at(
+        &self,
+        state: &ScrollbackState,
+        col: u16,
+        row: u16,
+    ) -> Option<FoldHit> {
+        let hit = self.block_at(col, row)?;
+        if hit
+            .header
+            .is_some_and(|rect| rect.contains((col, row).into()))
+        {
+            return (hit.foldable || hit.group_header).then_some(FoldHit::Header(hit.entry_id));
+        }
+        let index = state.index_of_id(hit.entry_id)?;
+        let entry = state.entry(index)?;
+        let mode = entry.display_mode();
+        (hit.foldable
+            && mode != DisplayMode::Collapsed
+            && mode != entry.block.collapse_mode(entry.is_running))
+        .then_some(FoldHit::Body(index))
     }
 
     pub fn link_target_at(&self, col: u16, row: u16) -> Option<&LinkTarget> {

@@ -115,21 +115,25 @@ impl SystemAppearanceWatcher {
         if !is_auto {
             return None;
         }
-        let current = std::sync::Arc::new(std::sync::Mutex::new(detect()));
+        let current = std::sync::Arc::new(std::sync::Mutex::new(None));
         let latest = current.clone();
         let (mut tx, changes) = futures_channel::mpsc::channel(1);
         let (stop, rx) = std::sync::mpsc::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("appearance".into())
             .spawn(move || {
-                while let Err(std::sync::mpsc::RecvTimeoutError::Timeout) =
-                    rx.recv_timeout(Duration::from_secs(5))
-                {
+                loop {
                     let detected = detect();
                     let mut value = latest.lock().unwrap_or_else(|e| e.into_inner());
                     if *value != detected {
                         *value = detected;
                         let _ = tx.try_send(());
+                    }
+                    drop(value);
+                    if rx.recv_timeout(Duration::from_secs(5))
+                        != Err(std::sync::mpsc::RecvTimeoutError::Timeout)
+                    {
+                        break;
                     }
                 }
             })
