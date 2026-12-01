@@ -228,6 +228,34 @@ public actor JimuAgent {
         }
     }
 
+    /// Queues a mid-turn multimodal steering message (text and/or images).
+    /// Returns `true` if accepted by an active turn, `false` if idle or empty.
+    @discardableResult
+    public func steer(
+        content: [JimuPromptContent],
+        id: String = UUID().uuidString,
+        isMeta: Bool = false
+    ) -> Bool {
+        steer(content: content.map { $0.toWirePart() }, id: id, isMeta: isMeta)
+    }
+
+    /// Queues pre-encoded multimodal steering parts. Prefer the `JimuPromptContent` overload
+    /// for untyped array literals, which may include images supplied as Data.
+    @_disfavoredOverload
+    @discardableResult
+    public func steer(
+        content: [JimuContentPart],
+        id: String = UUID().uuidString,
+        isMeta: Bool = false
+    ) -> Bool {
+        guard !isClosed, !content.isEmpty, let session = handleBox.session else { return false }
+        let wirePrompt = WirePromptRequest(id: id, content: content, isMeta: isMeta)
+        guard let json = try? encodeJSONString(wirePrompt) else { return false }
+        return json.withCString { cstr in
+            jimu_session_steer_content(session, cstr)
+        }
+    }
+
     /// Queues a follow-up user message to execute after the current turn settles.
     public func followUp(text: String, id: String = UUID().uuidString, isMeta: Bool = false) throws {
         let session = try requireSession()

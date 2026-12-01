@@ -243,6 +243,11 @@ bool jimu_session_steer(
     bool is_meta
 );
 
+bool jimu_session_steer_content(
+    JimuSession *session,
+    const char *steer_json
+);
+
 JimuStatus jimu_session_follow_up(
     JimuSession *session,
     const char *id,

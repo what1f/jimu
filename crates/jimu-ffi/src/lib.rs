@@ -353,6 +353,29 @@ pub unsafe extern "C" fn jimu_session_steer(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn jimu_session_steer_content(
+    session: *mut JimuSession,
+    steer_json: *const c_char,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        if session.is_null() {
+            return false;
+        }
+        let Ok(json_str) = (unsafe { read_cstr(steer_json, "steer_json") }) else {
+            return false;
+        };
+        let Ok(req) = serde_json::from_str::<FfiPromptRequest>(json_str) else {
+            return false;
+        };
+        // SAFETY: Caller guarantees `session` is live.
+        let s = unsafe { &*session };
+        s.inner
+            .steer_parts(req.id.unwrap_or_default(), req.content, req.is_meta)
+    }))
+    .unwrap_or(false)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn jimu_session_follow_up(
     session: *mut JimuSession,
     id: *const c_char,

@@ -1815,4 +1815,75 @@ struct JimuKitE2ETests {
 
         await agent.close()
     }
+
+    @Test("17. Mid-turn multimodal steer delivers text + image in-turn while preserving request prefix")
+    func steerMultimodalContentPreservesPrefixE2E() async throws {
+        let toolStarted = Signal()
+        let toolAllowFinish = Signal()
+        let pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII="
+
+        let stepTool = JimuTool(
+            name: "wait_step",
+            description: "Tool during which multimodal steer arrives",
+            parameters: ["type": "object", "properties": [:]]
+        ) { _, _ in
+            await toolStarted.fire()
+            await toolAllowFinish.wait()
+            return .text("step-finished")
+        }
+
+        let mockClient = MockSSEClient(handlers: [
+            { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.toolCallChunks(id: "tc_img_1", name: "wait_step", argumentsJSON: "{}")) },
+            { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "Got your screenshot")) },
+        ])
+
+        let agent = try await JimuAgent.open(
+            configuration: JimuConfiguration(
+                model: testModel(),
+                systemPrompt: "Multimodal steer test",
+                tools: [stepTool],
+                httpClient: mockClient
+            )
+        )
+
+        #expect(await agent.steer(content: [.text("idle")], id: "idle-img") == false)
+        #expect(await agent.steer(content: [], id: "empty-img") == false)
+
+        let stream = try await agent.prompt("Run step")
+        let collectorTask = Task { try await collectEvents(stream) }
+
+        await toolStarted.wait()
+        let accepted = await agent.steer(
+            content: [
+                .text("Can you hide this banner?"),
+                .image(data: pngBase64, mimeType: "image/png"),
+            ],
+            id: "steer-img-1"
+        )
+        #expect(accepted == true)
+        await toolAllowFinish.fire()
+
+        let events = try await collectorTask.value
+        #expect(events.contains(.steered(id: "steer-img-1", text: "Can you hide this banner?")))
+        #expect(events.last == .turnEnded(stopReason: .stop, userMessageKept: true, errorMessage: nil))
+
+        let requests = await mockClient.recordedRequests()
+        #expect(requests.count == 2)
+        let req0 = try JSONDecoder().decode(JSONValue.self, from: requests[0].body)
+        let req1 = try JSONDecoder().decode(JSONValue.self, from: requests[1].body)
+
+        // Prefix stability: tools and earlier messages stay identical; steer appends at the end.
+        #expect(req0["tools"] == req1["tools"])
+        let msgs0 = req0["messages"]?.arrayValue ?? []
+        let msgs1 = req1["messages"]?.arrayValue ?? []
+        #expect(msgs0.count > 0)
+        #expect(msgs1.count > msgs0.count)
+        #expect(Array(msgs1.prefix(msgs0.count)) == msgs0)
+
+        let lastBody = String(decoding: try JSONEncoder().encode(msgs1.last), as: UTF8.self)
+        #expect(lastBody.contains("Can you hide this banner?"))
+        #expect(lastBody.contains(pngBase64))
+
+        await agent.close()
+    }
 }

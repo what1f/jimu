@@ -9,7 +9,7 @@ use futures_executor::ThreadPool;
 use futures_util::StreamExt;
 use jimu_agent::{Agent, AgentConfig, AgentEvent, AgentMessage, AgentTool};
 use jimu_ai::{
-    AssistantMessageEvent, CacheRetention, CancelToken, Client, Message, Model,
+    AssistantMessageEvent, CacheRetention, CancelToken, Client, ContentPart, Message, Model,
     SimpleStreamOptions, StopReason, ThinkingLevel, ToolDefinition, UserMessage,
     is_context_overflow_error,
 };
@@ -1093,6 +1093,30 @@ impl FfiSession {
             self.agent.steer_meta(id, text);
         } else {
             self.agent.steer(id, text);
+        }
+        true
+    }
+
+    pub(crate) fn steer_parts(&self, id: String, content: Vec<ContentPart>, is_meta: bool) -> bool {
+        if content.is_empty() {
+            return false;
+        }
+        let state = self.run_state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.closed {
+            return false;
+        }
+        let can_steer = match state.active.as_ref().map(|active| active.phase) {
+            Some(ActiveRunPhase::PreparingPrompt) => true,
+            Some(ActiveRunPhase::Prompting) => self.agent.is_running(),
+            Some(ActiveRunPhase::Settling) | None => false,
+        };
+        if !can_steer {
+            return false;
+        }
+        if is_meta {
+            self.agent.steer_meta_parts(id, content);
+        } else {
+            self.agent.steer_with_parts(id, content);
         }
         true
     }
