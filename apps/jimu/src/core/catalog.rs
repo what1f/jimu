@@ -120,7 +120,10 @@ impl ProviderStore {
                 context_window: m.context_window,
                 max_output_tokens: m.max_output_tokens,
                 supports_images: Some(m.supports_images),
+                supports_reasoning: None,
                 thinking_levels: (!levels.is_empty()).then_some(levels),
+                cost: None,
+                compat: None,
             };
             if let Some(manual) = route
                 .models

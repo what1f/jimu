@@ -664,6 +664,7 @@ fn jimu_native_harness_approval_context_queue_and_wakeup_e2e() {
             api: ApiKind::OpenaiResponses,
             provider: "mock".into(),
             model: "mock-model".into(),
+            endpoint: None,
             response_id: None,
             thinking_level: None,
             usage: Usage {
@@ -873,10 +874,11 @@ fn slash_paths_skills_and_highlight_e2e() {
     )
     .unwrap();
 
-    let submitted = Arc::new(Mutex::new(Vec::<String>::new()));
+    type CapturedTurn = (String, Vec<String>);
+    let submitted = Arc::new(Mutex::new(Vec::<CapturedTurn>::new()));
     let submitted_clone = Arc::clone(&submitted);
 
-    struct CaptureProvider(Arc<Mutex<Vec<String>>>);
+    struct CaptureProvider(Arc<Mutex<Vec<CapturedTurn>>>);
     impl jimu_ai::StreamProvider for CaptureProvider {
         fn stream(
             &self,
@@ -884,25 +886,34 @@ fn slash_paths_skills_and_highlight_e2e() {
             context: &jimu_ai::TranscriptContext,
             _options: jimu_ai::SimpleStreamOptions,
         ) -> jimu_ai::AssistantEventStream {
+            let text_of = |u: &jimu_ai::UserMessage| {
+                u.content
+                    .iter()
+                    .filter_map(|p| match p {
+                        jimu_ai::ContentPart::Text(t) => Some(t.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n")
+            };
             let last_user = context
                 .messages
                 .iter()
                 .rev()
                 .find_map(|m| match m {
-                    jimu_ai::Message::User(u) => Some(
-                        u.content
-                            .iter()
-                            .filter_map(|p| match p {
-                                jimu_ai::ContentPart::Text(t) => Some(t.text.as_str()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join("\n"),
-                    ),
+                    jimu_ai::Message::User(u) if !u.is_meta => Some(text_of(u)),
                     _ => None,
                 })
                 .unwrap_or_default();
-            self.0.lock().unwrap().push(last_user);
+            let meta_msgs = context
+                .messages
+                .iter()
+                .filter_map(|m| match m {
+                    jimu_ai::Message::User(u) if u.is_meta => Some(text_of(u)),
+                    _ => None,
+                })
+                .collect();
+            self.0.lock().unwrap().push((last_user, meta_msgs));
             let msg = jimu_ai::AssistantMessage {
                 content: vec![jimu_ai::AssistantBlock::Text(jimu_ai::TextContent::plain(
                     "ack",
@@ -910,6 +921,7 @@ fn slash_paths_skills_and_highlight_e2e() {
                 api: model.api.clone(),
                 provider: model.provider.clone(),
                 model: model.id.clone(),
+                endpoint: None,
                 response_id: None,
                 thinking_level: None,
                 usage: jimu_ai::Usage::default(),
@@ -1008,25 +1020,50 @@ fn slash_paths_skills_and_highlight_e2e() {
         "expected /review token to be highlighted with accent_skill"
     );
 
-    // 5. Submitting `/review src/main.rs` expands SKILL.md with `$ARGUMENTS` for the model while
-    // keeping the transcript bubble concise.
+    // 5. Submitting `/review src/main.rs` passes the raw user text through while `jimu-kit`
+    // expands SKILL.md with `$ARGUMENTS` in a hidden `is_meta = true` message for the model.
     ui.send(Event::Paste(" src/main.rs".into()));
     ui.key(KeyCode::Enter, KeyModifiers::NONE);
 
     let sent = submitted.lock().unwrap();
     assert_eq!(sent.len(), 4, "sent={sent:?}");
-    assert_eq!(sent[0], " /Users/example/demo.png");
-    assert_eq!(sent[1], "/Users/example/demo.png");
-    assert_eq!(sent[2], "/tmp");
+    assert_eq!(sent[0].0, " /Users/example/demo.png");
+    assert_eq!(sent[1].0, "/Users/example/demo.png");
+    assert_eq!(sent[2].0, "/tmp");
+    assert_eq!(
+        sent[3].0, "/review src/main.rs",
+        "non-meta user message should preserve raw invocation"
+    );
     assert!(
-        sent[3].contains("<skill name=\"review\"")
-            && sent[3].contains("Review target: src/main.rs"),
-        "expected expanded skill body: {}",
-        sent[3]
+        sent[3].1.iter().any(|meta| {
+            meta.contains("<skill name=\"review\"") && meta.contains("Review target: src/main.rs")
+        }),
+        "expected expanded skill body in hidden meta message: {:?}",
+        sent[3].1
+    );
+    assert!(
+        ui.screen().contains("/review src/main.rs"),
+        "expected raw /review invocation in transcript: {}",
+        ui.screen()
     );
     assert!(
         !ui.screen().contains("Review target: src/main.rs"),
         "expanded SKILL.md body should not flood the user bubble"
+    );
+    let restored = jimu_tui::jimu::JimuHarness::new(Arc::clone(&session)).initial_history();
+    assert!(
+        restored.iter().any(|h| matches!(
+            h,
+            jimu_tui::harness::HistoryMessage::User { text, .. } if text == "/review src/main.rs"
+        )),
+        "replayed history must keep raw /review invocation: {restored:?}"
+    );
+    assert!(
+        !restored.iter().any(|h| matches!(
+            h,
+            jimu_tui::harness::HistoryMessage::User { text, .. } if text.contains("Review target:")
+        )),
+        "replayed history must never leak expanded SKILL.md body: {restored:?}"
     );
 
     // 6. Inline argument autocomplete works for `/model ` and `/effort `.
@@ -1102,6 +1139,7 @@ fn branched_session_tree_stays_compact_and_focuses_active_leaf_e2e() {
             api: ApiKind::OpenaiResponses,
             provider: "mock".into(),
             model: "mock-model".into(),
+            endpoint: None,
             response_id: None,
             thinking_level: None,
             usage: Usage::default(),
@@ -1261,6 +1299,7 @@ fn new_session_while_turn_running_resets_tui_to_idle_e2e() {
                         api: ApiKind::OpenaiResponses,
                         provider: "mock".into(),
                         model: "mock-model".into(),
+                        endpoint: None,
                         response_id: None,
                         thinking_level: None,
                         usage: Usage::default(),
@@ -1285,6 +1324,7 @@ fn new_session_while_turn_running_resets_tui_to_idle_e2e() {
                     api: ApiKind::OpenaiResponses,
                     provider: "mock".into(),
                     model: "mock-model".into(),
+                    endpoint: None,
                     response_id: None,
                     thinking_level: None,
                     usage: Usage::default(),
@@ -2280,6 +2320,7 @@ fn image_retry_relative_cwd_multiline_dedup_and_batch_cap_e2e() {
                 api: ApiKind::OpenaiResponses,
                 provider: "mock".into(),
                 model: "mock-model".into(),
+                endpoint: None,
                 response_id: None,
                 thinking_level: None,
                 usage: Usage::default(),
@@ -3207,4 +3248,598 @@ fn whitespace_only_text_deltas_and_leading_blank_lines_do_not_leave_ghost_gaps()
         .filter(|line| line.contains(" AM") || line.contains(" PM"))
         .count();
     assert_eq!(ts_rows, 2, "unexpected ghost timestamp:\n{screen}");
+}
+
+#[cfg(feature = "jimu")]
+#[test]
+fn double_steer_idle_race_abort_usage_and_metadata_e2e() {
+    use futures_channel::oneshot;
+    use futures_util::StreamExt;
+    use jimu_tui::harness::{ShellCap, TuiHarness, UserInput};
+    use jimu_tui::jimu::JimuHarness;
+    use std::sync::atomic::AtomicBool;
+
+    let release_first = Arc::new(Mutex::new(None::<oneshot::Sender<()>>));
+    let release_first_cb = Arc::clone(&release_first);
+    let seen_prompts = Arc::new(Mutex::new(Vec::<String>::new()));
+    let seen_prompts_cb = Arc::clone(&seen_prompts);
+    let call_count = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let call_count_cb = Arc::clone(&call_count);
+
+    struct GatedUsageProvider {
+        release_first: Arc<Mutex<Option<oneshot::Sender<()>>>>,
+        seen: Arc<Mutex<Vec<String>>>,
+        calls: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl jimu_ai::StreamProvider for GatedUsageProvider {
+        fn stream(
+            &self,
+            model: &jimu_ai::Model,
+            context: &jimu_ai::TranscriptContext,
+            _options: jimu_ai::SimpleStreamOptions,
+        ) -> jimu_ai::AssistantEventStream {
+            let last_user = context
+                .messages
+                .iter()
+                .rev()
+                .find_map(|m| match m {
+                    jimu_ai::Message::User(u) if !u.is_meta => Some(
+                        u.content
+                            .iter()
+                            .filter_map(|p| match p {
+                                jimu_ai::ContentPart::Text(t) => Some(t.text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    ),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            self.seen.lock().unwrap().push(last_user.clone());
+            let idx = self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let usage = jimu_ai::Usage {
+                input: 100,
+                output: 25,
+                total_tokens: 125,
+                cost_total: 0.01,
+                ..Default::default()
+            };
+            let msg = jimu_ai::AssistantMessage {
+                content: vec![jimu_ai::AssistantBlock::Text(jimu_ai::TextContent::plain(
+                    format!("reply:{last_user}"),
+                ))],
+                api: model.api.clone(),
+                provider: model.provider.clone(),
+                model: model.id.clone(),
+                endpoint: None,
+                response_id: None,
+                thinking_level: None,
+                usage,
+                stop_reason: jimu_ai::StopReason::Stop,
+                error_message: None,
+                diagnostics: Vec::new(),
+                timestamp: (idx as u64) + 1,
+                duration_ms: None,
+            };
+            if idx == 0 {
+                let (tx, rx) = oneshot::channel();
+                *self.release_first.lock().unwrap() = Some(tx);
+                Box::pin(futures_util::stream::unfold(
+                    (Some(rx), Some(msg)),
+                    |(mut rx_opt, mut msg_opt)| async move {
+                        if let Some(rx) = rx_opt.take() {
+                            let _ = rx.await;
+                            let partial = msg_opt.clone().unwrap();
+                            return Some((
+                                jimu_ai::AssistantMessageEvent::Start { partial },
+                                (None, msg_opt),
+                            ));
+                        }
+                        let done = msg_opt.take()?;
+                        Some((
+                            jimu_ai::AssistantMessageEvent::Done {
+                                reason: jimu_ai::StopReason::Stop,
+                                message: done,
+                            },
+                            (None, None),
+                        ))
+                    },
+                ))
+            } else {
+                Box::pin(futures_util::stream::iter([
+                    jimu_ai::AssistantMessageEvent::Start {
+                        partial: msg.clone(),
+                    },
+                    jimu_ai::AssistantMessageEvent::Done {
+                        reason: jimu_ai::StopReason::Stop,
+                        message: msg,
+                    },
+                ]))
+            }
+        }
+    }
+
+    let mut model = jimu_ai::Model::new(
+        "single-model-id",
+        "demo",
+        jimu_ai::ApiKind::OpenaiCompletions,
+        "http://127.0.0.1:1/v1",
+    );
+    model.name = "Single Display Model".into();
+    let mut cfg = jimu_kit::KitSessionConfig::new(model.clone());
+    cfg.thinking_level = jimu_ai::ThinkingLevel::High;
+    cfg.fast = true;
+    let session = Arc::new(
+        jimu_kit::KitSession::new(
+            Arc::new(GatedUsageProvider {
+                release_first: release_first_cb,
+                seen: seen_prompts_cb,
+                calls: call_count_cb,
+            }),
+            cfg,
+        )
+        .unwrap(),
+    );
+
+    let branch_resolver_called = Arc::new(AtomicBool::new(false));
+    let branch_flag = Arc::clone(&branch_resolver_called);
+    let fallback_model = model.clone();
+    let harness = Arc::new(
+        JimuHarness::new(Arc::clone(&session))
+            .with_branch_model_resolver(Arc::new(move |_| {
+                branch_flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                Some(fallback_model.clone())
+            }))
+            .with_shell_env_provider(Arc::new(|| {
+                (
+                    vec![
+                        ("JIMU_TEST_INJECTED".into(), "ok_env".into()),
+                        ("OSC7577_TOKEN".into(), "must_be_stripped".into()),
+                    ],
+                    vec!["JIMU_TEST_REMOVED".into()],
+                )
+            })),
+    );
+
+    // 1. Single-model harness exposes metadata without ModelPickerCap.
+    assert!(harness.capabilities().model_picker.is_none());
+    let meta = harness.session_metadata();
+    assert_eq!(meta.model_name.as_deref(), Some("Single Display Model"));
+    assert_eq!(meta.effort.as_deref(), Some("high"));
+    assert!(meta.fast_mode);
+    assert!(meta.session_id.is_some());
+
+    // 2. Shell env provider applies set_vars, removes removed_vars, and strips OSC7577_TOKEN.
+    let shell_res = futures_executor::block_on(harness.run_shell(
+        "printf '%s|%s' \"$JIMU_TEST_INJECTED\" \"${OSC7577_TOKEN:-none}\"".into(),
+        Arc::new(AtomicBool::new(false)),
+    ))
+    .unwrap();
+    assert_eq!(shell_res.output, "ok_env|none");
+
+    // 3. Double steering during active turn + idle-race steering both execute in FIFO order.
+    let mut stream = harness.subscribe();
+    let mut last_usage = UsageStats::default();
+    futures_executor::block_on(async {
+        harness.submit(UserInput::text("turn-0")).await.unwrap();
+        // Pump until turn-0 starts and gates on `release_first`.
+        while release_first.lock().unwrap().is_none() {
+            if let Some(TuiEvent::UsageUpdate(u)) = stream.next().await {
+                last_usage = u;
+            }
+        }
+        // Enqueue two steering messages while turn-0 is active.
+        harness.steer(UserInput::text("steer-1")).await.unwrap();
+        harness.steer(UserInput::text("steer-2")).await.unwrap();
+        // Release turn-0; both steers must drain in strict FIFO order without getting stuck.
+        release_first
+            .lock()
+            .unwrap()
+            .take()
+            .unwrap()
+            .send(())
+            .unwrap();
+        loop {
+            match stream.next().await {
+                Some(TuiEvent::TurnEnded)
+                    if seen_prompts.lock().unwrap().len() >= 3
+                        && session.pending_inputs().is_empty() =>
+                {
+                    break;
+                }
+                Some(TuiEvent::UsageUpdate(u)) => last_usage = u,
+                Some(_) => {}
+                None => panic!("stream ended early"),
+            }
+        }
+        // Enqueue two steers while idle (simulating turn-end race window): WakeQueue +
+        // run_queued_turn_stream must automatically drain both in strict FIFO order!
+        harness
+            .steer(UserInput::text("idle-steer-1"))
+            .await
+            .unwrap();
+        harness
+            .steer(UserInput::text("idle-steer-2"))
+            .await
+            .unwrap();
+        loop {
+            match stream.next().await {
+                Some(TuiEvent::TurnEnded)
+                    if seen_prompts.lock().unwrap().len() >= 5
+                        && session.pending_inputs().is_empty() =>
+                {
+                    break;
+                }
+                Some(TuiEvent::UsageUpdate(u)) => last_usage = u,
+                Some(_) => {}
+                None => panic!("stream ended early on idle steers"),
+            }
+        }
+        // Abort clears queued items and preserves cumulative session usage.
+        harness.abort().await;
+        assert!(session.pending_inputs().is_empty());
+    });
+
+    assert_eq!(
+        *seen_prompts.lock().unwrap(),
+        vec![
+            "turn-0",
+            "steer-1",
+            "steer-2",
+            "idle-steer-1",
+            "idle-steer-2"
+        ],
+        "all turns and consecutive steers must execute in strict FIFO order"
+    );
+    assert_eq!(
+        last_usage.input_tokens, 500,
+        "UsageUpdate must accumulate across all 5 turns (not reset to single-request usage)"
+    );
+    assert_eq!(last_usage.output_tokens, 125);
+    assert_eq!(harness.initial_usage().input_tokens, 500);
+}
+
+#[test]
+fn queue_edit_preserves_images_and_busy_enter_does_not_reorder_e2e() {
+    use jimu_tui::harness::{
+        HarnessCapabilities, InputImage, QueueCap, QueuedItem, TuiHarness, UserInput,
+    };
+
+    struct ImageQueueHarness {
+        tx: Mutex<Option<mpsc::UnboundedSender<TuiEvent>>>,
+        items: Mutex<Vec<(QueuedItem, UserInput)>>,
+        steers: Mutex<Vec<UserInput>>,
+    }
+
+    impl ImageQueueHarness {
+        fn snapshot(&self) -> Vec<QueuedItem> {
+            self.items
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|(q, _)| q.clone())
+                .collect()
+        }
+        fn emit(&self, ev: TuiEvent) {
+            if let Some(tx) = self.tx.lock().unwrap().as_ref() {
+                let _ = tx.unbounded_send(ev);
+            }
+        }
+    }
+
+    impl QueueCap for ImageQueueHarness {
+        fn pending_inputs(&self) -> Vec<QueuedItem> {
+            self.snapshot()
+        }
+        fn remove_queued(&self, id: &str) -> bool {
+            let mut items = self.items.lock().unwrap();
+            let before = items.len();
+            items.retain(|(q, _)| q.id != id);
+            items.len() != before
+        }
+        fn take_queued(&self, id: &str) -> Option<UserInput> {
+            let mut items = self.items.lock().unwrap();
+            let pos = items.iter().position(|(q, _)| q.id == id)?;
+            Some(items.remove(pos).1)
+        }
+    }
+
+    impl TuiHarness for ImageQueueHarness {
+        fn submit(&self, _input: UserInput) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn subscribe(&self) -> BoxEventStream {
+            let (tx, rx) = mpsc::unbounded();
+            *self.tx.lock().unwrap() = Some(tx);
+            Box::pin(rx)
+        }
+        fn abort(&self) -> BoxFuture<'_, ()> {
+            Box::pin(async {})
+        }
+        fn steer(&self, input: UserInput) -> BoxFuture<'_, Result<(), String>> {
+            self.steers.lock().unwrap().push(input);
+            Box::pin(async { Ok(()) })
+        }
+        fn capabilities(&self) -> HarnessCapabilities<'_> {
+            HarnessCapabilities {
+                queue: Some(self),
+                ..Default::default()
+            }
+        }
+    }
+
+    let first_input = UserInput {
+        text: "check screenshot".into(),
+        images: vec![InputImage {
+            mime_type: "image/png".into(),
+            data: vec![1, 2, 3, 4],
+            label: None,
+        }],
+    };
+    let harness = Arc::new(ImageQueueHarness {
+        tx: Mutex::new(None),
+        items: Mutex::new(vec![
+            (
+                QueuedItem {
+                    id: "q1".into(),
+                    is_steering: true,
+                    text: "check screenshot".into(),
+                },
+                first_input,
+            ),
+            (
+                QueuedItem {
+                    id: "q2".into(),
+                    is_steering: true,
+                    text: "second item".into(),
+                },
+                UserInput::text("second item"),
+            ),
+        ]),
+        steers: Mutex::new(Vec::new()),
+    });
+
+    let app = TuiApp::new(
+        Arc::clone(&harness) as Arc<dyn TuiHarness>,
+        TuiAppConfig {
+            screen_mode: ScreenMode::Fullscreen,
+            theme_kind: ThemeKind::Dark,
+            ..Default::default()
+        },
+    );
+    let mut ui = TestUi::start(app);
+    // Enter running state with 2 queued items.
+    harness.emit(TuiEvent::TurnStarted);
+    harness.emit(TuiEvent::QueueChanged(harness.snapshot()));
+    ui.settle();
+
+    // Pressing Enter on empty composer while running MUST NOT take q1 and re-steer it to the back.
+    ui.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert!(
+        harness.steers.lock().unwrap().is_empty(),
+        "busy Enter must not reorder queued steering item"
+    );
+    assert_eq!(harness.snapshot().len(), 2);
+    assert_eq!(harness.snapshot()[0].id, "q1");
+
+    // Focus queue pane (Up on empty composer) and press Enter to edit q1: must restore BOTH text and [Image #1]!
+    ui.key(KeyCode::Up, KeyModifiers::NONE);
+    ui.key(KeyCode::Enter, KeyModifiers::NONE);
+    let screen = ui.screen();
+    assert!(
+        screen.contains("Image #1") && screen.contains("check screenshot"),
+        "editing queued item with image must restore both image chip and text:\n{screen}"
+    );
+    assert_eq!(harness.snapshot().len(), 1);
+    assert_eq!(harness.snapshot()[0].id, "q2");
+}
+
+#[cfg(feature = "jimu")]
+#[test]
+fn history_replay_steered_order_interrupted_tool_and_search_cards_e2e() {
+    use jimu_tui::harness::{ContextMeterSnapshot, HistoryMessage, TuiHarness};
+    use jimu_tui::jimu::JimuHarness;
+
+    let model = jimu_ai::Model::new(
+        "demo-model",
+        "demo",
+        jimu_ai::ApiKind::OpenaiCompletions,
+        "http://127.0.0.1:1/v1",
+    );
+    let session_dir = std::env::temp_dir().join(format!("jimu-tui-replay-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&session_dir);
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let jsonl = session_dir.join("session.jsonl");
+    let store = Arc::new(jimu_session::JsonlSessionStore::new(&jsonl));
+    let mut mgr = jimu_session::SessionManager::open(
+        store.clone(),
+        jimu_session::SessionConfig::new("", Vec::new()),
+    )
+    .unwrap();
+
+    let mut steered_user = jimu_ai::UserMessage::text("mid-turn steer", 1);
+    steered_user.steered = true;
+    mgr.append_message(jimu_agent::AgentMessage::Llm(jimu_ai::Message::User(
+        steered_user,
+    )))
+    .unwrap();
+
+    let grep_args: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(json!({"pattern": "needle", "path": "src"})).unwrap();
+    let find_args: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(json!({"pattern": "*.rs", "path": "src"})).unwrap();
+    let read_args: serde_json::Map<String, serde_json::Value> =
+        serde_json::from_value(json!({"path": "src/interrupted.rs"})).unwrap();
+
+    mgr.append_message(jimu_agent::AgentMessage::Llm(jimu_ai::Message::Assistant(
+        jimu_ai::AssistantMessage {
+            content: vec![
+                jimu_ai::AssistantBlock::Thinking(jimu_ai::ThinkingContent {
+                    thinking: "first thought".into(),
+                    thinking_signature: None,
+                    redacted: false,
+                }),
+                jimu_ai::AssistantBlock::Text(jimu_ai::TextContent::plain("before tools")),
+                jimu_ai::AssistantBlock::ToolCall(jimu_ai::ToolCall {
+                    id: "c_grep".into(),
+                    name: "grep".into(),
+                    arguments: grep_args,
+                    thought_signature: None,
+                    item_id: None,
+                    namespace: None,
+                    arguments_error: None,
+                }),
+                jimu_ai::AssistantBlock::ToolCall(jimu_ai::ToolCall {
+                    id: "c_find".into(),
+                    name: "find".into(),
+                    arguments: find_args,
+                    thought_signature: None,
+                    item_id: None,
+                    namespace: None,
+                    arguments_error: None,
+                }),
+                jimu_ai::AssistantBlock::ToolCall(jimu_ai::ToolCall {
+                    id: "c_interrupted".into(),
+                    name: "read".into(),
+                    arguments: read_args,
+                    thought_signature: None,
+                    item_id: None,
+                    namespace: None,
+                    arguments_error: None,
+                }),
+            ],
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            endpoint: None,
+            response_id: None,
+            thinking_level: None,
+            usage: jimu_ai::Usage::default(),
+            stop_reason: jimu_ai::StopReason::ToolUse,
+            error_message: None,
+            diagnostics: Vec::new(),
+            timestamp: 2,
+            duration_ms: None,
+        },
+    )))
+    .unwrap();
+    mgr.append_message(jimu_agent::AgentMessage::Llm(jimu_ai::Message::ToolResult(
+        jimu_ai::ToolResultMessage {
+            tool_call_id: "c_grep".into(),
+            tool_name: "grep".into(),
+            content: vec![jimu_ai::ContentPart::Text(jimu_ai::TextContent::plain(
+                "src/lib.rs:12:needle",
+            ))],
+            is_error: false,
+            timestamp: 3,
+        },
+    )))
+    .unwrap();
+    mgr.append_message(jimu_agent::AgentMessage::Llm(jimu_ai::Message::ToolResult(
+        jimu_ai::ToolResultMessage {
+            tool_call_id: "c_find".into(),
+            tool_name: "find".into(),
+            content: vec![jimu_ai::ContentPart::Text(jimu_ai::TextContent::plain(
+                "src/lib.rs",
+            ))],
+            is_error: false,
+            timestamp: 4,
+        },
+    )))
+    .unwrap();
+    // Intentionally omit ToolResult for `c_interrupted` to simulate an aborted turn.
+
+    struct DummyProvider;
+    impl jimu_ai::StreamProvider for DummyProvider {
+        fn stream(
+            &self,
+            _model: &jimu_ai::Model,
+            _context: &jimu_ai::TranscriptContext,
+            _options: jimu_ai::SimpleStreamOptions,
+        ) -> jimu_ai::AssistantEventStream {
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+
+    let mut cfg = jimu_kit::KitSessionConfig::new(model);
+    cfg.store = Some(store);
+    let session = Arc::new(jimu_kit::KitSession::new(Arc::new(DummyProvider), cfg).unwrap());
+    let harness = Arc::new(JimuHarness::new(session));
+
+    let history = harness.initial_history();
+    assert_eq!(history.len(), 6, "history={history:?}");
+    assert!(matches!(
+        &history[0],
+        HistoryMessage::User { text, steered: true } if text == "mid-turn steer"
+    ));
+    assert!(matches!(
+        &history[1],
+        HistoryMessage::Assistant { thinking: Some(t), text, .. } if t == "first thought" && text.is_empty()
+    ));
+    assert!(matches!(
+        &history[2],
+        HistoryMessage::Assistant { thinking: None, text, .. } if text == "before tools"
+    ));
+    assert!(matches!(&history[3], HistoryMessage::Tool { name, .. } if name == "grep"));
+    assert!(matches!(&history[4], HistoryMessage::Tool { name, .. } if name == "find"));
+    assert!(matches!(
+        &history[5],
+        HistoryMessage::Tool { call_id, name, .. } if call_id == "c_interrupted" && name == "read"
+    ));
+
+    // Render restored history into TuiApp and confirm dedicated Search cards + no fake 0ms duration.
+    let app = TuiApp::new(
+        harness,
+        TuiAppConfig {
+            screen_mode: ScreenMode::Fullscreen,
+            theme_kind: ThemeKind::Dark,
+            ..Default::default()
+        },
+    );
+    let mut ui = TestUi::start(app);
+    let screen = ui.screen();
+    assert!(
+        screen.contains("Searched 2 patterns, Read 1 file"),
+        "grep + find + interrupted read should group under VerbGroupKind::Search + File:\n{screen}"
+    );
+    assert!(
+        screen.contains("demo-model"),
+        "single-model harness without ModelPickerCap must populate model in status bar:\n{screen}"
+    );
+    assert!(
+        !screen.contains("(0ms)"),
+        "replayed history tools must never display fake 0ms elapsed time:\n{screen}"
+    );
+    // Expand folded verb group (Ctrl+O) to inspect individual Search cards + interrupted Read card.
+    ui.key(KeyCode::Char('o'), KeyModifiers::CONTROL);
+    let expanded = ui.screen();
+    assert!(
+        expanded.contains("Search \"needle\" in src (1 match)")
+            && expanded.contains("Search *.rs in src (1 file)")
+            && expanded.contains("Read 1 file"),
+        "expanded replay must show dedicated Search cards and interrupted Read call:\n{expanded}"
+    );
+    assert!(
+        !expanded.contains("(0ms)"),
+        "expanded replayed tools must never display fake 0ms elapsed time:\n{expanded}"
+    );
+
+    // Unified ContextMeterSnapshot::used_percent helper.
+    let snap = ContextMeterSnapshot {
+        tokens: Some(50_000),
+        estimated_tokens: 10_000,
+        context_window: 200_000,
+        percent: None,
+        compaction_threshold: None,
+    };
+    assert!((snap.used_percent() - 25.0).abs() < 1e-6);
+    let snap_override = ContextMeterSnapshot {
+        percent: Some(42.5),
+        ..snap
+    };
+    assert!((snap_override.used_percent() - 42.5).abs() < 1e-6);
+
+    let _ = std::fs::remove_dir_all(&session_dir);
 }

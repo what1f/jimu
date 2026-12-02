@@ -1256,9 +1256,13 @@ struct JimuKitE2ETests {
         let echo = JimuTool(name: "deferred_echo", description: "Echo", parameters: ["type": "object"]) {
             _, _ in .text("called directly")
         }
-        var config = JimuConfiguration(model: testModel(), tools: [echo], httpClient: mockClient)
-        config.skillDiscovery = discovery
-        config.autoDeferThresholdBytes = 0
+        let config = JimuConfiguration(
+            model: testModel(),
+            tools: [echo],
+            skillDiscovery: discovery,
+            autoDeferThresholdBytes: 0,
+            httpClient: mockClient
+        )
         let agent = try await JimuAgent.open(configuration: config)
         let events = try await collectEvents(try await agent.prompt("Use $fixture-skill"))
         let delegated = try #require(events.compactMap { event -> JimuToolOutput? in
@@ -1272,7 +1276,9 @@ struct JimuKitE2ETests {
         let toolNames = body["tools"]?.arrayValue?.compactMap { $0["function"]?["name"]?.stringValue }
         #expect(toolNames?.contains("call_tool") == true)
         #expect(toolNames?.contains("deferred_echo") == false)
-        #expect(String(decoding: request.body, as: UTF8.self).contains("<skill_mention"))
+        let userContent = body["messages"]?.arrayValue?.first?["content"]?.stringValue ?? ""
+        #expect(userContent.contains(#"<skill name="fixture-skill""#))
+        #expect(userContent.contains("# Fixture"))
         #expect(try await agent.removeTools(named: ["deferred_echo"]) == 1)
         await agent.close()
     }
@@ -1885,5 +1891,115 @@ struct JimuKitE2ETests {
         #expect(lastBody.contains(pngBase64))
 
         await agent.close()
+    }
+
+    @Test("18. Thin KitSession fork restores model/thinking/fast, Codex models URL never doubles, and skill watch dirs reuse Rust truth")
+    func thinKitSessionForkCodexURLAndRustSkillWatchE2E() async throws {
+        // 1. Fork restores earlier branch's model, reasoning effort, and fast flag via KitSession.
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jimu-3c-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let journalURL = tmpDir.appendingPathComponent("fork-state.jsonl")
+        let mockClient = MockSSEClient(handlers: [
+            { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "Turn 1")) },
+            { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "Turn 2")) },
+            { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "Turn 3")) },
+        ])
+        let initialModel = testModel(id: "model-alpha")
+        let switchedModel = testModel(id: "model-beta")
+        let agent = try await JimuAgent.open(
+            configuration: JimuConfiguration(
+                model: initialModel,
+                systemPrompt: "Fork restore test",
+                thinkingLevel: .low,
+                fast: false,
+                enableDeferredGateway: false,
+                persistenceURL: journalURL,
+                httpClient: mockClient
+            )
+        )
+        _ = try await collectEvents(try await agent.prompt("First"))
+        let leafAfterTurn1 = try #require(try await agent.entries().last?.id)
+
+        try await agent.setModel(switchedModel)
+        try await agent.setReasoningEffort(.high)
+        try await agent.setFast(true)
+        _ = try await collectEvents(try await agent.prompt("Second"))
+        #expect(try await agent.currentModel().id == "model-beta")
+        #expect(try await agent.currentReasoningEffort() == .high)
+        #expect(try await agent.isFast() == true)
+
+        try await agent.fork(entryID: leafAfterTurn1)
+        #expect(try await agent.currentModel().id == "model-alpha")
+        #expect(try await agent.currentReasoningEffort() == .low)
+        #expect(try await agent.isFast() == false)
+        _ = try await collectEvents(try await agent.prompt("Third"))
+        let reqs = await mockClient.recordedRequests()
+        let req2Obj = try JSONSerialization.jsonObject(with: reqs[2].body) as! [String: Any]
+        #expect(req2Obj["model"] as? String == "model-alpha")
+        await agent.close()
+
+        // 2. Codex availableModels() with .../codex/models baseURL must NOT double-append /codex/models.
+        let futureExp = Date().addingTimeInterval(3600).timeIntervalSince1970
+        let jwtPayload = try JSONSerialization.data(withJSONObject: [
+            "exp": futureExp,
+            "https://api.openai.com/auth": ["chatgpt_account_id": "acct_nodup"],
+        ])
+        let b64 = jwtPayload.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+        let jwt = "eyJhbGciOiJub25lIn0.\(b64).sig"
+        let codexMock = MockSSEClient(handlers: [
+            { req, _ in
+                #expect(req.url.path == "/backend-api/codex/models")
+                return MockSSEClient.sseResponse(chunks: [
+                    #"{"models":[{"slug":"m-low","priority":20,"visibility":"list"},{"slug":"m-top","priority":1,"visibility":"list"},{"slug":"m-hide","priority":0,"visibility":"hide"}]}"#
+                ])
+            },
+        ])
+        let subscription = JimuCodexSubscription(
+            credentials: { JimuCodexCredentials(accessToken: jwt, accountID: "acct_nodup") },
+            onRefresh: { _ in },
+            httpClient: codexMock,
+            allowedBaseURL: URL(string: "https://chatgpt.com/backend-api/codex/models")!
+        )
+        let models = try await subscription.availableModels(clientVersion: "1.2.3")
+        #expect(models.map(\.id) == ["m-top", "m-low"])
+
+        // 3. Skill watchDirectories & JimuSkillCatalog(config:) reuse Rust collect_skill_watch_dirs
+        // including homeDirOverride and bundledRoots.
+        let fakeHome = tmpDir.appendingPathComponent("home", isDirectory: true)
+        let userSkillDir = fakeHome.appendingPathComponent(".agents/skills/user-one", isDirectory: true)
+        let bundledRoot = tmpDir.appendingPathComponent("bundled", isDirectory: true)
+        let bundledSkillDir = bundledRoot.appendingPathComponent("bundle-one", isDirectory: true)
+        let missingRoot = tmpDir.appendingPathComponent("future-root/skills", isDirectory: true)
+        try FileManager.default.createDirectory(at: userSkillDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: bundledSkillDir, withIntermediateDirectories: true)
+        try "---\nname: user-one\ndescription: User skill\n---\n# User\n"
+            .write(to: userSkillDir.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+        try "---\nname: bundle-one\ndescription: Bundled skill\n---\n# Bundled\n"
+            .write(to: bundledSkillDir.appendingPathComponent("SKILL.md"), atomically: true, encoding: .utf8)
+
+        let skillConfig = JimuSkillDiscovery.Configuration(
+            includeAgentsSkills: true,
+            includeUserSkills: true,
+            homeDirOverride: fakeHome,
+            extraRoots: [missingRoot],
+            bundledRoots: [bundledRoot]
+        )
+        let watchDirs = try JimuSkillDiscovery.watchDirectories(config: skillConfig)
+            .map { $0.resolvingSymlinksInPath().path }
+        let canonicalTmp = tmpDir.resolvingSymlinksInPath().path
+        #expect(watchDirs.contains(canonicalTmp)) // nearest existing ancestor of missingRoot
+        #expect(watchDirs.contains(userSkillDir.resolvingSymlinksInPath().path))
+        #expect(watchDirs.contains(bundledSkillDir.resolvingSymlinksInPath().path))
+
+        let scopedCatalog = JimuSkillCatalog(config: skillConfig)
+        let discovered = try await scopedCatalog.discover()
+        #expect(Set(discovered.skills.map(\.name)) == Set(["user-one", "bundle-one"]))
+        await scopedCatalog.close()
     }
 }

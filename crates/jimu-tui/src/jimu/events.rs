@@ -7,10 +7,10 @@ use crate::harness::{
 };
 use jimu_agent::{AgentEvent, AgentMessage, AgentToolResult, QueuedInputKind, QueuedInputSummary};
 use jimu_ai::{
-    AssistantBlock, AssistantMessageEvent, ContentPart, ImageContent, Message, TextContent, Usage,
+    AssistantBlock, AssistantMessageEvent, ContentPart, ImageContent, Message, TextContent,
 };
 use jimu_kit::KitEvent;
-use jimu_session::{ContextUsage, SessionEvent};
+use jimu_session::{ContextUsage, SessionEvent, SessionUsageSummary};
 use serde_json::Value;
 use std::collections::HashMap;
 
@@ -105,27 +105,16 @@ pub(crate) fn parts_to_text(parts: &[ContentPart]) -> String {
 
 /// Format user message content parts for transcript display, preserving numbered `[Image #N]` chips.
 pub(crate) fn user_parts_to_display(parts: &[ContentPart]) -> String {
-    let mut image_idx = 0usize;
-    let mut chips = Vec::new();
+    let mut image_count = 0usize;
     let mut texts = Vec::new();
     for part in parts {
         match part {
             ContentPart::Text(t) if !t.text.is_empty() => texts.push(t.text.as_str()),
             ContentPart::Text(_) => {}
-            ContentPart::Image(_) => {
-                image_idx += 1;
-                chips.push(format!("[Image #{image_idx}]"));
-            }
+            ContentPart::Image(_) => image_count += 1,
         }
     }
-    let body = texts.join("\n");
-    if chips.is_empty() {
-        body
-    } else if body.trim().is_empty() {
-        chips.join(" ")
-    } else {
-        format!("{} {}", chips.join(" "), body.trim())
-    }
+    crate::app::image_paste::format_user_display(&texts.join("\n"), image_count)
 }
 
 pub(crate) fn tool_result_to_output(result: AgentToolResult, is_error: bool) -> ToolOutput {
@@ -158,15 +147,20 @@ pub(crate) fn delegated_tool_name(
     None
 }
 
-pub(crate) fn usage_to_stats(u: &Usage) -> UsageStats {
+pub(crate) fn usage_summary_to_stats(summary: &SessionUsageSummary) -> UsageStats {
+    let total_tokens = summary
+        .total_input_tokens
+        .saturating_add(summary.total_output_tokens)
+        .saturating_add(summary.total_cache_read_input_tokens)
+        .saturating_add(summary.total_cache_creation_input_tokens);
     UsageStats {
-        input_tokens: u.input,
-        output_tokens: u.output,
-        cache_read_tokens: u.cache_read,
-        cache_write_tokens: u.cache_write,
-        reasoning_tokens: u.reasoning,
-        total_tokens: u.total_tokens,
-        cost_usd: u.cost_total,
+        input_tokens: summary.total_input_tokens,
+        output_tokens: summary.total_output_tokens,
+        cache_read_tokens: summary.total_cache_read_input_tokens,
+        cache_write_tokens: summary.total_cache_creation_input_tokens,
+        reasoning_tokens: None,
+        total_tokens,
+        cost_usd: summary.total_cost_usd,
     }
 }
 
@@ -188,87 +182,123 @@ pub(crate) fn queued_summary_to_item(q: QueuedInputSummary) -> QueuedItem {
     }
 }
 
-pub(crate) fn restore_history(messages: Vec<AgentMessage>) -> (Vec<HistoryMessage>, UsageStats) {
-    let mut out = Vec::new();
-    let mut total = UsageStats::default();
-    let mut call_args: HashMap<String, Value> = HashMap::new();
+pub(crate) fn restore_history(messages: Vec<AgentMessage>) -> Vec<HistoryMessage> {
+    enum ReplayItem {
+        Message(Box<AgentMessage>),
+        OrphanToolResult(String),
+    }
 
+    let mut tool_results: HashMap<String, jimu_ai::ToolResultMessage> = HashMap::new();
+    let mut items = Vec::with_capacity(messages.len());
     for msg in messages {
         if msg.is_meta() {
             continue;
         }
         match msg {
-            AgentMessage::Llm(Message::User(u)) => {
-                out.push(HistoryMessage::User {
-                    text: user_parts_to_display(&u.content),
-                    steered: false,
-                });
-            }
-            AgentMessage::Llm(Message::Assistant(a)) => {
-                total.input_tokens = total.input_tokens.saturating_add(a.usage.input);
-                total.output_tokens = total.output_tokens.saturating_add(a.usage.output);
-                total.cache_read_tokens =
-                    total.cache_read_tokens.saturating_add(a.usage.cache_read);
-                total.cache_write_tokens =
-                    total.cache_write_tokens.saturating_add(a.usage.cache_write);
-                total.total_tokens = total.total_tokens.saturating_add(a.usage.total_tokens);
-                total.cost_usd += a.usage.cost_total;
-                if let Some(r) = a.usage.reasoning {
-                    *total.reasoning_tokens.get_or_insert(0) += r;
-                }
-                let mut thinking_parts = Vec::new();
-                let mut text_parts = Vec::new();
-                for block in &a.content {
-                    match block {
-                        AssistantBlock::Thinking(t)
-                            if !t.redacted && !t.thinking.trim().is_empty() =>
-                        {
-                            thinking_parts.push(t.thinking.as_str());
-                        }
-                        AssistantBlock::Text(t) if !t.text.trim().is_empty() => {
-                            text_parts.push(t.text.as_str());
-                        }
-                        AssistantBlock::ToolCall(tc) => {
-                            call_args.insert(tc.id.clone(), Value::Object(tc.arguments.clone()));
-                        }
-                        _ => {}
-                    }
-                }
-                if !thinking_parts.is_empty() || !text_parts.is_empty() || a.error_message.is_some()
-                {
-                    out.push(HistoryMessage::Assistant {
-                        thinking: (!thinking_parts.is_empty()).then(|| thinking_parts.join("\n")),
-                        text: text_parts.join("\n"),
-                        error: a.error_message,
-                    });
-                }
-            }
             AgentMessage::Llm(Message::ToolResult(r)) => {
-                let args = call_args.remove(&r.tool_call_id).unwrap_or(Value::Null);
-                let effective_name = delegated_tool_name(&r.tool_name, Some(&args), None);
-                out.push(HistoryMessage::Tool {
-                    call_id: r.tool_call_id,
-                    name: r.tool_name,
-                    effective_name,
-                    args,
-                    output: ToolOutput {
-                        text: parts_to_text(&r.content),
-                        is_error: r.is_error,
-                        ..ToolOutput::default()
-                    },
-                });
+                let id = r.tool_call_id.clone();
+                tool_results.insert(id.clone(), r);
+                items.push(ReplayItem::OrphanToolResult(id));
             }
-            AgentMessage::Custom { content, .. } => {
-                out.push(HistoryMessage::Notice {
-                    level: NoticeLevel::Info,
-                    message: parts_to_text(&content),
-                });
-            }
-            AgentMessage::Llm(Message::System(_)) => {}
+            other => items.push(ReplayItem::Message(Box::new(other))),
         }
     }
 
-    (out, total)
+    let mut out = Vec::new();
+    for item in items {
+        match item {
+            ReplayItem::Message(msg) => match *msg {
+                AgentMessage::Llm(Message::User(u)) => {
+                    out.push(HistoryMessage::User {
+                        text: user_parts_to_display(&u.content),
+                        steered: u.steered,
+                    });
+                }
+                AgentMessage::Llm(Message::Assistant(a)) => {
+                    for block in a.content {
+                        match block {
+                            AssistantBlock::Thinking(t)
+                                if !t.redacted && !t.thinking.trim().is_empty() =>
+                            {
+                                out.push(HistoryMessage::Assistant {
+                                    thinking: Some(t.thinking),
+                                    text: String::new(),
+                                    error: None,
+                                });
+                            }
+                            AssistantBlock::Text(t) if !t.text.trim().is_empty() => {
+                                out.push(HistoryMessage::Assistant {
+                                    thinking: None,
+                                    text: t.text,
+                                    error: None,
+                                });
+                            }
+                            AssistantBlock::ToolCall(tc) => {
+                                let args = Value::Object(tc.arguments);
+                                if let Some(r) = tool_results.remove(&tc.id) {
+                                    let effective_name =
+                                        delegated_tool_name(&r.tool_name, Some(&args), None);
+                                    out.push(HistoryMessage::Tool {
+                                        call_id: r.tool_call_id,
+                                        name: r.tool_name,
+                                        effective_name,
+                                        args,
+                                        output: ToolOutput {
+                                            text: parts_to_text(&r.content),
+                                            is_error: r.is_error,
+                                            ..ToolOutput::default()
+                                        },
+                                    });
+                                } else {
+                                    let effective_name =
+                                        delegated_tool_name(&tc.name, Some(&args), None);
+                                    out.push(HistoryMessage::Tool {
+                                        call_id: tc.id,
+                                        name: tc.name,
+                                        effective_name,
+                                        args,
+                                        output: ToolOutput::default(),
+                                    });
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(err) = a.error_message {
+                        out.push(HistoryMessage::Notice {
+                            level: NoticeLevel::Error,
+                            message: err,
+                        });
+                    }
+                }
+                AgentMessage::Custom { content, .. } => {
+                    out.push(HistoryMessage::Notice {
+                        level: NoticeLevel::Info,
+                        message: parts_to_text(&content),
+                    });
+                }
+                AgentMessage::Llm(Message::System(_) | Message::ToolResult(_)) => {}
+            },
+            ReplayItem::OrphanToolResult(call_id) => {
+                if let Some(r) = tool_results.remove(&call_id) {
+                    let effective_name = delegated_tool_name(&r.tool_name, None, None);
+                    out.push(HistoryMessage::Tool {
+                        call_id: r.tool_call_id,
+                        name: r.tool_name,
+                        effective_name,
+                        args: Value::Null,
+                        output: ToolOutput {
+                            text: parts_to_text(&r.content),
+                            is_error: r.is_error,
+                            ..ToolOutput::default()
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    out
 }
 
 /// Stateful per-stream translator that tracks steered IDs and assistant streaming deltas.
@@ -331,8 +361,9 @@ impl KitEventTranslator {
                 }
                 match message {
                     AgentMessage::Llm(Message::User(u)) => {
-                        let steered = self.steered_id.is_some() && u.id == self.steered_id;
-                        if steered {
+                        let steered =
+                            u.steered || (self.steered_id.is_some() && u.id == self.steered_id);
+                        if self.steered_id.is_some() && u.id == self.steered_id {
                             self.steered_id = None;
                         }
                         out.push(TuiEvent::UserMessage {
@@ -381,9 +412,6 @@ impl KitEventTranslator {
                     }
                     _ => {}
                 }
-            }
-            KitEvent::Agent(AgentEvent::RequestUsage { usage, .. }) => {
-                out.push(TuiEvent::UsageUpdate(usage_to_stats(&usage)));
             }
             KitEvent::Agent(AgentEvent::ToolExecutionStart {
                 tool_call_id,

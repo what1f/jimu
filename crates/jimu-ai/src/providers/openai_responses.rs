@@ -50,7 +50,7 @@ fn parse_text_signature(sig: Option<&str>) -> Option<(String, Option<String>)> {
     Some((sig.to_string(), None))
 }
 
-pub(crate) fn convert_tools(tools: &[ToolDefinition]) -> Vec<Value> {
+fn convert_tools(tools: &[ToolDefinition]) -> Vec<Value> {
     tools
         .iter()
         .map(|tool| {
@@ -68,7 +68,7 @@ pub(crate) fn convert_tools(tools: &[ToolDefinition]) -> Vec<Value> {
         .collect()
 }
 
-fn convert_tool_output(model: &Model, content: &[ContentPart]) -> Value {
+fn convert_tool_output(content: &[ContentPart]) -> Value {
     let mut text_parts = Vec::new();
     let mut images = Vec::new();
     for part in content {
@@ -80,11 +80,9 @@ fn convert_tool_output(model: &Model, content: &[ContentPart]) -> Value {
     let joined_text = text_parts.join("\n");
     let has_text = !joined_text.trim().is_empty();
 
-    if images.is_empty() || !model.supports_images {
+    if images.is_empty() {
         let s = if has_text {
             joined_text
-        } else if !images.is_empty() {
-            "(see attached image)".to_string()
         } else {
             "(no tool output)".to_string()
         };
@@ -105,7 +103,7 @@ fn convert_tool_output(model: &Model, content: &[ContentPart]) -> Value {
     Value::Array(out)
 }
 
-pub(crate) fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value> {
+fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value> {
     let transformed = transform_messages(messages, model, |id, target, src| {
         normalize_tool_call_id_openai_responses(
             id,
@@ -141,9 +139,6 @@ pub(crate) fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value
                 }
             }
             Message::Assistant(assistant) => {
-                let is_same_model = assistant.provider == model.provider
-                    && assistant.api == model.api
-                    && assistant.model == model.id;
                 let mut text_idx = 0usize;
 
                 for block in &assistant.content {
@@ -199,8 +194,7 @@ pub(crate) fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value
                         AssistantBlock::ToolCall(tc) => {
                             let mut item = Map::new();
                             item.insert("type".into(), json!("function_call"));
-                            if is_same_model
-                                && let Some(item_id) = tc.item_id.as_deref()
+                            if let Some(item_id) = tc.item_id.as_deref()
                                 && item_id.starts_with("fc_")
                             {
                                 item.insert("id".into(), Value::String(item_id.to_string()));
@@ -211,7 +205,7 @@ pub(crate) fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value
                                 serde_json::to_string(&Value::Object(tc.arguments.clone()))
                                     .unwrap_or_else(|_| "{}".into());
                             item.insert("arguments".into(), Value::String(args_str));
-                            if is_same_model && let Some(ns) = &tc.namespace {
+                            if let Some(ns) = &tc.namespace {
                                 item.insert("namespace".into(), Value::String(ns.clone()));
                             }
                             input.push(Value::Object(item));
@@ -223,7 +217,7 @@ pub(crate) fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value
                 input.push(json!({
                     "type": "function_call_output",
                     "call_id": &tr.tool_call_id,
-                    "output": convert_tool_output(model, &tr.content),
+                    "output": convert_tool_output(&tr.content),
                 }));
             }
         }
@@ -232,10 +226,27 @@ pub(crate) fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value
     input
 }
 
-pub fn build_request_body(
+pub(crate) struct ResponsesProfile {
+    pub protocol: &'static str,
+    pub label: &'static str,
+    pub default_instructions: Option<&'static str>,
+    pub send_max_output_tokens: bool,
+    pub send_prompt_cache_retention: bool,
+}
+
+const OPENAI_RESPONSES_PROFILE: ResponsesProfile = ResponsesProfile {
+    protocol: "openai-responses",
+    label: "OpenAI Responses",
+    default_instructions: None,
+    send_max_output_tokens: true,
+    send_prompt_cache_retention: true,
+};
+
+pub(crate) fn build_request_body_with_profile(
     model: &Model,
     context: &TranscriptContext,
     options: &SimpleStreamOptions,
+    profile: &ResponsesProfile,
 ) -> Value {
     let resolved = context.resolve();
     let input = convert_messages(model, &resolved.messages);
@@ -245,7 +256,14 @@ pub fn build_request_body(
     body.insert("stream".into(), Value::Bool(true));
     body.insert("store".into(), Value::Bool(false));
 
-    if !resolved.system_prompt.is_empty() {
+    if let Some(default_instructions) = profile.default_instructions {
+        let instructions = if resolved.system_prompt.trim().is_empty() {
+            default_instructions.to_string()
+        } else {
+            resolved.system_prompt.clone()
+        };
+        body.insert("instructions".into(), Value::String(instructions));
+    } else if !resolved.system_prompt.is_empty() {
         body.insert(
             "instructions".into(),
             Value::String(resolved.system_prompt.clone()),
@@ -267,7 +285,7 @@ pub fn build_request_body(
                 Value::String(clamp_prompt_cache_key(session_id)),
             );
         }
-        if options.cache_retention == CacheRetention::Long {
+        if profile.send_prompt_cache_retention && options.cache_retention == CacheRetention::Long {
             body.insert("prompt_cache_retention".into(), Value::String("24h".into()));
         }
     }
@@ -276,7 +294,9 @@ pub fn build_request_body(
         body.insert("service_tier".into(), Value::String("priority".into()));
     }
 
-    if let Some(raw_max_tokens) = options.max_tokens {
+    if profile.send_max_output_tokens
+        && let Some(raw_max_tokens) = options.max_tokens
+    {
         let max_tokens = crate::clamp_max_tokens_to_context(model, &resolved, raw_max_tokens);
         body.insert(
             "max_output_tokens".into(),
@@ -284,7 +304,11 @@ pub fn build_request_body(
         );
     }
 
-    if let Some(temperature) = options.temperature {
+    // Reasoning models on Responses reject `temperature`; only include when non-reasoning
+    // (or explicitly forced via `sampling_params`).
+    if !model.supports_reasoning
+        && let Some(temperature) = options.temperature
+    {
         body.insert("temperature".into(), json!(temperature));
     }
 
@@ -314,6 +338,14 @@ pub fn build_request_body(
     Value::Object(body)
 }
 
+pub fn build_request_body(
+    model: &Model,
+    context: &TranscriptContext,
+    options: &SimpleStreamOptions,
+) -> Value {
+    build_request_body_with_profile(model, context, options, &OPENAI_RESPONSES_PROFILE)
+}
+
 enum OutputSlot {
     Thinking {
         content_index: usize,
@@ -330,19 +362,22 @@ enum OutputSlot {
     },
 }
 
-pub fn stream(
+pub(crate) fn stream_with_profile(
     transport: Arc<dyn HttpTransport>,
     model: Model,
     context: TranscriptContext,
     options: SimpleStreamOptions,
+    profile: ResponsesProfile,
+    url: String,
+    extra_headers: Vec<(String, String)>,
 ) -> AssistantEventStream {
-    drive_responses_stream("openai-responses", move |sink| async move {
+    drive_responses_stream(profile.protocol, move |sink| async move {
         let started_at = now_ms();
         tracing::info!(target: "jimu::model_network", stage = "model_start");
         let cancel = options.cancel.clone();
         let output = new_assistant_message(&model, options.reasoning);
 
-        let body_val = build_request_body(&model, &context, &options);
+        let body_val = build_request_body_with_profile(&model, &context, &options, &profile);
         let body_bytes = match serde_json::to_vec(&body_val) {
             Ok(v) => Bytes::from(v),
             Err(err) => {
@@ -350,7 +385,7 @@ pub fn stream(
                     &sink,
                     output,
                     "serialization_error",
-                    format!("failed to serialize OpenAI Responses request: {err}"),
+                    format!("failed to serialize {} request: {err}", profile.label),
                     &cancel,
                     started_at,
                 );
@@ -362,8 +397,10 @@ pub fn stream(
             ("content-type".into(), "application/json".into()),
             ("accept".into(), "text/event-stream".into()),
         ];
+        base_headers.extend(extra_headers);
         if let Some(api_key) = options.api_key.as_deref()
             && !api_key.is_empty()
+            && !has_header(&base_headers, "authorization")
             && !has_header(&model.headers, "authorization")
         {
             base_headers.push(("authorization".into(), format!("Bearer {api_key}")));
@@ -372,7 +409,7 @@ pub fn stream(
 
         let request = HttpRequest {
             method: "POST".into(),
-            url: openai_responses_url(&model.base_url),
+            url,
             headers,
             body: body_bytes,
             timeout_ms: None,
@@ -391,7 +428,25 @@ pub fn stream(
     })
 }
 
-pub(crate) async fn consume_responses_sse_stream(
+pub fn stream(
+    transport: Arc<dyn HttpTransport>,
+    model: Model,
+    context: TranscriptContext,
+    options: SimpleStreamOptions,
+) -> AssistantEventStream {
+    let url = openai_responses_url(&model.base_url);
+    stream_with_profile(
+        transport,
+        model,
+        context,
+        options,
+        OPENAI_RESPONSES_PROFILE,
+        url,
+        Vec::new(),
+    )
+}
+
+async fn consume_responses_sse_stream(
     response_body: crate::ByteStream,
     model: &Model,
     mut output: crate::AssistantMessage,
@@ -875,10 +930,6 @@ fn finish_output_item(
                         .flatten()
                         .cloned()
                         .collect();
-                    if !block.annotations.is_empty() {
-                        block.annotation_endpoint =
-                            Some(crate::short_hash(model.base_url.trim_end_matches('/')));
-                    }
                     let assembled: String = parts
                         .iter()
                         .filter_map(|p| {

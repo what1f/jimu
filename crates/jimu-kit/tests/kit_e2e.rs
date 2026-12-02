@@ -1165,7 +1165,10 @@ fn review_regressions_baseline_sync_compaction_guard_unpolled_stream_mcp_and_ski
         assert!(parked_plain_compact.as_mut().poll(&mut cx).is_pending());
         reopened_reordered.abort().await;
         assert!(!reopened_reordered.is_running());
-        assert!(matches!(parked_plain_compact.await, Ok(None)));
+        assert!(matches!(
+            parked_plain_compact.await,
+            Err(jimu_kit::KitError::Aborted)
+        ));
         drop(hold2_tx);
 
         // Verify parked non-streaming `prompt()` does not deadlock `abort().await` (Round-5 P1-7).
@@ -1268,7 +1271,10 @@ fn review_regressions_baseline_sync_compaction_guard_unpolled_stream_mcp_and_ski
         assert!(hanging_compact.as_mut().poll(&mut cx).is_pending());
         hanging_session.abort().await;
         assert!(!hanging_session.is_running());
-        assert!(matches!(hanging_compact.await, Ok(None)));
+        assert!(matches!(
+            hanging_compact.await,
+            Err(jimu_kit::KitError::Aborted)
+        ));
 
         let mut hanging_prompt = Box::pin(hanging_session.prompt("Blocked on api key"));
         assert!(hanging_prompt.as_mut().poll(&mut cx).is_pending());
@@ -1880,7 +1886,10 @@ fn scoped_skills_reload_reopen_and_compact_without_prefix_drift() {
                     .contains("skill"))
         );
         for name in ["manual-only", "frontmatter-only"] {
-            assert!(wire.contains(&format!("<skill_mention name=\\\"{name}\\\"")));
+            assert!(
+                wire.contains(&format!("<skill name=\\\"{name}\\\"")),
+                "expected expanded skill block for {name}, got: {wire}"
+            );
         }
 
         // Updating a skill in place changes its revision but causes no prompt reminder.
@@ -2736,5 +2745,396 @@ fn auto_compaction_runs_mid_turn_pre_turn_and_recovers_from_overflow_without_pos
                 message: jimu_agent::AgentMessage::Llm(jimu_ai::Message::Assistant(a))
             } if a.stop_reason == jimu_ai::StopReason::Error
         )));
+    });
+}
+
+#[test]
+fn explicit_skill_invocation_and_mentions_expand_as_meta_preserving_user_text() {
+    block_on(async {
+        let dir = tempdir().unwrap();
+        let skills_root = dir.path().join("skills");
+        let missing_root = dir.path().join("future/skills");
+        let rkm_dir = skills_root.join("rkm");
+        let helper_dir = skills_root.join("helper");
+        let broken_dir = skills_root.join("broken");
+        std::fs::create_dir_all(&rkm_dir).unwrap();
+        std::fs::create_dir_all(&helper_dir).unwrap();
+        std::fs::create_dir_all(&broken_dir).unwrap();
+        std::fs::write(
+            rkm_dir.join("SKILL.md"),
+            "---\nname: rkm\ndescription: Doc writer\n---\nWrite doc for $1 with details: $ARGUMENTS",
+        )
+        .unwrap();
+        std::fs::write(
+            helper_dir.join("SKILL.md"),
+            "---\nname: helper\ndescription: Helper checklist\n---\nAlways verify citations.",
+        )
+        .unwrap();
+        let broken_file = broken_dir.join("SKILL.md");
+        std::fs::write(
+            &broken_file,
+            "---\nname: broken\ndescription: Will vanish\n---\nBody",
+        )
+        .unwrap();
+
+        let discovery = SkillDiscoveryConfig {
+            extra_roots: vec![skills_root.clone(), missing_root.clone()],
+            include_user_skills: false,
+            ..SkillDiscoveryConfig::default()
+        };
+        let watch_dirs = jimu_kit::collect_skill_watch_dirs(&discovery);
+        assert!(watch_dirs.contains(&std::fs::canonicalize(&skills_root).unwrap()));
+        assert!(watch_dirs.contains(&std::fs::canonicalize(dir.path()).unwrap()));
+
+        let http = Arc::new(FauxTransport::new());
+        let provider: Arc<dyn jimu_ai::StreamProvider> = Arc::new(Client::new(http.clone()));
+        let session = KitSession::new(
+            provider,
+            KitSessionConfig::new(test_model())
+                .with_skill_discovery(discovery)
+                .with_auto_reload_skills(false),
+        )
+        .unwrap();
+
+        assert_eq!(
+            session
+                .skills()
+                .match_leading_invocation("/skill:rkm spec $helper")
+                .map(|(s, args)| (s.name.as_str(), args)),
+            Some(("rkm", "spec $helper"))
+        );
+        assert!(
+            session
+                .skills()
+                .match_leading_invocation(" /rkm leading-space")
+                .is_none()
+        );
+
+        let raw_prompt = "/rkm design-doc with $helper and /helper and /rkm";
+        http.enqueue_sse(openai_sse_text("sk1", "Done."));
+        session.prompt(raw_prompt).await.unwrap();
+
+        // Visible user message must remain verbatim; expanded skills live in is_meta reminders.
+        let visible_users: Vec<String> = session
+            .visible_messages()
+            .into_iter()
+            .filter_map(|m| match m {
+                jimu_agent::AgentMessage::Llm(Message::User(u)) => Some(
+                    u.content
+                        .into_iter()
+                        .filter_map(|p| match p {
+                            ContentPart::Text(t) => Some(t.text),
+                            _ => None,
+                        })
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                ),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(visible_users, vec![raw_prompt.to_string()]);
+
+        let req0 = http.requests()[0].body_json.to_string();
+        assert!(req0.contains("<skill name=\\\"rkm\\\""));
+        assert!(req0.contains("Write doc for design-doc with details: design-doc with $helper"));
+        assert!(req0.contains("<skill name=\\\"helper\\\""));
+        assert!(req0.contains("Always verify citations."));
+        // Duplicate /helper and /rkm mentions must not double-expand either skill.
+        assert_eq!(req0.matches("<skill name=\\\"rkm\\\"").count(), 1);
+        assert_eq!(req0.matches("<skill name=\\\"helper\\\"").count(), 1);
+
+        // Disk read failure falls back to <skill_mention ... error="..." /> without failing the turn.
+        std::fs::remove_file(&broken_file).unwrap();
+        http.enqueue_sse(openai_sse_text("sk2", "Handled missing file."));
+        session.prompt("Please check $broken").await.unwrap();
+        let req1 = http.requests()[1].body_json.to_string();
+        assert!(
+            req1.contains("<skill_mention name=\\\"broken\\\"") && req1.contains("error=\\\""),
+            "expected error fallback skill_mention, got: {req1}"
+        );
+    });
+}
+
+#[test]
+fn steer_follow_up_unified_prepare_turn_skill_expansion_and_idle_queued_resumption() {
+    block_on(async {
+        let dir = tempdir().unwrap();
+        let skills_root = dir.path().join("skills");
+        std::fs::create_dir_all(&skills_root).unwrap();
+
+        struct GateTool {
+            started: Arc<std::sync::Mutex<Option<futures_channel::oneshot::Sender<()>>>>,
+            release: Arc<std::sync::Mutex<Option<futures_channel::oneshot::Receiver<()>>>>,
+        }
+        impl AgentTool for GateTool {
+            fn definition(&self) -> ToolDefinition {
+                ToolDefinition {
+                    name: "gate".into(),
+                    description: "Waits until released".into(),
+                    parameters: json!({"type": "object"}),
+                }
+            }
+            fn execute(
+                &self,
+                _call_id: String,
+                _args: Value,
+                _cancel: CancelToken,
+                _on_update: jimu_agent::ToolProgressCallback,
+            ) -> jimu_ai::BoxFuture<'_, Result<AgentToolResult, String>> {
+                let started = self.started.lock().unwrap().take();
+                let release = self.release.lock().unwrap().take();
+                Box::pin(async move {
+                    if let Some(tx) = started {
+                        let _ = tx.send(());
+                    }
+                    if let Some(rx) = release {
+                        let _ = rx.await;
+                    }
+                    Ok(AgentToolResult::text("gate-open"))
+                })
+            }
+        }
+
+        let (started_tx, started_rx) = futures_channel::oneshot::channel();
+        let (release_tx, release_rx) = futures_channel::oneshot::channel();
+        let gate_tool: Arc<dyn AgentTool> = Arc::new(GateTool {
+            started: Arc::new(std::sync::Mutex::new(Some(started_tx))),
+            release: Arc::new(std::sync::Mutex::new(Some(release_rx))),
+        });
+
+        let http = Arc::new(FauxTransport::new());
+        let provider: Arc<dyn jimu_ai::StreamProvider> = Arc::new(Client::new(http.clone()));
+        let session = KitSession::new(
+            provider,
+            KitSessionConfig::new(test_model())
+                .with_resident_tool(gate_tool)
+                .with_skill_discovery(SkillDiscoveryConfig {
+                    extra_roots: vec![skills_root.clone()],
+                    include_user_skills: false,
+                    ..SkillDiscoveryConfig::default()
+                }),
+        )
+        .unwrap();
+
+        // Turn 1: calls `gate`, then gets steered with a hot-added skill, then runs a follow-up.
+        http.enqueue_sse(openai_sse_tool_call("sf1", "call_gate", "gate", &json!({})));
+        http.enqueue_sse(openai_sse_text("sf2", "Steered reply."));
+        http.enqueue_sse(openai_sse_text("sf3", "Follow-up reply."));
+
+        let mut stream = session.prompt_stream("Start gate").unwrap();
+        let mut release_opt = Some(release_tx);
+        let skills_root_for_hot_add = skills_root.clone();
+        let drive = async {
+            let mut events = Vec::new();
+            while let Some(ev) = stream.next().await {
+                events.push(ev);
+            }
+            events
+        };
+        let inject = async {
+            started_rx.await.unwrap();
+            // Hot-add a skill mid-turn to prove queued steer/follow-up run full prepare_turn!
+            let hot_dir = skills_root_for_hot_add.join("hot-skill");
+            std::fs::create_dir_all(&hot_dir).unwrap();
+            std::fs::write(
+                hot_dir.join("SKILL.md"),
+                "---\nname: hot-skill\ndescription: Hot added\n---\nHot instructions: $ARGUMENTS",
+            )
+            .unwrap();
+            assert!(session.try_steer("steer-1", "Pivot with $hot-skill", false));
+            session.follow_up("fu-1", "/hot-skill final-arg");
+            if let Some(tx) = release_opt.take() {
+                let _ = tx.send(());
+            }
+        };
+        let (events, ()) = futures_util::future::join(drive, inject).await;
+        drop(stream);
+
+        assert_eq!(http.requests().len(), 3);
+        let req1 = http.requests()[1].body_json.to_string();
+        assert!(
+            req1.contains("<skill name=\\\"hot-skill\\\"")
+                && req1.contains("Hot instructions:")
+                && req1.contains("Pivot with $hot-skill"),
+            "steered turn must expand hot-added skill via unified prepare_turn: {req1}"
+        );
+        let req2 = http.requests()[2].body_json.to_string();
+        assert!(
+            req2.contains("Hot instructions: final-arg") && req2.contains("/hot-skill final-arg"),
+            "follow-up turn must expand leading /skill invocation via unified prepare_turn: {req2}"
+        );
+        // Steered message must carry `steered = true`, follow-up `steered = false`.
+        let steered_flags: Vec<(Option<&str>, bool)> = events
+            .iter()
+            .filter_map(|ev| match ev {
+                KitEvent::Agent(AgentEvent::MessageEnd {
+                    message: jimu_agent::AgentMessage::Llm(Message::User(u)),
+                }) if !u.is_meta => Some((u.id.as_deref(), u.steered)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            steered_flags,
+            vec![
+                (None, false),
+                (Some("steer-1"), true),
+                (Some("fu-1"), false)
+            ]
+        );
+
+        // Idle queued resumption via `run_queued_turn_stream` + queue clear summaries.
+        assert!(!session.try_steer("rejected-idle", "should fail", false));
+        assert!(session.run_queued_turn_stream().unwrap().is_none());
+
+        session.follow_up("idle-fu", "Idle follow-up");
+        session.steer("idle-steer", "Idle steer priority");
+        http.enqueue_sse(openai_sse_text("sf4", "Idle steer done."));
+        http.enqueue_sse(openai_sse_text("sf5", "Idle follow-up done."));
+        let mut queued_stream = session.run_queued_turn_stream().unwrap().unwrap();
+        let mut idle_events = Vec::new();
+        while let Some(ev) = queued_stream.next().await {
+            idle_events.push(ev);
+        }
+        drop(queued_stream);
+        assert_eq!(http.requests().len(), 5);
+        assert!(session.run_queued_turn_stream().unwrap().is_none());
+        let idle_ids: Vec<(Option<&str>, bool)> = idle_events
+            .iter()
+            .filter_map(|ev| match ev {
+                KitEvent::Agent(AgentEvent::MessageEnd {
+                    message: jimu_agent::AgentMessage::Llm(Message::User(u)),
+                }) if !u.is_meta => Some((u.id.as_deref(), u.steered)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            idle_ids,
+            vec![(Some("idle-steer"), true), (Some("idle-fu"), false)]
+        );
+
+        session.steer("c1", "s1");
+        session.follow_up("c2", "f1");
+        let cleared_steer = session.clear_steering_queue();
+        assert_eq!(cleared_steer.len(), 1);
+        assert_eq!(cleared_steer[0].id, "c1");
+        let cleared_fu = session.clear_follow_up_queue();
+        assert_eq!(cleared_fu.len(), 1);
+        assert_eq!(cleared_fu[0].id, "c2");
+        session.steer("c3", "s2");
+        session.follow_up_meta("c4", "meta-f");
+        let cleared_all = session.clear_all_queues();
+        assert_eq!(cleared_all.len(), 2);
+        assert!(!cleared_all[0].is_meta);
+        assert!(cleared_all[1].is_meta);
+    });
+}
+
+#[test]
+fn fork_preserves_full_model_metadata_and_branch_usage_summary() {
+    block_on(async {
+        let dir = tempdir().unwrap();
+        let session_path = dir.path().join("fork-meta-usage.jsonl");
+        let http = Arc::new(FauxTransport::new());
+        let provider: Arc<dyn jimu_ai::StreamProvider> = Arc::new(Client::new(http.clone()));
+
+        let mut model_a = test_model();
+        model_a.id = "model-a".into();
+        model_a.name = "Model Alpha".into();
+        model_a.headers = vec![("x-host-header".into(), "alpha-secret".into())];
+
+        let mut model_b = test_model();
+        model_b.id = "model-b".into();
+        model_b.name = "Model Beta".into();
+        model_b.base_url = "https://beta.example.invalid/v1".into();
+        model_b.cost = ModelCost {
+            input: 2.5,
+            output: 10.0,
+            cache_read: 0.25,
+            cache_write: 3.0,
+        };
+        model_b.compat = Some(jimu_ai::ModelCompat {
+            max_tokens_field: Some(jimu_ai::MaxTokensField::MaxCompletionTokens),
+            ..jimu_ai::ModelCompat::default()
+        });
+        let mut server_tool = serde_json::Map::new();
+        server_tool.insert("type".into(), json!("web_search_preview"));
+        model_b.server_tools = vec![server_tool.clone()];
+
+        let sse_with_usage = |id: &str, text: &str, input: u64, output: u64| {
+            let text_json = serde_json::to_string(text).unwrap();
+            vec![
+                format!(
+                    "data: {{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{{\"type\":\"message\",\"id\":\"msg_{id}\"}}}}\n\n"
+                ),
+                format!(
+                    "data: {{\"type\":\"response.output_text.delta\",\"output_index\":0,\"delta\":{text_json}}}\n\n"
+                ),
+                format!(
+                    "data: {{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{{\"type\":\"message\",\"id\":\"msg_{id}\",\"content\":[{{\"type\":\"output_text\",\"text\":{text_json}}}]}}}}\n\n"
+                ),
+                format!(
+                    "data: {{\"type\":\"response.completed\",\"response\":{{\"id\":\"resp_{id}\",\"status\":\"completed\",\"usage\":{{\"input_tokens\":{input},\"output_tokens\":{output},\"total_tokens\":{}}}}}}}\n\n",
+                    input + output
+                ),
+            ]
+        };
+
+        let store: Arc<dyn jimu_session::SessionStore> =
+            Arc::new(jimu_session::JsonlSessionStore::new(&session_path));
+        let session = KitSession::new(
+            provider.clone(),
+            KitSessionConfig::new(model_a.clone()).with_store(store),
+        )
+        .unwrap();
+
+        http.enqueue_sse(sse_with_usage("u1", "Alpha turn", 100, 20));
+        session.prompt("Turn on A").await.unwrap();
+        let leaf_a = session.leaf_id().unwrap();
+
+        session.set_model(model_b.clone()).unwrap();
+        http.enqueue_sse(sse_with_usage("u2", "Beta turn", 300, 50));
+        session.prompt("Turn on B").await.unwrap();
+        let leaf_b = session.leaf_id().unwrap();
+        drop(session);
+
+        // Reopen on leaf_b: verify full metadata (compat/cost/server_tools/name) restored.
+        let reopened = KitSession::new(
+            provider,
+            KitSessionConfig::new(model_a.clone()).with_store(Arc::new(
+                jimu_session::JsonlSessionStore::new(&session_path),
+            )),
+        )
+        .unwrap();
+        assert_eq!(reopened.model().id, "model-b");
+        assert_eq!(reopened.model().name, "Model Beta");
+        assert_eq!(reopened.model().cost, model_b.cost);
+        assert_eq!(reopened.model().compat, model_b.compat);
+        assert_eq!(reopened.model().server_tools, vec![server_tool.clone()]);
+
+        let usage_on_b = reopened.usage_summary();
+        assert_eq!(usage_on_b.total_input_tokens, 400);
+        assert_eq!(usage_on_b.total_output_tokens, 70);
+        assert_eq!(usage_on_b.last_input_tokens, 300);
+        assert_eq!(usage_on_b.last_output_tokens, 50);
+        assert_eq!(usage_on_b.active_model.as_deref(), Some("model-b"));
+
+        // Fork back to leaf_a: model A headers preserved and branch usage switches cleanly to A.
+        reopened.fork(&leaf_a).unwrap();
+        assert_eq!(reopened.model().id, "model-a");
+        assert_eq!(reopened.model().headers, model_a.headers);
+        let usage_on_a = reopened.usage_summary();
+        assert_eq!(usage_on_a.total_input_tokens, 400);
+        assert_eq!(usage_on_a.total_output_tokens, 70);
+        assert_eq!(usage_on_a.last_input_tokens, 100);
+        assert_eq!(usage_on_a.last_output_tokens, 20);
+        assert_eq!(usage_on_a.active_model.as_deref(), Some("model-a"));
+
+        // Fork back to leaf_b: full model B metadata still intact.
+        reopened.fork(&leaf_b).unwrap();
+        assert_eq!(reopened.model().id, "model-b");
+        assert_eq!(reopened.model().name, "Model Beta");
+        assert_eq!(reopened.model().cost, model_b.cost);
+        assert_eq!(reopened.model().compat, model_b.compat);
+        assert_eq!(reopened.model().server_tools, vec![server_tool]);
     });
 }

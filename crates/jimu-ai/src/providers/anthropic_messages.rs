@@ -819,8 +819,6 @@ pub fn stream(
                                 && let Some(AssistantBlock::Text(text)) =
                                     output.content.get_mut(*content_index)
                             {
-                                text.annotation_endpoint =
-                                    Some(crate::short_hash(model.base_url.trim_end_matches('/')));
                                 text.annotations.push(citation.clone());
                             }
                         }

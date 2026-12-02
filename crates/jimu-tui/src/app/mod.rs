@@ -4,7 +4,7 @@ mod commands;
 mod dialogs;
 mod external_editor;
 mod history_store;
-mod image_paste;
+pub(crate) mod image_paste;
 mod input;
 mod mouse;
 mod runner;
@@ -747,7 +747,7 @@ impl TuiApp {
 
     fn submit_with_display(
         &mut self,
-        mut input: UserInput,
+        input: UserInput,
         display_override: Option<String>,
         follow: bool,
     ) {
@@ -757,18 +757,13 @@ impl TuiApp {
         // Preserve leading whitespace (Claude Code convention): only a literal leading `/`
         // enters slash command / skill dispatch; leading spaces pass straight through as text.
         let mut display_text: Option<String> = display_override;
-        let mut restore_text = input.text.clone();
+        let restore_text = input.text.clone();
         if input.images.is_empty()
             && let Some(cmd) = input.text.trim_end().strip_prefix('/')
         {
             match self.dispatch_slash(cmd) {
                 commands::SlashDispatch::Handled => return,
                 commands::SlashDispatch::PassThrough => {}
-                commands::SlashDispatch::SendSkill { display, expanded } => {
-                    display_text = Some(display.clone());
-                    restore_text = display;
-                    input.text = expanded;
-                }
             }
         }
         if display_text.is_none() && !input.images.is_empty() {

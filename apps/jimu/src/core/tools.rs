@@ -1,6 +1,78 @@
 use jimu_tools::{BuiltinToolKind, BuiltinToolSet};
 use std::collections::BTreeSet;
 
+/// Permission mode governing automatic tool approval across CLI, RPC, and TUI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PermissionMode {
+    Default,
+    AcceptEdits,
+    BypassPermissions,
+}
+
+impl PermissionMode {
+    pub const ALL: [Self; 3] = [Self::Default, Self::AcceptEdits, Self::BypassPermissions];
+
+    pub fn parse(raw: &str) -> Result<Self, String> {
+        match raw.trim() {
+            "default" => Ok(Self::Default),
+            "acceptEdits" => Ok(Self::AcceptEdits),
+            "bypassPermissions" => Ok(Self::BypassPermissions),
+            other => Err(format!(
+                "unsupported permission mode `{other}` (expected default, acceptEdits, or bypassPermissions)"
+            )),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "default",
+            Self::AcceptEdits => "acceptEdits",
+            Self::BypassPermissions => "bypassPermissions",
+        }
+    }
+
+    pub const fn description(self) -> &'static str {
+        match self {
+            Self::Default => "Ask before edits and commands",
+            Self::AcceptEdits => "Auto-approve file edits",
+            Self::BypassPermissions => "Auto-approve all tools",
+        }
+    }
+}
+
+/// Single source of truth for classifying built-in and external tools for permission policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolPermissionClass {
+    /// Delegating/discovery gateway tools (`tool_search`, `call_tool`, `exec`); their inner tools
+    /// pass through approval middleware individually.
+    Gateway,
+    /// Non-mutating built-in tools (`read`, `find`, `grep`, `sleep`, `web_fetch`).
+    ReadOnly,
+    /// Workspace file-editing built-in tools (`write`, `edit`, `apply_patch`).
+    Edit,
+    /// Shell/process execution, monitors, and external/MCP/command tools.
+    Execute,
+}
+
+/// Classify a tool by its canonical name.
+pub fn classify_tool_permission(name: &str) -> ToolPermissionClass {
+    match name {
+        "tool_search" | "call_tool" | "exec" => ToolPermissionClass::Gateway,
+        "read" | "find" | "grep" | "sleep" | "web_fetch" => ToolPermissionClass::ReadOnly,
+        "write" | "edit" | "apply_patch" => ToolPermissionClass::Edit,
+        _ => ToolPermissionClass::Execute,
+    }
+}
+
+/// Whether calling `name` requires interactive approval under `mode`.
+pub fn tool_requires_approval(name: &str, mode: PermissionMode) -> bool {
+    match classify_tool_permission(name) {
+        ToolPermissionClass::Gateway | ToolPermissionClass::ReadOnly => false,
+        ToolPermissionClass::Edit => matches!(mode, PermissionMode::Default),
+        ToolPermissionClass::Execute => !matches!(mode, PermissionMode::BypassPermissions),
+    }
+}
+
 /// Canonical names of built-in tools managed by the headless `jimu` CLI/host.
 pub const ALL_BUILTIN_TOOL_NAMES: &[&str] = &[
     "read",

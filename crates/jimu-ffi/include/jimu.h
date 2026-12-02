@@ -370,6 +370,45 @@ char *jimu_parse_codex_catalog(const char *response_json, char **out_error);
 
 char *jimu_discover_skills_with_config(const char *config_json, char **out_error);
 
+/* Collects canonical watch directories for a SkillDiscoveryConfig JSON.
+ * Returns a JSON array of path strings. Free with `jimu_string_free`. */
+char *jimu_collect_skill_watch_dirs(const char *config_json, char **out_error);
+
+/* ---- OpenAI Codex OAuth & Model Catalog ---- */
+
+/* Generates PKCE verifier/challenge, random state, and Codex authorization URL.
+ * `redirect_uri` may be NULL to use the default redirect URI.
+ * Returns JSON `CodexAuthorizationRequest`. Free with `jimu_string_free`. */
+char *jimu_codex_oauth_begin(const char *redirect_uri, char **out_error);
+
+/* Decodes the unverified middle payload segment of a JWT into JSON.
+ * Returns NULL if invalid. Free with `jimu_string_free`. */
+char *jimu_codex_oauth_decode_jwt_claims(const char *token);
+
+/* Async Codex OAuth operations backed by `jimu-ai::oauth` + host `JimuHttpCallbacks`.
+ * Rust always takes ownership of `http_callbacks` (invoking `destroy` once) and
+ * invokes `on_done` exactly once. */
+void jimu_codex_oauth_exchange(
+    const char *request_json,
+    JimuHttpCallbacks http_callbacks,
+    void *ctx,
+    JimuResultDoneFn on_done
+);
+
+void jimu_codex_oauth_refresh(
+    const char *credentials_json,
+    JimuHttpCallbacks http_callbacks,
+    void *ctx,
+    JimuResultDoneFn on_done
+);
+
+void jimu_codex_fetch_models(
+    const char *request_json,
+    JimuHttpCallbacks http_callbacks,
+    void *ctx,
+    JimuResultDoneFn on_done
+);
+
 #ifdef __cplusplus
 }
 #endif

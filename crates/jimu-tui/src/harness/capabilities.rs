@@ -20,6 +20,28 @@ pub struct ContextMeterSnapshot {
     pub compaction_threshold: Option<u64>,
 }
 
+impl ContextMeterSnapshot {
+    /// Effective context token count: authoritative provider total when known,
+    /// falling back to the local heuristic estimate.
+    pub fn effective_tokens(&self) -> u64 {
+        self.tokens.unwrap_or(self.estimated_tokens)
+    }
+
+    /// Unified context-window utilization percentage (`0.0..=100.0+`).
+    ///
+    /// Uses any precomputed `percent` when present and otherwise computes
+    /// `(effective_tokens / context_window) * 100.0`.
+    pub fn used_percent(&self) -> f64 {
+        if let Some(pct) = self.percent {
+            return pct;
+        }
+        if self.context_window == 0 {
+            return 0.0;
+        }
+        (self.effective_tokens() as f64 / f64::from(self.context_window)) * 100.0
+    }
+}
+
 /// Summary of one pending steering or follow-up message in the harness queue.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QueuedItem {
@@ -192,10 +214,19 @@ pub trait SkillsCap: Send + Sync {
     fn reload_skills(&self) -> bool {
         false
     }
-    /// Expand an explicit `/<skill-name> [args]` invocation into prompt text.
-    /// Returns `None` if no skill with `name` is registered.
-    fn invoke_skill(&self, _name: &str, _args: &str) -> Option<Result<String, String>> {
-        None
+    /// Returns `true` when a raw slash input (starting with `/`) invokes a known skill
+    /// (e.g. `/<skill-name> [args]` or `/skill:<name> [args]`).
+    fn matches_invocation(&self, raw_input: &str) -> bool {
+        let Some(tail) = raw_input.strip_prefix('/') else {
+            return false;
+        };
+        let token_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        let raw = &tail[..token_end];
+        if raw.is_empty() || raw.contains('/') || raw.contains('.') {
+            return false;
+        }
+        let name = raw.strip_prefix("skill:").unwrap_or(raw);
+        !name.is_empty() && self.list_skills().iter().any(|s| s.name == name)
     }
 }
 

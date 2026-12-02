@@ -149,6 +149,22 @@ pub fn context_bar_line(
     context_bar_line_for_session(used_tokens, total_tokens, hovered, theme, false)
 }
 
+/// Like [`context_bar_line`], but takes a [`crate::harness::ContextMeterSnapshot`] directly so
+/// the header bar and status bar share [`crate::harness::ContextMeterSnapshot::used_percent`].
+pub fn context_bar_line_for_snapshot(
+    snapshot: &crate::harness::ContextMeterSnapshot,
+    hovered: bool,
+    theme: &Theme,
+) -> Option<Line<'static>> {
+    let total = u64::from(snapshot.context_window);
+    if total == 0 {
+        return None;
+    }
+    let used = snapshot.effective_tokens();
+    let pct = snapshot.used_percent().clamp(0.0, 100.0);
+    Some(render_context_bar_line(used, total, pct, hovered, theme))
+}
+
 /// Like [`context_bar_line`], but omits the bar for gateway/chat-kind sessions.
 pub fn context_bar_line_for_session(
     used_tokens: Option<u64>,
@@ -163,7 +179,16 @@ pub fn context_bar_line_for_session(
     let used = used_tokens?;
     let total = total_tokens.filter(|&t| t > 0)?;
     let pct = (used as f64 / total as f64 * 100.0).min(100.0);
+    Some(render_context_bar_line(used, total, pct, hovered, theme))
+}
 
+fn render_context_bar_line(
+    used: u64,
+    total: u64,
+    pct: f64,
+    hovered: bool,
+    theme: &Theme,
+) -> Line<'static> {
     // Default form drives the line width: `used / total`, right-padded to the minimum hover width so both states render at the same width
     let mut token_str = format!("{} / {}", fmt_tokens(used), fmt_tokens(total));
     let natural_width = token_str.chars().count() as u16;
@@ -188,11 +213,11 @@ pub fn context_bar_line_for_session(
             fmt_pct5(pct),
             Style::default().fg(theme.text_secondary).bg(theme.bg_base),
         ));
-        Some(Line::from(spans))
+        Line::from(spans)
     } else {
-        Some(Line::from(Span::styled(
+        Line::from(Span::styled(
             token_str,
             Style::default().fg(color).bg(theme.bg_base),
-        )))
+        ))
     }
 }

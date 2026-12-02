@@ -585,11 +585,17 @@ mod stdio {
     const MAX_STDIO_FRAME_BYTES: usize = 16 * 1024 * 1024;
 
     #[cfg(unix)]
+    unsafe extern "C" {
+        fn setsid() -> i32;
+        fn setpgid(pid: i32, pgid: i32) -> i32;
+        fn kill(pid: i32, sig: i32) -> i32;
+    }
+
+    #[cfg(unix)]
+    const POSIX_SIGKILL: i32 = 9;
+
+    #[cfg(unix)]
     fn detach_from_tty() -> std::io::Result<()> {
-        unsafe extern "C" {
-            fn setsid() -> i32;
-            fn setpgid(pid: i32, pgid: i32) -> i32;
-        }
         // SAFETY: `setsid` and `setpgid` are async-signal-safe POSIX syscalls.
         if unsafe { setsid() } != -1 {
             return Ok(());
@@ -609,14 +615,11 @@ mod stdio {
         if pid == 0 || pid > i32::MAX as u32 {
             return;
         }
-        unsafe extern "C" {
-            fn kill(pid: i32, sig: i32) -> i32;
-        }
-        const SIGKILL: i32 = 9;
-        // SAFETY: `pid` is the process group leader created via `Command::process_group(0)`
-        // and we signal `-pid` BEFORE reaping `child`, so the OS cannot have recycled `pid`.
+        // SAFETY: `pid` is the process group leader created via `detach_from_tty`
+        // (`setsid` / `setpgid(0, 0)`) and we signal `-pid` with POSIX `SIGKILL` (9)
+        // BEFORE reaping `child`, so the OS cannot have recycled `pid`.
         unsafe {
-            let _ = kill(-(pid as i32), SIGKILL);
+            let _ = kill(-(pid as i32), POSIX_SIGKILL);
         }
     }
 

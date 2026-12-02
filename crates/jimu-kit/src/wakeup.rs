@@ -137,6 +137,7 @@ pub(crate) enum Activity {
 struct InboxState {
     active: Option<Activity>,
     aborted: bool,
+    settling: bool,
     active_cancel: Option<CancelToken>,
     active_driver: Option<Weak<SharedKitDriver>>,
     idle_waiters: Vec<oneshot::Sender<()>>,
@@ -238,6 +239,13 @@ impl BackgroundInbox {
         state.active.is_none().then(f)
     }
 
+    /// Run `f` while a prompt turn is active and not yet aborted or settling (accepting steering).
+    pub(crate) fn try_while_prompt_accepting_steer<R>(&self, f: impl FnOnce() -> R) -> Option<R> {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        (matches!(state.active, Some(Activity::Prompt(_))) && !state.aborted && !state.settling)
+            .then(f)
+    }
+
     /// Atomically claim an activity and publish its driver under one lock so concurrent `abort()`
     /// never observes an active stream without a driver.
     pub(crate) fn begin_stream(
@@ -247,6 +255,25 @@ impl BackgroundInbox {
         on_abort_or_fail: Option<Arc<dyn Fn() + Send + Sync>>,
         build_driver: impl FnOnce(ActivityGuard) -> Arc<SharedKitDriver>,
     ) -> Result<Option<Arc<SharedKitDriver>>, crate::KitError> {
+        self.begin_stream_with(
+            activity,
+            pause_on_error,
+            on_abort_or_fail,
+            || Some(()),
+            |(), guard| build_driver(guard),
+        )
+    }
+
+    /// Atomically verify idle, pull a required payload via `try_take` under the inbox lock, and
+    /// claim the activity only if `try_take` returns `Some`.
+    pub(crate) fn begin_stream_with<T>(
+        &self,
+        activity: Activity,
+        pause_on_error: bool,
+        on_abort_or_fail: Option<Arc<dyn Fn() + Send + Sync>>,
+        try_take: impl FnOnce() -> Option<T>,
+        build_driver: impl FnOnce(T, ActivityGuard) -> Arc<SharedKitDriver>,
+    ) -> Result<Option<Arc<SharedKitDriver>>, crate::KitError> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         if state.active.is_some() {
             return Err(crate::KitError::Busy);
@@ -254,9 +281,13 @@ impl BackgroundInbox {
         if activity == Activity::Prompt(KitTurnOrigin::Background) && !state.ready() {
             return Ok(None);
         }
+        let Some(payload) = try_take() else {
+            return Ok(None);
+        };
         let cancel = CancelToken::new();
         state.active = Some(activity);
         state.aborted = false;
+        state.settling = false;
         state.active_cancel = Some(cancel.clone());
         let guard = ActivityGuard {
             state: Arc::clone(&self.state),
@@ -267,7 +298,7 @@ impl BackgroundInbox {
             batch: Vec::new(),
             on_abort_or_fail,
         };
-        let driver = build_driver(guard);
+        let driver = build_driver(payload, guard);
         state.active_driver = Some(Arc::downgrade(&driver));
         Ok(Some(driver))
     }
@@ -349,6 +380,19 @@ impl ActivityGuard {
         self.batch.clear();
     }
 
+    /// Atomically transition into the settling phase if `has_pending()` is false.
+    /// Returns `true` when settled (no pending inputs remain), or `false` if new queued inputs
+    /// arrived and the caller should drain them before exiting.
+    pub(crate) fn try_enter_settling(&mut self, has_pending: impl FnOnce() -> bool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if has_pending() {
+            false
+        } else {
+            state.settling = true;
+            true
+        }
+    }
+
     pub(crate) fn complete(&mut self, success: bool) {
         self.outcome = Some(success);
     }
@@ -380,6 +424,7 @@ impl Drop for ActivityGuard {
                 }
             }
             state.active = None;
+            state.settling = false;
             state.active_cancel = None;
             state.active_driver = None;
             state.notify_if_ready(false);

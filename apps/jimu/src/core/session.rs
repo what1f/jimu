@@ -8,14 +8,20 @@ use crate::{
     command_tools::build_command_tools,
     hooks::HookRuntime,
     mcp::{McpServerConfig, McpServerEntry, resolve_mcp_entries},
-    providers::{AuthStreamProvider, ProviderStore, ProviderStoreConfig, now_ms, parse_base_url},
+    providers::{
+        AuthStreamProvider, ProviderStore, ProviderStoreConfig, clamp_thinking_level_for_model,
+        now_ms, parse_base_url,
+    },
     tools::{ALL_BUILTIN_TOOL_NAMES, ToolSelection},
 };
-use jimu_agent::{AgentMiddleware, AgentTool};
-use jimu_ai::{ApiKind, Client, HttpTransport, Model, StreamProvider, ThinkingLevel};
+use jimu_agent::{AgentMessage, AgentMiddleware, AgentTool};
+use jimu_ai::{
+    ApiKind, Client, ContentPart, HttpTransport, Message, Model, StreamProvider, ThinkingLevel,
+};
 use jimu_kit::{
-    BackgroundEventSender, BackgroundNotification, InstructionDiscoveryConfig, KitSession,
-    KitSessionConfig, KitToolSpec, SkillDiscoveryConfig, WalkBoundary,
+    BackgroundEventSender, BackgroundNotification, CALL_TOOL_NAME, CODEMODE_EXEC_TOOL_NAME,
+    InstructionDiscoveryConfig, KitSession, KitSessionConfig, KitToolSpec, ModelResolver,
+    SkillDiscoveryConfig, WalkBoundary,
 };
 use jimu_session::{
     JsonlSessionStore, SessionEntry, SessionEntryPayload, SessionHeader, SessionModelMetadata,
@@ -30,13 +36,16 @@ use jimu_tools::{
 use jimu_tools::{
     ExecCommandTool, MonitorManager, MonitorTool, ProcessSessionManager, WriteStdinTool,
 };
+use serde::Deserialize;
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     fs,
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
+    time::UNIX_EPOCH,
 };
+use uuid::Uuid;
 
 /// Shared configuration for launching any Jimu front-end (TUI, ACP, RPC, or one-shot `-p`).
 #[derive(Clone)]
@@ -148,6 +157,34 @@ impl HostConfig {
             &self.env,
             &reserved_custom_tool_names(existing_names),
         )
+    }
+
+    /// Explicit CLI `--thinking` override, if passed on the command line.
+    pub fn explicit_thinking(&self) -> Option<ThinkingLevel> {
+        self.loader
+            .flags
+            .get("thinking")
+            .and_then(|value| serde_json::from_value(value.clone()).ok())
+    }
+
+    /// Explicit CLI `--fast` override, if passed on the command line.
+    pub fn explicit_fast(&self) -> Option<bool> {
+        self.loader
+            .flags
+            .get("fast")
+            .and_then(serde_json::Value::as_bool)
+    }
+
+    /// Collect all explicit CLI model/thinking/fast overrides for opening or resuming a session.
+    pub fn open_overrides(&self) -> SessionOpenOverrides {
+        SessionOpenOverrides {
+            api: self.api.clone(),
+            base_url: self.base_url.clone(),
+            context_window: self.context_window,
+            max_output_tokens: self.max_output_tokens,
+            thinking: self.explicit_thinking(),
+            fast: self.explicit_fast(),
+        }
     }
 }
 
@@ -295,24 +332,63 @@ pub fn resolve_existing_session_cwd(
     Ok(recorded)
 }
 
-/// Resolve persisted [`SessionModelMetadata`] into a runnable [`Model`], using full recorded
-/// non-secret routing (`api`, `base_url`, capabilities) when present and falling back to `store`
-/// only for legacy bare `(provider, model_id)` records.
+/// Resolve persisted [`SessionModelMetadata`] into a runnable [`Model`] using `store`'s
+/// configured model as base so display name, cost, headers, compat, and server_tools survive
+/// resume cleanly (while never leaking host headers or server_tools across API or origin changes).
 pub fn resolve_model_metadata(
     meta: Option<&SessionModelMetadata>,
     store: &ProviderStore,
 ) -> Option<Model> {
     let meta = meta?;
     let configured = store.model(&meta.provider, &meta.model_id);
-    let Some(mut recorded) = meta.to_full_model() else {
-        return Some(configured);
-    };
-    if recorded.api == configured.api
-        && crate::providers::same_origin(&recorded.base_url, &configured.base_url)
-    {
-        recorded.server_tools = configured.server_tools;
+    meta.resolve_model(Some(&configured))
+}
+
+/// Construct a [`ModelResolver`] backed by `store` so [`KitSession::new`] and [`KitSession::fork`]
+/// share the exact same host model resolution pipeline.
+pub fn make_model_resolver(store: Arc<ProviderStore>) -> ModelResolver {
+    Arc::new(move |meta| resolve_model_metadata(Some(meta), &store))
+}
+
+/// Apply optional `api` / `base_url` overrides onto `model`, clearing `server_tools` and `headers`
+/// whenever the API protocol or HTTP origin changes and re-syncing `server_tools` from `store`
+/// when the resulting endpoint matches the configured provider route.
+pub fn apply_model_endpoint_overrides(
+    model: &mut Model,
+    store: &ProviderStore,
+    api: Option<&ApiKind>,
+    base_url: Option<&str>,
+) {
+    let api_changed = api.is_some_and(|a| *a != model.api);
+    let origin_changed =
+        base_url.is_some_and(|url| !crate::providers::same_origin(&model.base_url, url));
+    if let Some(a) = api {
+        model.api = a.clone();
     }
-    Some(recorded)
+    if let Some(url) = base_url {
+        model.base_url = url.to_owned();
+    }
+    if api_changed || origin_changed {
+        model.server_tools.clear();
+        model.headers.clear();
+        let configured = store.model(&model.provider, &model.id);
+        if configured.api == model.api
+            && crate::providers::same_origin(&configured.base_url, &model.base_url)
+        {
+            model.server_tools = configured.server_tools;
+        }
+    }
+}
+
+/// Explicit per-open overrides applied on top of a newly opened or resumed session.
+#[derive(Clone, Debug, Default)]
+pub struct SessionOpenOverrides {
+    pub api: Option<ApiKind>,
+    pub base_url: Option<String>,
+    pub context_window: Option<u32>,
+    pub max_output_tokens: Option<u32>,
+    pub thinking: Option<ThinkingLevel>,
+    pub fast: Option<bool>,
 }
 
 /// Restore the latest effective model (preserving explicit custom endpoints) and thinking/fast
@@ -330,26 +406,8 @@ pub fn restore_branch_preferences(
 
     for entry in branch_entries {
         match &entry.payload {
-            SessionEntryPayload::ModelChange {
-                provider,
-                model_id,
-                api,
-                base_url,
-                context_window,
-                max_output_tokens,
-                supports_images,
-                supports_reasoning,
-            } => {
-                latest_model = Some(SessionModelMetadata {
-                    provider: provider.clone(),
-                    model_id: model_id.clone(),
-                    api: api.clone(),
-                    base_url: base_url.clone(),
-                    context_window: *context_window,
-                    max_output_tokens: *max_output_tokens,
-                    supports_images: *supports_images,
-                    supports_reasoning: *supports_reasoning,
-                });
+            SessionEntryPayload::ModelChange { .. } => {
+                latest_model = entry.payload.model_change_metadata();
             }
             SessionEntryPayload::ThinkingChange { level, fast } => {
                 latest_thinking = Some((*level, *fast));
@@ -387,50 +445,83 @@ pub fn set_model_atomic(session: &KitSession, model: Model) -> Result<(), String
     session.set_model(model).map_err(|err| err.to_string())
 }
 
-/// Synchronize a newly opened or reopened session's active model with either the active branch's
-/// recorded route (plus optional CLI `--api`/`--base-url`/`--context-window` overrides) or an
-/// explicit `--provider`/`--model` override.
+/// Synchronize a newly opened or reopened session's active model, thinking level, and fast mode
+/// with either the active branch's recorded state (plus optional CLI/request overrides) or an
+/// explicit `--provider`/`--model` selection.
 pub fn apply_session_model_on_open(
     session: &KitSession,
     provider_store: &ProviderStore,
     requested_model: &Model,
     restore_from_branch: bool,
-    api_override: Option<ApiKind>,
-    base_url_override: Option<String>,
-    context_window_override: Option<u32>,
+    overrides: &SessionOpenOverrides,
 ) -> Result<(), String> {
     if restore_from_branch {
         if let Some(restored) = restore_branch_model(session, provider_store) {
             let mut effective = restored.clone();
-            if let Some(api) = api_override {
-                effective.api = api;
-            }
-            if let Some(url) = base_url_override {
-                effective.base_url = url;
-            }
-            if let Some(cw) = context_window_override {
+            apply_model_endpoint_overrides(
+                &mut effective,
+                provider_store,
+                overrides.api.as_ref(),
+                overrides.base_url.as_deref(),
+            );
+            if let Some(cw) = overrides.context_window {
                 effective.context_window = cw;
+            }
+            if let Some(mot) = overrides.max_output_tokens {
+                effective.max_output_tokens = mot;
             }
             let overridden = effective.api != restored.api
                 || effective.base_url != restored.base_url
-                || effective.context_window != restored.context_window;
+                || effective.context_window != restored.context_window
+                || effective.max_output_tokens != restored.max_output_tokens;
             if overridden {
                 set_model_atomic(session, effective)?;
-            } else {
+            } else if session.model() != restored {
                 session.restore_model(restored).map_err(|e| e.to_string())?;
             }
         }
     } else {
-        let same_route = restore_branch_model(session, provider_store).is_some_and(|recorded| {
-            recorded.provider == requested_model.provider
-                && recorded.id == requested_model.id
-                && recorded.api == requested_model.api
-                && recorded.base_url == requested_model.base_url
-                && recorded.context_window == requested_model.context_window
-        });
-        if !same_route && !requested_model.id.trim().is_empty() {
-            set_model_atomic(session, requested_model.clone())?;
+        let mut target = requested_model.clone();
+        apply_model_endpoint_overrides(
+            &mut target,
+            provider_store,
+            overrides.api.as_ref(),
+            overrides.base_url.as_deref(),
+        );
+        if let Some(cw) = overrides.context_window {
+            target.context_window = cw;
         }
+        if let Some(mot) = overrides.max_output_tokens {
+            target.max_output_tokens = mot;
+        }
+        let same_route = restore_branch_model(session, provider_store).is_some_and(|recorded| {
+            recorded.provider == target.provider
+                && recorded.id == target.id
+                && recorded.api == target.api
+                && recorded.base_url == target.base_url
+                && recorded.context_window == target.context_window
+                && recorded.max_output_tokens == target.max_output_tokens
+        });
+        if !same_route && !target.id.trim().is_empty() {
+            set_model_atomic(session, target)?;
+        }
+    }
+
+    let active_model = session.model();
+    let desired_thinking = overrides
+        .thinking
+        .unwrap_or_else(|| session.thinking_level());
+    let clamped_thinking =
+        clamp_thinking_level_for_model(provider_store, &active_model, desired_thinking);
+    if clamped_thinking != session.thinking_level() {
+        session
+            .set_thinking_level(clamped_thinking)
+            .map_err(|e| e.to_string())?;
+    }
+    if let Some(fast) = overrides.fast
+        && fast != session.fast()
+    {
+        session.set_fast(fast).map_err(|e| e.to_string())?;
     }
     Ok(())
 }
@@ -773,6 +864,7 @@ impl HostConnections {
 pub struct SessionResources<'a> {
     pub cwd: &'a Path,
     pub transport: &'a Arc<dyn HttpTransport>,
+    pub provider_store: Option<Arc<ProviderStore>>,
     pub additional_directories: &'a [PathBuf],
     pub web_fetch: Option<Arc<WebFetchTool>>,
     pub wrap_tool: Option<&'a ToolWrapper<'a>>,
@@ -781,7 +873,7 @@ pub struct SessionResources<'a> {
 }
 
 pub struct OpenSession {
-    pub session: KitSession,
+    pub session: Arc<KitSession>,
     pub built_tools: BuiltWorkspaceTools,
     pub command_tool_names: Vec<String>,
     pub hook_runtime: Option<Arc<HookRuntime>>,
@@ -881,11 +973,23 @@ impl HostConfig {
             &self.tools,
             opts.enable_deferred_gateway,
         );
+        if let Some(store) = resources.provider_store {
+            opts = opts.with_model_resolver(make_model_resolver(store));
+        }
         let system_prompt = opts.system_prompt.clone();
-        let session =
-            KitSession::new(provider, opts).map_err(|e| format!("Could not open session: {e}"))?;
+        let session = Arc::new(
+            KitSession::new(provider, opts).map_err(|e| format!("Could not open session: {e}"))?,
+        );
         if let Some(hooks) = &hook_runtime {
-            hooks.set_session_id(session.session_id());
+            let weak = Arc::downgrade(&session);
+            hooks.bind_session(
+                session.session_id(),
+                Arc::new(move |reason| {
+                    if let Some(s) = weak.upgrade() {
+                        s.follow_up_meta(format!("stop_hook_{}", Uuid::now_v7()), reason);
+                    }
+                }),
+            );
         }
         let _ = sender.set(session.background_sender());
         Ok(OpenSession {
@@ -896,4 +1000,264 @@ impl HostConfig {
             system_prompt,
         })
     }
+}
+
+/// Result of hot-reloading dynamic extensions (`command_tools`, `hooks`, `skills`) on a live session.
+#[derive(Debug, Clone)]
+pub struct ReloadExtensionsResult {
+    pub command_tool_names: Vec<String>,
+    pub hook_count: usize,
+    pub warnings: Vec<String>,
+}
+
+/// Hot-reload command tools, lifecycle hooks, and skills onto a live [`KitSession`] from a freshly
+/// resolved [`HostConfig`].
+///
+/// `tracked_command_tools` is updated immediately after removing old command tools so a failed
+/// `upsert_tools` never leaves stale removed names behind.
+pub fn reload_session_extensions(
+    session: &KitSession,
+    next_host: &HostConfig,
+    cwd: &Path,
+    tracked_command_tools: &mut Vec<String>,
+    hook_runtime: Option<&HookRuntime>,
+    wrap_tool: Option<&ToolWrapper<'_>>,
+) -> Result<ReloadExtensionsResult, String> {
+    let old_name_set: HashSet<&str> = tracked_command_tools.iter().map(String::as_str).collect();
+    let mut existing_names: HashSet<String> = session
+        .resident_tool_definitions()
+        .into_iter()
+        .map(|def| def.name)
+        .collect();
+    for def in session.deferred_tools() {
+        if !old_name_set.contains(def.name.as_str()) {
+            existing_names.insert(def.name);
+        }
+    }
+
+    let new_tools = next_host.build_command_tools(cwd, &existing_names)?;
+    let old_refs: Vec<&str> = tracked_command_tools.iter().map(String::as_str).collect();
+    if !old_refs.is_empty() {
+        session.remove_tools(&old_refs).map_err(|e| e.to_string())?;
+        tracked_command_tools.clear();
+    }
+
+    let has_gateway = session
+        .resident_tool_definitions()
+        .into_iter()
+        .any(|def| def.name == CALL_TOOL_NAME || def.name == CODEMODE_EXEC_TOOL_NAME);
+    let mut warnings = Vec::new();
+    if !new_tools.is_empty() {
+        if has_gateway {
+            let names: Vec<String> = new_tools.iter().map(|t| t.definition().name).collect();
+            let wrapped: Vec<Arc<dyn AgentTool>> = match wrap_tool {
+                Some(wrap) => new_tools.into_iter().map(wrap).collect(),
+                None => new_tools,
+            };
+            session.upsert_tools(wrapped).map_err(|e| e.to_string())?;
+            *tracked_command_tools = names;
+        } else {
+            warnings.push(
+                "command_tools require a deferred tool gateway (disabled by --no-tools)".to_owned(),
+            );
+        }
+    }
+
+    let hook_count = if let Some(hooks) = hook_runtime {
+        hooks.replace_config(next_host.hooks.clone(), next_host.env.clone());
+        hooks.handler_count()
+    } else {
+        0
+    };
+    let _ = session.reload_skills();
+
+    Ok(ReloadExtensionsResult {
+        command_tool_names: tracked_command_tools.clone(),
+        hook_count,
+        warnings,
+    })
+}
+
+/// Reconstruct the root-to-latest-leaf active branch from a flat list of [`SessionEntry`] records.
+pub fn active_branch_from_entries(entries: Vec<SessionEntry>) -> Vec<SessionEntry> {
+    let mut tip = entries.last().map(|entry| entry.id.clone());
+    let mut by_id: HashMap<_, _> = entries
+        .into_iter()
+        .map(|entry| (entry.id.clone(), entry))
+        .collect();
+    let mut path = Vec::new();
+    while let Some(id) = tip.take() {
+        let Some(entry) = by_id.remove(&id) else {
+            break;
+        };
+        tip.clone_from(&entry.parent_id);
+        path.push(entry);
+    }
+    path.reverse();
+    path
+}
+
+/// Summary of a persisted JSONL session discovered under a sessions directory.
+#[derive(Debug, Clone)]
+pub struct SessionRecord {
+    pub id: String,
+    pub path: PathBuf,
+    pub meta_path: PathBuf,
+    pub cwd: Option<PathBuf>,
+    pub header: Option<SessionHeader>,
+    pub active_branch: Vec<SessionEntry>,
+    pub title: Option<String>,
+    pub archived: bool,
+    pub message_count: usize,
+    pub created_at: u64,
+    pub updated_at: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct SessionSidecarMeta {
+    #[serde(default)]
+    session_id: Option<String>,
+    #[serde(default)]
+    title: Option<String>,
+    #[serde(default)]
+    archived: bool,
+    #[serde(default)]
+    created_at: Option<u64>,
+    #[serde(default)]
+    updated_at: Option<u64>,
+}
+
+fn read_sidecar_meta(path: &Path, expected_id: &str) -> SessionSidecarMeta {
+    let Ok(raw) = fs::read_to_string(path) else {
+        return SessionSidecarMeta::default();
+    };
+    let Ok(parsed) = serde_json::from_str::<SessionSidecarMeta>(&raw) else {
+        return SessionSidecarMeta::default();
+    };
+    if parsed
+        .session_id
+        .as_deref()
+        .is_some_and(|sid| sid != expected_id)
+    {
+        return SessionSidecarMeta::default();
+    }
+    parsed
+}
+
+fn collapse_session_preview(raw: &str, max_chars: usize) -> Option<String> {
+    let collapsed = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    if collapsed.is_empty() {
+        return None;
+    }
+    Some(collapsed.chars().take(max_chars).collect())
+}
+
+fn first_user_preview(entries: &[SessionEntry]) -> Option<String> {
+    entries.iter().find_map(|entry| match &entry.payload {
+        SessionEntryPayload::Message {
+            message: AgentMessage::Llm(Message::User(user)),
+        } if !user.is_meta => {
+            let text = user
+                .content
+                .iter()
+                .filter_map(|part| match part {
+                    ContentPart::Text(t) if !t.text.trim().is_empty() => Some(t.text.as_str()),
+                    ContentPart::Image(_) => Some("[image]"),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
+            collapse_session_preview(&text, 80)
+        }
+        _ => None,
+    })
+}
+
+/// Scan `sessions_dir` for persisted `*.jsonl` sessions, merging optional `.meta.json` sidecars
+/// (`archived`, `title`, timestamps) and sorting newest-first by `updated_at`.
+pub fn scan_session_records(
+    sessions_dir: &Path,
+    cwd_filter: Option<&Path>,
+    include_archived: bool,
+) -> Vec<SessionRecord> {
+    let Ok(entries) = fs::read_dir(sessions_dir) else {
+        return Vec::new();
+    };
+    let mut records = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        let Some(id) = name.strip_suffix(".jsonl") else {
+            continue;
+        };
+        let store = JsonlSessionStore::new(&path);
+        let Ok((header, items)) = store.load() else {
+            continue;
+        };
+        let cwd = header
+            .as_ref()
+            .and_then(|h| h.cwd.as_deref())
+            .map(PathBuf::from);
+        if let Some(target_cwd) = cwd_filter
+            && cwd
+                .as_deref()
+                .is_none_or(|candidate| !paths_same_dir(candidate, target_cwd))
+        {
+            continue;
+        }
+        let meta_path = sessions_dir.join(format!("{id}.meta.json"));
+        let sidecar = read_sidecar_meta(&meta_path, id);
+        if !include_archived && sidecar.archived {
+            continue;
+        }
+        let max_entry_ts = items.iter().map(|item| item.timestamp).max().unwrap_or(0);
+        let active_branch = active_branch_from_entries(items);
+        let message_count = active_branch
+            .iter()
+            .filter(|item| matches!(item.payload, SessionEntryPayload::Message { .. }))
+            .count();
+        let header_created_at = header.as_ref().map_or(0, |h| h.created_at);
+        let created_at = sidecar
+            .created_at
+            .filter(|&ts| ts > 0)
+            .or_else(|| (header_created_at > 0).then_some(header_created_at))
+            .unwrap_or(0);
+        let mut updated_at = max_entry_ts
+            .max(header_created_at)
+            .max(sidecar.updated_at.unwrap_or(0));
+        if updated_at == 0 {
+            updated_at = fs::metadata(&path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0);
+        }
+        let title = sidecar
+            .title
+            .as_deref()
+            .and_then(|raw| collapse_session_preview(raw, 80))
+            .or_else(|| first_user_preview(&active_branch));
+        records.push(SessionRecord {
+            id: id.to_owned(),
+            path,
+            meta_path,
+            cwd,
+            header,
+            active_branch,
+            title,
+            archived: sidecar.archived,
+            message_count,
+            created_at,
+            updated_at,
+        });
+    }
+    records.sort_by(|a, b| {
+        b.updated_at
+            .cmp(&a.updated_at)
+            .then_with(|| b.id.cmp(&a.id))
+    });
+    records
 }

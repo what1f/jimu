@@ -4,7 +4,7 @@
 use futures_util::stream::{self, StreamExt};
 use jimu_ai::{
     ApiKind, AssistantEventStream, AssistantMessage, AssistantMessageEvent, CancelToken,
-    HttpTransport, Model, ModelCost, SimpleStreamOptions, StopReason, StreamProvider,
+    HttpTransport, Model, ModelCompat, ModelCost, SimpleStreamOptions, StopReason, StreamProvider,
     ThinkingLevel, TranscriptContext, Usage,
     oauth::{self, CodexCredentials},
 };
@@ -154,7 +154,13 @@ pub enum CustomModel {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supports_images: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        supports_reasoning: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         thinking_levels: Option<Vec<ThinkingLevel>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost: Option<ModelCost>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compat: Option<ModelCompat>,
     },
 }
 
@@ -950,6 +956,9 @@ impl ProviderStore {
             context_window,
             max_output_tokens,
             supports_images,
+            supports_reasoning,
+            cost,
+            compat,
             ..
         }) = route.and_then(|r| r.models.iter().find(|spec| spec.id() == id))
         {
@@ -964,6 +973,15 @@ impl ProviderStore {
             }
             if let Some(images) = supports_images {
                 model.supports_images = *images;
+            }
+            if let Some(reasoning) = supports_reasoning {
+                model.supports_reasoning = *reasoning;
+            }
+            if let Some(cost) = cost {
+                model.cost = cost.clone();
+            }
+            if let Some(compat) = compat {
+                model.compat = Some(compat.clone());
             }
         }
 
@@ -994,6 +1012,13 @@ impl ProviderStore {
             } if !levels.is_empty() => Some(levels.clone()),
             _ => None,
         }
+    }
+
+    /// Clamp a thinking level to what `model` supports: returns `Off` when `supports_reasoning` is
+    /// false, otherwise falls back to the first allowed level when `providers.json` or catalog
+    /// metadata restricts reasoning levels.
+    pub fn clamp_thinking_level(&self, model: &Model, current: ThinkingLevel) -> ThinkingLevel {
+        clamp_thinking_level_for_model(self, model, current)
     }
 
     fn resolve_call_inner(
@@ -1219,6 +1244,23 @@ impl ProviderStore {
     }
 }
 
+/// Clamp `current` to a thinking level supported by `model` (shared across TUI, ACP, and RPC).
+pub fn clamp_thinking_level_for_model(
+    store: &ProviderStore,
+    model: &Model,
+    current: ThinkingLevel,
+) -> ThinkingLevel {
+    if !model.supports_reasoning {
+        return ThinkingLevel::Off;
+    }
+    if let Some(allowed) = store.thinking_levels(&model.provider, &model.id)
+        && !allowed.contains(&current)
+    {
+        return allowed[0];
+    }
+    current
+}
+
 /// Shared `StreamProvider` decorator that resolves `~/.jimu/providers.json` routes, credentials,
 /// and custom headers before delegating to the underlying HTTP stream client.
 pub struct AuthStreamProvider {
@@ -1262,8 +1304,9 @@ impl StreamProvider for AuthStreamProvider {
                 };
                 let default_base_url = resolved.base_url.clone();
                 let mut cross_origin_override = false;
-                // Always honor the active session model's capability and limit fields (e.g.
-                // `supports_reasoning`, `supports_images`, `max_output_tokens`, `context_window`).
+                // Always honor the active session model's capability, metadata, and limit fields
+                // (e.g. `name`, `cost`, `compat`, `supports_reasoning`, `supports_images`,
+                // `max_output_tokens`, `context_window`).
                 resolved.server_tools = if resolved.api == model.api
                     && crate::providers::same_origin(&resolved.base_url, &model.base_url)
                 {
@@ -1271,6 +1314,15 @@ impl StreamProvider for AuthStreamProvider {
                 } else {
                     Vec::new()
                 };
+                if !model.name.is_empty() && model.name != model.id {
+                    resolved.name = model.name.clone();
+                }
+                if model.cost != ModelCost::default() {
+                    resolved.cost = model.cost.clone();
+                }
+                if model.compat.is_some() {
+                    resolved.compat = model.compat.clone();
+                }
                 resolved.context_window = model.context_window;
                 resolved.max_output_tokens = model.max_output_tokens;
                 resolved.supports_images = model.supports_images;
@@ -1303,6 +1355,7 @@ fn error_assistant_message(model: &Model, message: String) -> AssistantMessage {
         api: model.api.clone(),
         provider: model.provider.clone(),
         model: model.id.clone(),
+        endpoint: Some(jimu_ai::endpoint_hash(&model.base_url)),
         response_id: None,
         thinking_level: None,
         usage: Usage::default(),

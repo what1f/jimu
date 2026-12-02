@@ -152,6 +152,7 @@ pub(crate) fn new_assistant_message(
         api: model.api.clone(),
         provider: model.provider.clone(),
         model: model.id.clone(),
+        endpoint: Some(crate::endpoint_hash(&model.base_url)),
         response_id: None,
         thinking_level,
         usage: Usage::default(),

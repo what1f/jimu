@@ -121,6 +121,7 @@ impl CodemodeTool for AgentToolCodemodeBridge {
                     api: dummy_model.api.clone(),
                     provider: dummy_model.provider.clone(),
                     model: dummy_model.id.clone(),
+                    endpoint: None,
                     response_id: None,
                     thinking_level: None,
                     usage: jimu_ai::Usage::default(),

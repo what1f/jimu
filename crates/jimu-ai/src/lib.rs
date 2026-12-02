@@ -12,8 +12,10 @@ pub use models::{Client, Models, ProviderConfig, complete};
 pub use sse::{SseEvent, SseParser, SseStream};
 pub use transcript::{ResolvedTranscript, render_system_message_text};
 pub use transform::{
-    ERROR_TOOL_IMAGE_PLACEHOLDER, NON_VISION_TOOL_IMAGE_PLACEHOLDER,
+    ERROR_TOOL_IMAGE_PLACEHOLDER, IMAGE_INPUT_TOKEN_ESTIMATE, NON_VISION_TOOL_IMAGE_PLACEHOLDER,
     NON_VISION_USER_IMAGE_PLACEHOLDER, SplitErrorToolResult, clamp_max_tokens_to_context,
+    endpoint_hash, estimate_content_parts_tokens, estimate_message_tokens,
+    estimate_resolved_input_tokens, estimate_server_tools_tokens, estimate_tools_tokens,
     is_context_overflow_error, normalize_tool_call_id_anthropic,
     normalize_tool_call_id_openai_completions, normalize_tool_call_id_openai_responses, short_hash,
     split_error_tool_result_images, transform_messages,
@@ -262,8 +264,6 @@ pub struct TextContent {
     pub text_signature: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub annotations: Vec<Value>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub annotation_endpoint: Option<String>,
 }
 
 impl TextContent {
@@ -272,7 +272,6 @@ impl TextContent {
             text: text.into(),
             text_signature: None,
             annotations: Vec::new(),
-            annotation_endpoint: None,
         }
     }
 }
@@ -350,7 +349,7 @@ impl ProviderBlock {
             model.api,
             ApiKind::OpenaiResponses | ApiKind::OpenaiCodexResponses
         ) || !self.replay
-            || self.endpoint != short_hash(model.base_url.trim_end_matches('/'))
+            || self.endpoint != endpoint_hash(&model.base_url)
             || self.data["type"] != "mcp_approval_request"
         {
             return None;
@@ -362,7 +361,7 @@ impl ProviderBlock {
 
     pub fn new(model: &Model, data: Value, replay: bool) -> Self {
         Self {
-            endpoint: short_hash(model.base_url.trim_end_matches('/')),
+            endpoint: endpoint_hash(&model.base_url),
             data,
             replay,
         }
@@ -424,6 +423,10 @@ pub struct UserMessage {
     pub content: Vec<ContentPart>,
     #[serde(default, alias = "isMeta", skip_serializing_if = "std::ops::Not::not")]
     pub is_meta: bool,
+    /// Whether this message was admitted as a mid-turn steering interruption (persisted for UI
+    /// replay only; ignored by wire serializers).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub steered: bool,
     pub timestamp: u64,
 }
 
@@ -441,6 +444,7 @@ impl UserMessage {
             id: None,
             content,
             is_meta: false,
+            steered: false,
             timestamp,
         }
     }
@@ -458,6 +462,11 @@ impl UserMessage {
         self.is_meta = is_meta;
         self
     }
+
+    pub fn with_steered(mut self, steered: bool) -> Self {
+        self.steered = steered;
+        self
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -466,6 +475,9 @@ pub struct AssistantMessage {
     pub api: ApiKind,
     pub provider: String,
     pub model: String,
+    /// Deterministic hash of the originating endpoint `base_url` (see [`endpoint_hash`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub response_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

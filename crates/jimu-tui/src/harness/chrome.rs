@@ -697,15 +697,9 @@ pub fn render_default_status_line_with_spinner(
     if let Some(ctx) = state.context
         && ctx.context_window > 0
     {
-        let used = ctx.tokens.unwrap_or(ctx.estimated_tokens);
+        let used = ctx.effective_tokens();
         let cap = u64::from(ctx.context_window);
-        let pct_f = ctx.percent.unwrap_or_else(|| {
-            if cap > 0 {
-                (used as f64 / cap as f64) * 100.0
-            } else {
-                0.0
-            }
-        });
+        let pct_f = ctx.used_percent();
         let pct = pct_f.round().clamp(0.0, 999.0) as u64;
         if pct_f >= 75.0 {
             let fg = if pct_f >= 90.0 {

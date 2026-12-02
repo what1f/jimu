@@ -41,7 +41,9 @@ public struct JimuSkillDiscovery: Sendable {
         public var includeAgentsSkills: Bool
         public var includeUserSkills: Bool
         public var userSkillDirs: [String]
+        public var homeDirOverride: URL?
         public var extraRoots: [URL]
+        public var bundledRoots: [URL]
         public var rules: [Rule]
 
         public init(
@@ -52,7 +54,9 @@ public struct JimuSkillDiscovery: Sendable {
             includeAgentsSkills: Bool = true,
             includeUserSkills: Bool = true,
             userSkillDirs: [String] = [],
+            homeDirOverride: URL? = nil,
             extraRoots: [URL] = [],
+            bundledRoots: [URL] = [],
             rules: [Rule] = []
         ) {
             self.cwd = cwd
@@ -62,7 +66,9 @@ public struct JimuSkillDiscovery: Sendable {
             self.includeAgentsSkills = includeAgentsSkills
             self.includeUserSkills = includeUserSkills
             self.userSkillDirs = userSkillDirs
+            self.homeDirOverride = homeDirOverride
             self.extraRoots = extraRoots
+            self.bundledRoots = bundledRoots
             self.rules = rules
         }
 
@@ -74,7 +80,9 @@ public struct JimuSkillDiscovery: Sendable {
             case includeAgentsSkills = "include_agents_skills"
             case includeUserSkills = "include_user_skills"
             case userSkillDirs = "user_skill_dirs"
+            case homeDirOverride = "home_dir_override"
             case extraRoots = "extra_roots"
+            case bundledRoots = "bundled_roots"
         }
 
         public func encode(to encoder: any Encoder) throws {
@@ -86,7 +94,9 @@ public struct JimuSkillDiscovery: Sendable {
             try container.encode(includeAgentsSkills, forKey: .includeAgentsSkills)
             try container.encode(includeUserSkills, forKey: .includeUserSkills)
             try container.encode(userSkillDirs, forKey: .userSkillDirs)
+            try container.encodeIfPresent(homeDirOverride?.path, forKey: .homeDirOverride)
             try container.encode(extraRoots.map(\.path), forKey: .extraRoots)
+            try container.encode(bundledRoots.map(\.path), forKey: .bundledRoots)
             try container.encode(rules, forKey: .rules)
         }
     }
@@ -152,6 +162,22 @@ public struct JimuSkillDiscovery: Sendable {
         try discover(json: encodeJSONString(config), using: jimu_discover_skills_with_config)
     }
 
+    /// Resolves canonical watch directories using Rust `jimu_kit::collect_skill_watch_dirs`.
+    public static func watchDirectories(config: Configuration) throws -> [URL] {
+        let json = try encodeJSONString(config)
+        var errorPtr: UnsafeMutablePointer<CChar>?
+        let rawPtr = json.withCString { jimu_collect_skill_watch_dirs($0, &errorPtr) }
+        guard let jsonStr = takeOwnedCString(rawPtr) else {
+            let message = takeOwnedCString(errorPtr) ?? "Failed to collect skill watch directories"
+            throw JimuError.io(message)
+        }
+        guard let data = jsonStr.data(using: .utf8) else {
+            throw JimuError.internalError("Invalid UTF-8 returned by jimu_collect_skill_watch_dirs")
+        }
+        let paths = try JSONDecoder().decode([String].self, from: data)
+        return paths.map { URL(fileURLWithPath: $0, isDirectory: true) }
+    }
+
     private static func discover(
         json: String,
         using discover: (UnsafePointer<CChar>?, UnsafeMutablePointer<UnsafeMutablePointer<CChar>?>?) -> UnsafeMutablePointer<CChar>?
@@ -182,17 +208,28 @@ public struct JimuSkillDiscovery: Sendable {
 /// Event-driven skill directory watcher backed by `DispatchSource.makeFileSystemObjectSource` (`O_EVTONLY`, zero polling).
 public actor JimuSkillCatalog {
     public let roots: [URL]
+    public let config: JimuSkillDiscovery.Configuration
     public nonisolated let updates: AsyncStream<Void>
 
     private let watcher: WatcherBox
 
     public init(roots: [URL]) {
-        self.roots = roots
+        let config = JimuSkillDiscovery.Configuration(
+            includeAgentsSkills: false,
+            includeUserSkills: false,
+            extraRoots: roots
+        )
+        self.init(config: config)
+    }
+
+    public init(config: JimuSkillDiscovery.Configuration) {
+        self.roots = config.extraRoots
+        self.config = config
         var capturedContinuation: AsyncStream<Void>.Continuation?
         self.updates = AsyncStream<Void>(bufferingPolicy: .bufferingNewest(1)) { continuation in
             capturedContinuation = continuation
         }
-        self.watcher = WatcherBox(roots: roots, continuation: capturedContinuation!)
+        self.watcher = WatcherBox(config: config, continuation: capturedContinuation!)
         self.watcher.start()
     }
 
@@ -200,10 +237,10 @@ public actor JimuSkillCatalog {
         watcher.close()
     }
 
-    /// Runs `JimuSkillDiscovery.discover(roots:)` and refreshes watched skill subdirectories.
+    /// Runs skill discovery for `config` and refreshes watched directories from Rust.
     public func discover() throws -> JimuSkillDiscovery.Catalog {
         watcher.resync()
-        return try JimuSkillDiscovery.discover(roots: roots)
+        return try JimuSkillDiscovery.discover(config: config)
     }
 
     /// Cancels all file system event sources and finishes the `updates` stream.
@@ -212,15 +249,15 @@ public actor JimuSkillCatalog {
     }
 
     private final class WatcherBox: @unchecked Sendable {
-        private let roots: [URL]
+        private let config: JimuSkillDiscovery.Configuration
         private let continuation: AsyncStream<Void>.Continuation
         private let queue = DispatchQueue(label: "jimu.skills.watcher")
         private let lock = NSLock()
         private var sources: [String: DispatchSourceFileSystemObject] = [:]
         private var closed = false
 
-        init(roots: [URL], continuation: AsyncStream<Void>.Continuation) {
-            self.roots = roots
+        init(config: JimuSkillDiscovery.Configuration, continuation: AsyncStream<Void>.Continuation) {
+            self.config = config
             self.continuation = continuation
         }
 
@@ -271,13 +308,11 @@ public actor JimuSkillCatalog {
         private func syncSourcesLocked() {
             let desiredPaths = collectWatchTargets()
 
-            // Remove watchers for paths that no longer exist.
             for (path, source) in sources where !desiredPaths.contains(path) {
                 sources.removeValue(forKey: path)
                 source.cancel()
             }
 
-            // Add watchers for newly discovered directories & skill files.
             for path in desiredPaths where sources[path] == nil {
                 guard let source = makeSource(for: path) else { continue }
                 sources[path] = source
@@ -286,84 +321,16 @@ public actor JimuSkillCatalog {
         }
 
         private func collectWatchTargets() -> Set<String> {
+            let dirs = (try? JimuSkillDiscovery.watchDirectories(config: config)) ?? []
             let fm = FileManager.default
             var targets: Set<String> = []
-            var ancestry: Set<String> = []
-
-            func scanDirectory(_ dirURL: URL, includeRootMarkdown: Bool) {
-                let dirPath = dirURL.standardizedFileURL.path
-                let canonicalPath = dirURL.resolvingSymlinksInPath().path
-                guard ancestry.insert(canonicalPath).inserted else { return }
-                defer { ancestry.remove(canonicalPath) }
-
+            for dir in dirs {
+                let dirPath = dir.path
                 targets.insert(dirPath)
-
-                guard let children = try? fm.contentsOfDirectory(atPath: dirPath) else {
-                    return
-                }
-
-                let skillMDURL = dirURL.appendingPathComponent("SKILL.md")
-                let skillMDPath = skillMDURL.standardizedFileURL.path
-                var skillIsDir: ObjCBool = false
-                if !includeRootMarkdown,
-                   fm.fileExists(atPath: skillMDPath, isDirectory: &skillIsDir),
-                   !skillIsDir.boolValue
-                {
-                    targets.insert(skillMDPath)
-                    return
-                }
-
-                for child in children {
-                    if child.hasPrefix(".") || child == "node_modules" {
-                        continue
-                    }
-                    let childURL = dirURL.appendingPathComponent(child)
-                    let childPath = childURL.standardizedFileURL.path
-                    var childIsDir: ObjCBool = false
-                    guard fm.fileExists(atPath: childPath, isDirectory: &childIsDir) else { continue }
-
-                    if childIsDir.boolValue {
-                        scanDirectory(childURL, includeRootMarkdown: false)
-                    } else if child == "SKILL.md" || (includeRootMarkdown && child.hasSuffix(".md")) {
-                        targets.insert(childPath)
-                    }
-                }
-            }
-
-            for root in roots {
-                let rootPath = root.standardizedFileURL.path
+                let skillPath = dir.appendingPathComponent("SKILL.md").path
                 var isDir: ObjCBool = false
-                if fm.fileExists(atPath: rootPath, isDirectory: &isDir) {
-                    if let attrs = try? fm.attributesOfItem(atPath: rootPath),
-                       (attrs[.type] as? FileAttributeType) == .typeSymbolicLink
-                    {
-                        let parentPath = root.standardizedFileURL.deletingLastPathComponent().path
-                        if fm.fileExists(atPath: parentPath) {
-                            targets.insert(parentPath)
-                        }
-                    }
-                    if isDir.boolValue {
-                        scanDirectory(root, includeRootMarkdown: true)
-                    } else if rootPath.hasSuffix(".md") {
-                        targets.insert(rootPath)
-                    }
-                } else {
-                    var ancestor = root.standardizedFileURL.deletingLastPathComponent()
-                    while true {
-                        let ancestorPath = ancestor.path
-                        var ancestorIsDir: ObjCBool = false
-                        if fm.fileExists(atPath: ancestorPath, isDirectory: &ancestorIsDir),
-                           ancestorIsDir.boolValue
-                        {
-                            targets.insert(ancestorPath)
-                            break
-                        }
-                        let parent = ancestor.deletingLastPathComponent()
-                        if parent.path == ancestorPath {
-                            break
-                        }
-                        ancestor = parent
-                    }
+                if fm.fileExists(atPath: skillPath, isDirectory: &isDir), !isDir.boolValue {
+                    targets.insert(skillPath)
                 }
             }
             return targets

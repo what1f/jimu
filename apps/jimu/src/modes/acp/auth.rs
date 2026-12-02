@@ -8,7 +8,7 @@ use crate::{
     },
     providers::{CustomModel, Headers, ProviderRoute, ProviderStore, ProviderUpdateError, preset},
 };
-use jimu_ai::{ApiKind, CancelToken, HttpTransport, Model, ThinkingLevel};
+use jimu_ai::{ApiKind, Model, ThinkingLevel};
 use serde_json::Value;
 use std::sync::Arc;
 
@@ -100,15 +100,6 @@ impl Auth {
 
     pub(crate) fn routed_model(&self, model: &Model) -> Model {
         self.store.routed_model(model)
-    }
-
-    pub(crate) async fn api_key(
-        &self,
-        model: &Model,
-        http: &dyn HttpTransport,
-        cancel: &CancelToken,
-    ) -> Option<String> {
-        self.store.api_key(model, http, cancel).await
     }
 
     pub(crate) async fn logout(&self) -> Result<()> {

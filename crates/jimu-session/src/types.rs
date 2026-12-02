@@ -1,10 +1,10 @@
 use jimu_agent::AgentMessage;
 use jimu_ai::{
-    ApiKind, Message, Model, ModelCost, SystemMessage, ThinkingLevel, ToolDefinition,
+    ApiKind, Message, Model, ModelCompat, ModelCost, SystemMessage, ThinkingLevel, ToolDefinition,
     TranscriptContext, Usage, UserMessage,
 };
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::collections::BTreeMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -40,13 +40,60 @@ fn is_safe_persisted_base_url(raw: &str) -> bool {
         && !authority.contains('\\')
 }
 
+fn parse_http_origin(raw: &str) -> Option<(String, String, u16)> {
+    let trimmed = raw.trim();
+    let (scheme, rest) = trimmed.split_once("://")?;
+    let scheme_lower = scheme.to_ascii_lowercase();
+    let default_port = match scheme_lower.as_str() {
+        "http" => 80u16,
+        "https" => 443u16,
+        _ => return None,
+    };
+    let (authority, _) = rest.split_once('/').unwrap_or((rest, ""));
+    let authority = authority.split_once('?').map_or(authority, |(a, _)| a);
+    let authority = authority.split_once('#').map_or(authority, |(a, _)| a);
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let (host, port) = if let Some(after_bracket) = authority.strip_prefix('[') {
+        let (ipv6, tail) = after_bracket.split_once(']')?;
+        let port = if tail.is_empty() {
+            default_port
+        } else {
+            let p = tail.strip_prefix(':')?;
+            p.parse::<u16>().ok()?
+        };
+        (format!("[{}]", ipv6.to_ascii_lowercase()), port)
+    } else if let Some((h, p)) = authority.rsplit_once(':') {
+        if h.contains(':') {
+            return None;
+        }
+        (h.to_ascii_lowercase(), p.parse::<u16>().ok()?)
+    } else {
+        (authority.to_ascii_lowercase(), default_port)
+    };
+    if host.is_empty() {
+        return None;
+    }
+    Some((scheme_lower, host, port))
+}
+
+fn same_http_origin(a: &str, b: &str) -> bool {
+    parse_http_origin(a)
+        .zip(parse_http_origin(b))
+        .is_some_and(|(a, b)| a == b)
+}
+
 /// Non-secret model routing metadata persisted in [`SessionHeader`] and
 /// [`SessionEntryPayload::ModelChange`] so cross-mode restores and branch forks always recover the
-/// exact model endpoint without ever storing API keys, auth headers, or URL credentials.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+/// exact model endpoint and configuration without ever storing API keys, auth headers, or URL
+/// credentials.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionModelMetadata {
     pub provider: String,
     pub model_id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub name: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api: Option<ApiKind>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -59,6 +106,12 @@ pub struct SessionModelMetadata {
     pub supports_images: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub supports_reasoning: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<ModelCost>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub server_tools: Vec<Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compat: Option<ModelCompat>,
 }
 
 impl SessionModelMetadata {
@@ -67,15 +120,21 @@ impl SessionModelMetadata {
     pub fn from_model(model: &Model) -> Self {
         let base_url = (!model.base_url.is_empty() && is_safe_persisted_base_url(&model.base_url))
             .then(|| model.base_url.clone());
+        let name = (!model.name.is_empty() && model.name != model.id).then(|| model.name.clone());
+        let cost = (model.cost != ModelCost::default()).then(|| model.cost.clone());
         Self {
             provider: model.provider.clone(),
             model_id: model.id.clone(),
+            name,
             api: Some(model.api.clone()),
             base_url,
             context_window: Some(model.context_window),
             max_output_tokens: Some(model.max_output_tokens),
             supports_images: Some(model.supports_images),
             supports_reasoning: Some(model.supports_reasoning),
+            cost,
+            server_tools: model.server_tools.clone(),
+            compat: model.compat.clone(),
         }
     }
 
@@ -100,11 +159,89 @@ impl SessionModelMetadata {
         self.to_model_with_base_url(base_url)
     }
 
+    /// Merge persisted session metadata with a host-configured [`Model`] (e.g. from `ProviderStore`)
+    /// so resume matches fresh session creation:
+    /// - When `configured` shares `(provider, id)`, `api`, and `base_url` origin, starts from
+    ///   `configured` (preserving host headers and defaults) and overlays session-recorded
+    ///   `base_url`, capabilities, `name`, `cost`, `compat`, and `server_tools`.
+    /// - Otherwise, starts from `to_full_model()` (never leaking host `headers` across origins or
+    ///   APIs), preserving `configured.name` if `(provider, id)` matches and no custom name was
+    ///   persisted.
+    /// - For bare legacy records without full routing, returns `configured` with any persisted
+    ///   overrides applied.
+    pub fn merge_with_configured(&self, configured: &Model) -> Model {
+        let Some(mut recorded) = self.to_full_model() else {
+            let mut merged = configured.clone();
+            self.apply_non_routing_overrides(&mut merged);
+            return merged;
+        };
+
+        let same_identity =
+            configured.provider == recorded.provider && configured.id == recorded.id;
+        let same_endpoint = same_identity
+            && configured.api == recorded.api
+            && same_http_origin(&recorded.base_url, &configured.base_url);
+
+        if same_endpoint {
+            let mut merged = configured.clone();
+            merged.base_url = recorded.base_url;
+            self.apply_non_routing_overrides(&mut merged);
+            merged
+        } else {
+            if same_identity
+                && self.name.as_deref().filter(|n| !n.is_empty()).is_none()
+                && !configured.name.is_empty()
+            {
+                recorded.name = configured.name.clone();
+            }
+            recorded
+        }
+    }
+
+    /// Resolve persisted metadata into a runnable [`Model`] using an optional host-configured model.
+    pub fn resolve_model(&self, configured: Option<&Model>) -> Option<Model> {
+        match configured {
+            Some(cfg) => Some(self.merge_with_configured(cfg)),
+            None => self.to_full_model(),
+        }
+    }
+
+    fn apply_non_routing_overrides(&self, target: &mut Model) {
+        if let Some(name) = self.name.as_deref().filter(|n| !n.is_empty()) {
+            target.name = name.to_owned();
+        }
+        if let Some(cw) = self.context_window {
+            target.context_window = cw;
+        }
+        if let Some(mot) = self.max_output_tokens {
+            target.max_output_tokens = mot;
+        }
+        if let Some(img) = self.supports_images {
+            target.supports_images = img;
+        }
+        if let Some(reas) = self.supports_reasoning {
+            target.supports_reasoning = reas;
+        }
+        if let Some(cost) = &self.cost {
+            target.cost = cost.clone();
+        }
+        if let Some(compat) = &self.compat {
+            target.compat = Some(compat.clone());
+        }
+        if !self.server_tools.is_empty() {
+            target.server_tools = self.server_tools.clone();
+        }
+    }
+
     fn to_model_with_base_url(&self, base_url: String) -> Option<Model> {
         let api = self.api.clone()?;
         Some(Model {
             id: self.model_id.clone(),
-            name: self.model_id.clone(),
+            name: self
+                .name
+                .clone()
+                .filter(|n| !n.is_empty())
+                .unwrap_or_else(|| self.model_id.clone()),
             api,
             provider: self.provider.clone(),
             base_url,
@@ -112,16 +249,16 @@ impl SessionModelMetadata {
             supports_images: self.supports_images.unwrap_or(false),
             context_window: self.context_window.unwrap_or(128_000),
             max_output_tokens: self.max_output_tokens.unwrap_or(8_192),
-            cost: ModelCost::default(),
+            cost: self.cost.clone().unwrap_or_default(),
             headers: Vec::new(),
-            server_tools: Vec::new(),
-            compat: None,
+            server_tools: self.server_tools.clone(),
+            compat: self.compat.clone(),
         })
     }
 }
 
 /// First line in a JSONL session file describing session metadata shared across all branches.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct SessionHeader {
     pub version: u32,
     pub id: String,
@@ -174,6 +311,8 @@ pub enum SessionEntryPayload {
         provider: String,
         model_id: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
+        name: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
         api: Option<ApiKind>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         base_url: Option<String>,
@@ -185,6 +324,12 @@ pub enum SessionEntryPayload {
         supports_images: Option<bool>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         supports_reasoning: Option<bool>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        cost: Option<ModelCost>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        server_tools: Vec<Map<String, Value>>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        compat: Option<ModelCompat>,
     },
     /// Reasoning / fast-mode change recorded on the active branch.
     ThinkingChange { level: ThinkingLevel, fast: bool },
@@ -198,6 +343,89 @@ pub enum SessionEntryPayload {
     },
     /// Arbitrary host/extension metadata (not sent directly to the LLM).
     Custom { custom_type: String, data: Value },
+}
+
+impl SessionEntryPayload {
+    /// Construct a [`SessionEntryPayload::ModelChange`] from complete [`SessionModelMetadata`].
+    pub fn model_change(metadata: SessionModelMetadata) -> Self {
+        Self::ModelChange {
+            provider: metadata.provider,
+            model_id: metadata.model_id,
+            name: metadata.name,
+            api: metadata.api,
+            base_url: metadata.base_url,
+            context_window: metadata.context_window,
+            max_output_tokens: metadata.max_output_tokens,
+            supports_images: metadata.supports_images,
+            supports_reasoning: metadata.supports_reasoning,
+            cost: metadata.cost,
+            server_tools: metadata.server_tools,
+            compat: metadata.compat,
+        }
+    }
+
+    /// Extract [`SessionModelMetadata`] when this payload is a `ModelChange`.
+    pub fn model_change_metadata(&self) -> Option<SessionModelMetadata> {
+        match self {
+            Self::ModelChange {
+                provider,
+                model_id,
+                name,
+                api,
+                base_url,
+                context_window,
+                max_output_tokens,
+                supports_images,
+                supports_reasoning,
+                cost,
+                server_tools,
+                compat,
+            } => Some(SessionModelMetadata {
+                provider: provider.clone(),
+                model_id: model_id.clone(),
+                name: name.clone(),
+                api: api.clone(),
+                base_url: base_url.clone(),
+                context_window: *context_window,
+                max_output_tokens: *max_output_tokens,
+                supports_images: *supports_images,
+                supports_reasoning: *supports_reasoning,
+                cost: cost.clone(),
+                server_tools: server_tools.clone(),
+                compat: compat.clone(),
+            }),
+            _ => None,
+        }
+    }
+}
+
+/// Cumulative token and cost usage attributed to a single model within a session tree.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct ModelUsageSummary {
+    pub model_id: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub cost_usd: f64,
+}
+
+/// Aggregated session usage: tree-wide cumulative totals + per-model breakdown, alongside
+/// active-branch latest-turn usage and active model.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+pub struct SessionUsageSummary {
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cache_read_input_tokens: u64,
+    pub total_cache_creation_input_tokens: u64,
+    pub total_cost_usd: f64,
+    pub last_input_tokens: u64,
+    pub last_output_tokens: u64,
+    pub last_cache_read_input_tokens: u64,
+    pub last_cache_creation_input_tokens: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_model: Option<String>,
+    pub by_model: Vec<ModelUsageSummary>,
 }
 
 /// Tree representation of all branches in a session (returned by [`crate::SessionManager::tree`]).

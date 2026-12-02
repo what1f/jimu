@@ -8,9 +8,13 @@ use crate::{
         tools_bridge::Bridge,
         turn::{Compaction, ModelStream, TurnSlot},
     },
+    hooks::HookRuntime,
     mcp::{McpConnectError, McpHub, McpServerConfig, sanitize_mcp_prefix},
+    providers::clamp_thinking_level_for_model,
     session::{
-        BuiltWorkspaceTools, restore_branch_model, restore_branch_preferences, set_model_atomic,
+        BuiltWorkspaceTools, SessionOpenOverrides, active_branch_from_entries,
+        apply_model_endpoint_overrides, apply_session_model_on_open, restore_branch_preferences,
+        scan_session_records, set_model_atomic,
     },
 };
 use jimu_agent::AgentMiddleware;
@@ -109,12 +113,8 @@ impl Metadata {
         additional_directories: Vec<PathBuf>,
     ) -> Self {
         let model = server.auth.startup_model();
-        let mut thinking_level = server.config.thinking;
-        if let Some(allowed) = server.auth.thinking_levels(&model.provider, &model.id)
-            && !allowed.contains(&thinking_level)
-        {
-            thinking_level = allowed[0];
-        }
+        let thinking_level =
+            clamp_thinking_level_for_model(server.auth.store(), &model, server.config.thinking);
         let now = now_ms();
         Self {
             session_id: Uuid::now_v7().to_string(),
@@ -245,15 +245,12 @@ impl Metadata {
                 let Some(model) = auth.select_model(text, Some(&self.provider)) else {
                     return false;
                 };
+                self.thinking_level =
+                    clamp_thinking_level_for_model(auth.store(), &model, self.thinking_level);
                 self.provider = model.provider;
                 self.model_id = model.id;
                 self.api = model.api;
                 self.base_url = model.base_url;
-                if let Some(allowed) = auth.thinking_levels(&self.provider, &self.model_id)
-                    && !allowed.contains(&self.thinking_level)
-                {
-                    self.thinking_level = allowed[0];
-                }
             }
             "thought_level" => {
                 let next = match text {
@@ -420,114 +417,59 @@ impl Sessions {
         let mut records = HashMap::new();
         if let Some(dir) = &directory {
             fs::create_dir_all(dir).map_err(|_| "Could not open the session directory.")?;
-            let files = fs::read_dir(dir).map_err(|_| "Could not read the session directory.")?;
-            let mut jsonl_candidates = Vec::new();
-            for item in files.flatten() {
-                let path = item.path();
-                let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            let _ = fs::read_dir(dir).map_err(|_| "Could not read the session directory.")?;
+            for rec in scan_session_records(dir, None, true) {
+                if !uuid_id(&rec.id) {
                     continue;
-                };
-                if let Some(id) = name.strip_suffix(".meta.json").filter(|id| uuid_id(id)) {
-                    let jsonl_path = dir.join(format!("{id}.jsonl"));
-                    if let Ok(Some(mut meta)) = read_optional::<Metadata>(&path)
-                        && meta.session_id == id
-                        && jsonl_path.is_file()
-                    {
-                        let store = Arc::new(JsonlSessionStore::new(&jsonl_path));
-                        // Synchronize sidecar metadata against the live JSONL active branch so
-                        // model/endpoint/effort changes made by TUI or RPC are never clobbered.
-                        if let Ok((header, entries)) = store.load() {
-                            let active_branch = branch(entries);
-                            let prefs = restore_branch_preferences(
-                                header.as_ref(),
-                                &active_branch,
-                                auth.store(),
-                            );
-                            if let Some(model) = prefs.model {
-                                meta.provider = model.provider;
-                                meta.model_id = model.id;
-                                meta.api = model.api;
-                                meta.base_url = model.base_url;
-                            }
-                            if let Some((level, fast)) = prefs.thinking {
-                                meta.thinking_level = level;
-                                meta.fast = fast;
-                            }
-                        }
-                        records.insert(
-                            id.into(),
-                            Arc::new(Record {
-                                metadata: Mutex::new(meta),
-                                store,
-                            }),
-                        );
+                }
+                let store = Arc::new(JsonlSessionStore::new(&rec.path));
+                let prefs = restore_branch_preferences(
+                    rec.header.as_ref(),
+                    &rec.active_branch,
+                    auth.store(),
+                );
+                let meta = if let Ok(Some(mut sidecar)) = read_optional::<Metadata>(&rec.meta_path)
+                    && sidecar.session_id == rec.id
+                {
+                    // Synchronize sidecar metadata against the live JSONL active branch so
+                    // model/endpoint/effort changes made by TUI or RPC are never clobbered.
+                    if let Some(model) = prefs.model {
+                        sidecar.provider = model.provider;
+                        sidecar.model_id = model.id;
+                        sidecar.api = model.api;
+                        sidecar.base_url = model.base_url;
                     }
-                } else if let Some(id) = name.strip_suffix(".jsonl").filter(|id| uuid_id(id)) {
-                    jsonl_candidates.push((id.to_owned(), path));
-                }
-            }
-            // Also load shared JSONL sessions created by TUI / RPC without a sidecar `.meta.json`.
-            for (id, path) in jsonl_candidates {
-                if records.contains_key(&id) {
-                    continue;
-                }
-                let store = Arc::new(JsonlSessionStore::new(&path));
-                let Ok((Some(header), entries)) = store.load() else {
-                    continue;
-                };
-                let Some(cwd_str) = header.cwd.clone() else {
-                    continue;
-                };
-                let mut updated_at = header.created_at;
-                for entry in &entries {
-                    updated_at = updated_at.max(entry.timestamp);
-                }
-                let active_branch = branch(entries);
-                let prefs = restore_branch_preferences(Some(&header), &active_branch, auth.store());
-                let resolved = prefs.model.unwrap_or_else(|| auth.startup_model());
-                let (thinking_level, fast) =
-                    prefs.thinking.unwrap_or((default_thinking, default_fast));
-                let mut title = None;
-                for entry in &active_branch {
-                    if let jimu_session::SessionEntryPayload::Message {
-                        message: jimu_agent::AgentMessage::Llm(jimu_ai::Message::User(user)),
-                    } = &entry.payload
-                        && !user.is_meta
-                        && title.is_none()
-                    {
-                        let text = user
-                            .content
-                            .iter()
-                            .filter_map(|part| match part {
-                                jimu_ai::ContentPart::Text(t) => Some(t.text.as_str()),
-                                _ => None,
-                            })
-                            .collect::<Vec<_>>()
-                            .join(" ");
-                        let trimmed = text.trim();
-                        if !trimmed.is_empty() {
-                            title = Some(trimmed.chars().take(80).collect());
-                        }
+                    if let Some((level, fast)) = prefs.thinking {
+                        sidecar.thinking_level = level;
+                        sidecar.fast = fast;
                     }
-                }
-                let meta = Metadata {
-                    session_id: id.clone(),
-                    cwd: PathBuf::from(cwd_str),
-                    additional_directories: Vec::new(),
-                    title,
-                    created_at: header.created_at,
-                    updated_at,
-                    archived: false,
-                    mode: default_mode,
-                    provider: resolved.provider,
-                    model_id: resolved.id,
-                    api: resolved.api,
-                    base_url: resolved.base_url,
-                    thinking_level,
-                    fast,
+                    sidecar
+                } else {
+                    let Some(cwd) = rec.cwd else {
+                        continue;
+                    };
+                    let resolved = prefs.model.unwrap_or_else(|| auth.startup_model());
+                    let (thinking_level, fast) =
+                        prefs.thinking.unwrap_or((default_thinking, default_fast));
+                    Metadata {
+                        session_id: rec.id.clone(),
+                        cwd,
+                        additional_directories: Vec::new(),
+                        title: rec.title,
+                        created_at: rec.created_at,
+                        updated_at: rec.updated_at,
+                        archived: rec.archived,
+                        mode: default_mode,
+                        provider: resolved.provider,
+                        model_id: resolved.id,
+                        api: resolved.api,
+                        base_url: resolved.base_url,
+                        thinking_level,
+                        fast,
+                    }
                 };
                 records.insert(
-                    id,
+                    rec.id,
                     Arc::new(Record {
                         metadata: Mutex::new(meta),
                         store,
@@ -721,21 +663,7 @@ fn uuid_id(id: &str) -> bool {
 }
 
 pub(crate) fn branch(entries: Vec<SessionEntry>) -> Vec<SessionEntry> {
-    let mut tip = entries.last().map(|entry| entry.id.clone());
-    let mut by_id: HashMap<_, _> = entries
-        .into_iter()
-        .map(|entry| (entry.id.clone(), entry))
-        .collect();
-    let mut path = Vec::new();
-    while let Some(id) = tip.take() {
-        let Some(entry) = by_id.remove(&id) else {
-            break;
-        };
-        tip.clone_from(&entry.parent_id);
-        path.push(entry);
-    }
-    path.reverse();
-    path
+    active_branch_from_entries(entries)
 }
 
 fn map_mcp_error(err: McpConnectError) -> acp::Error {
@@ -802,8 +730,9 @@ fn mcp_descriptor(
 pub(crate) struct Session {
     pub(crate) workspace: Arc<AcpServer>,
     pub(crate) record: Arc<Record>,
-    pub(crate) kit: KitSession,
+    pub(crate) kit: Arc<KitSession>,
     pub(crate) bridge: Arc<Bridge>,
+    pub(crate) hook_runtime: Option<Arc<HookRuntime>>,
     pub(crate) turn: Arc<TurnSlot>,
     pub(crate) compaction: Arc<Compaction>,
     pub(crate) steering: tokio::sync::Mutex<()>,
@@ -855,54 +784,37 @@ impl Session {
                 WebFetchConfig::default(),
             ))
         });
+        let hook_runtime = (!cfg.hooks.is_empty()).then(|| {
+            Arc::new(HookRuntime::new(
+                cfg.hooks.clone(),
+                meta.cwd.clone(),
+                cfg.env.clone(),
+                server.transport.clone(),
+            ))
+        });
+        let hook_overrides = hook_runtime
+            .as_ref()
+            .map(|hooks| hooks.permission_overrides())
+            .unwrap_or_default();
         let bridge = Arc::new(Bridge::new(
             meta,
             cfg.env.clone(),
             capabilities,
             connection.peer.clone(),
             web_fetch.clone(),
+            hook_overrides,
         ));
         let turn = Arc::new(TurnSlot::default());
         let compaction = Arc::new(Compaction::new(bridge.clone(), turn.clone()));
-        // Re-read the active branch from the durable JSONL store so model/endpoint/effort changes
-        // written by TUI or RPC take precedence over stale sidecars.
-        let mut effective_meta = meta.clone();
-        let mut restored_branch_model: Option<Model> = None;
-        if let Ok((header, entries)) = record.store.load() {
-            let active_branch = branch(entries);
-            let prefs =
-                restore_branch_preferences(header.as_ref(), &active_branch, server.auth.store());
-            if !explicit.model
-                && let Some(branch_model) = prefs.model
-            {
-                effective_meta.provider.clone_from(&branch_model.provider);
-                effective_meta.model_id.clone_from(&branch_model.id);
-                effective_meta.api.clone_from(&branch_model.api);
-                effective_meta.base_url.clone_from(&branch_model.base_url);
-                restored_branch_model = Some(branch_model);
-            }
-            if let Some((level, fast)) = prefs.thinking {
-                if !explicit.thinking {
-                    effective_meta.thinking_level = level;
-                }
-                if !explicit.fast {
-                    effective_meta.fast = fast;
-                }
-            }
-        }
-        let meta = &effective_meta;
+        let mut requested_model = server.auth.model(&meta.provider, &meta.model_id);
+        apply_model_endpoint_overrides(
+            &mut requested_model,
+            server.auth.store(),
+            Some(&meta.api),
+            (!meta.base_url.is_empty()).then_some(meta.base_url.as_str()),
+        );
 
-        let model = if let Some(restored) = restored_branch_model.clone() {
-            restored
-        } else {
-            let mut m = server.auth.model(&meta.provider, &meta.model_id);
-            m.api.clone_from(&meta.api);
-            m.base_url.clone_from(&meta.base_url);
-            m
-        };
-        let requested_model = model.clone();
-
-        let mut opts = cfg.session_options(model);
+        let mut opts = cfg.session_options(requested_model.clone());
         opts.store = Some(record.store.clone());
         opts.thinking_level = meta.thinking_level;
         opts.fast = meta.fast;
@@ -922,16 +834,18 @@ impl Session {
                 crate::session::SessionResources {
                     cwd: &meta.cwd,
                     transport: &server.transport,
+                    provider_store: Some(Arc::clone(server.auth.store())),
                     additional_directories: &meta.additional_directories,
                     wrap_tool: Some(&|tool| bridge.wrap(tool)),
                     web_fetch,
-                    hook_runtime: None,
+                    hook_runtime,
                     has_mcp,
                 },
             )
             .map_err(|e| failed(&e))?;
         let kit = opened.session;
         let built_tools = opened.built_tools;
+        let hook_runtime = opened.hook_runtime;
         let base_system_prompt = opened.system_prompt;
         bridge.update_skills(kit.skills());
         #[cfg(not(target_os = "ios"))]
@@ -949,6 +863,7 @@ impl Session {
             record,
             kit,
             bridge,
+            hook_runtime,
             turn,
             compaction,
             steering: tokio::sync::Mutex::new(()),
@@ -997,37 +912,19 @@ impl Session {
             for warning in attach_warnings {
                 eprintln!("warning: {warning}");
             }
-            if explicit.model {
-                let same_route = restore_branch_model(&session.kit, server.auth.store())
-                    .is_some_and(|recorded| {
-                        recorded.provider == requested_model.provider
-                            && recorded.id == requested_model.id
-                            && recorded.api == requested_model.api
-                            && recorded.base_url == requested_model.base_url
-                            && recorded.context_window == requested_model.context_window
-                    });
-                if !same_route {
-                    set_model_atomic(&session.kit, requested_model)
-                        .map_err(|_| failed("Could not record the selected model."))?;
-                }
-            } else if let Some(restored) = restored_branch_model {
-                session
-                    .kit
-                    .restore_model(restored)
-                    .map_err(|_| failed("Could not restore the session model."))?;
-            }
-            if session.kit.thinking_level() != effective_meta.thinking_level {
-                session
-                    .kit
-                    .set_thinking_level(effective_meta.thinking_level)
-                    .map_err(|_| failed("Could not set the thinking level."))?;
-            }
-            if session.kit.fast() != effective_meta.fast {
-                session
-                    .kit
-                    .set_fast(effective_meta.fast)
-                    .map_err(|_| failed("Could not set the speed."))?;
-            }
+            let overrides = SessionOpenOverrides {
+                thinking: explicit.thinking.then_some(meta.thinking_level),
+                fast: explicit.fast.then_some(meta.fast),
+                ..Default::default()
+            };
+            apply_session_model_on_open(
+                &session.kit,
+                server.auth.store(),
+                &requested_model,
+                !explicit.model,
+                &overrides,
+            )
+            .map_err(|_| failed("Could not apply the session model settings."))?;
             Ok::<(), acp::Error>(())
         }
         .await;
@@ -1038,13 +935,20 @@ impl Session {
             return Err(error);
         }
         {
+            let active_model = session.kit.model();
             let mut slot = session
                 .record
                 .metadata
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             let (title, archived) = (slot.title.clone(), slot.archived);
-            *slot = effective_meta;
+            *slot = meta.clone();
+            slot.provider = active_model.provider;
+            slot.model_id = active_model.id;
+            slot.api = active_model.api;
+            slot.base_url = active_model.base_url;
+            slot.thinking_level = session.kit.thinking_level();
+            slot.fast = session.kit.fast();
             slot.title = title;
             slot.archived = archived;
         }
@@ -1101,8 +1005,12 @@ impl Session {
                 || self.kit.model().base_url != meta.base_url
             {
                 let mut model = server.auth.model(&meta.provider, &meta.model_id);
-                model.api.clone_from(&meta.api);
-                model.base_url.clone_from(&meta.base_url);
+                apply_model_endpoint_overrides(
+                    &mut model,
+                    server.auth.store(),
+                    Some(&meta.api),
+                    (!meta.base_url.is_empty()).then_some(meta.base_url.as_str()),
+                );
                 set_model_atomic(&self.kit, model)
                     .map_err(|_| failed("Could not change the model."))?;
             }

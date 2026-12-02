@@ -237,14 +237,12 @@ fn convert_messages(model: &Model, system_prompt: &str, messages: &[Message]) ->
                             ContentPart::Text(t) => text_parts.push(t.text.as_str()),
                             ContentPart::Image(img) => {
                                 has_images = true;
-                                if model.supports_images {
-                                    batch_images.push(json!({
-                                        "type": "image_url",
-                                        "image_url": {
-                                            "url": format!("data:{};base64,{}", img.mime_type, img.data),
-                                        }
-                                    }));
-                                }
+                                batch_images.push(json!({
+                                    "type": "image_url",
+                                    "image_url": {
+                                        "url": format!("data:{};base64,{}", img.mime_type, img.data),
+                                    }
+                                }));
                             }
                         }
                     }
@@ -262,7 +260,7 @@ fn convert_messages(model: &Model, system_prompt: &str, messages: &[Message]) ->
                     i += 1;
                 }
 
-                if model.supports_images && !batch_images.is_empty() {
+                if !batch_images.is_empty() {
                     let mut user_blocks = Vec::with_capacity(batch_images.len() + 1);
                     user_blocks.push(json!({
                         "type": "text",
@@ -595,8 +593,6 @@ pub fn stream(
                         && let Some(AssistantBlock::Text(text)) =
                             text_index.and_then(|idx| output.content.get_mut(idx))
                     {
-                        text.annotation_endpoint =
-                            Some(crate::short_hash(model.base_url.trim_end_matches('/')));
                         text.annotations.extend(annotations.iter().cloned());
                     }
                 }

@@ -18,7 +18,6 @@ use std::{
 pub(super) enum SlashDispatch {
     Handled,
     PassThrough,
-    SendSkill { display: String, expanded: String },
 }
 
 impl TuiApp {
@@ -523,22 +522,20 @@ impl TuiApp {
             return;
         }
         if let Some(cap) = self.harness.capabilities().queue {
-            let draft = if edit {
-                self.queue
-                    .iter()
-                    .find(|item| item.id == key)
-                    .map(|item| item.text.clone())
+            let (removed, draft) = if edit {
+                match cap.take_queued(&key) {
+                    Some(input) => (true, Some(input)),
+                    None => (false, None),
+                }
             } else {
-                None
+                (cap.remove_queued(&key), None)
             };
-            let removed = cap.remove_queued(&key);
             let queue = cap.pending_inputs();
             if removed {
                 self.queue_pane.select_after_delete(id);
-                if let Some(text) = draft {
+                if let Some(input) = draft {
                     self.focus_prompt();
-                    self.composer.set_text(&text);
-                    self.refresh_completion();
+                    self.restore_composer_draft(input);
                 }
             }
             self.set_queue(queue);
@@ -546,6 +543,9 @@ impl TuiApp {
     }
 
     pub(super) fn send_top_queued_now(&mut self) -> bool {
+        if self.running {
+            return false;
+        }
         let Some(first) = self.queue.first().cloned() else {
             return false;
         };
@@ -893,20 +893,15 @@ impl TuiApp {
             }
             _ => {
                 // 1. Dynamic skill invocation (`/<skill-name> [args]` or `/skill:<name> [args]`).
+                //    Verify the skill exists so unknown `/foo` commands still surface typo
+                //    suggestions, then pass the raw user text straight through so the runtime
+                //    expands the skill out-of-band (`is_meta = true`) without leaking its body
+                //    into the transcript, queue, or session history.
                 if let Some(skills_cap) = caps.skills {
-                    let skill_name = name.strip_prefix("skill:").unwrap_or(name);
-                    if let Some(result) = skills_cap.invoke_skill(skill_name, args.trim()) {
+                    let raw_invocation = format!("/{cmd}");
+                    if skills_cap.matches_invocation(&raw_invocation) {
                         self.sync_skills();
-                        return match result {
-                            Ok(expanded) => SlashDispatch::SendSkill {
-                                display: format!("/{cmd}"),
-                                expanded,
-                            },
-                            Err(err) => {
-                                self.history.notice(NoticeLevel::Error, err);
-                                SlashDispatch::Handled
-                            }
-                        };
+                        return SlashDispatch::PassThrough;
                     }
                 }
 

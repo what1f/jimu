@@ -7,18 +7,22 @@ use crate::session::HostConnections;
 use crate::{
     config::save_preference,
     hooks::{HookPermissionOverride, HookPermissionOverrides, HookRuntime},
-    providers::model_key,
+    providers::{clamp_thinking_level_for_model, model_key},
     session::{
-        BuiltWorkspaceTools, HostConfig, apply_session_model_on_open, canonical_jsonl_path,
-        paths_same_dir, resolve_existing_session_cwd,
+        BuiltWorkspaceTools, HostConfig, SessionOpenOverrides, apply_session_model_on_open,
+        canonical_jsonl_path, paths_same_dir, reload_session_extensions,
+        resolve_existing_session_cwd, resolve_model_metadata, scan_session_records,
+    },
+    tools::{
+        PermissionMode, ToolPermissionClass, classify_tool_permission, tool_requires_approval,
     },
     tui::status_line::{ModelTokenUsage, StatusLineRunner, StatusLineSnapshot},
 };
-use jimu_agent::{AgentMessage, AgentMiddleware, BeforeToolCallCtx, BeforeToolCallResult};
-use jimu_ai::{BoxFuture, CancelToken, ContentPart, Message};
+use jimu_agent::{AgentMiddleware, BeforeToolCallCtx, BeforeToolCallResult};
+use jimu_ai::{BoxFuture, CancelToken};
+use jimu_kit::KitSession;
 #[cfg(not(target_os = "ios"))]
 use jimu_kit::SkillWatcher;
-use jimu_kit::{CALL_TOOL_NAME, CODEMODE_EXEC_TOOL_NAME, KitSession};
 use jimu_session::{JsonlSessionStore, SessionEntryPayload, SessionStore};
 #[cfg(not(target_os = "ios"))]
 use jimu_tools::{MonitorManager, ProcessSessionManager};
@@ -42,7 +46,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, Mutex, RwLock},
-    time::{Instant, UNIX_EPOCH},
+    time::Instant,
 };
 use themes::discover_custom_themes;
 use uuid::Uuid;
@@ -89,44 +93,6 @@ fn jimu_welcome_logo() -> WelcomeBrandLogo {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PermissionMode {
-    Default,
-    AcceptEdits,
-    BypassPermissions,
-}
-
-impl PermissionMode {
-    const ALL: [Self; 3] = [Self::Default, Self::AcceptEdits, Self::BypassPermissions];
-
-    fn parse(raw: &str) -> Result<Self, String> {
-        match raw.trim() {
-            "default" => Ok(Self::Default),
-            "acceptEdits" => Ok(Self::AcceptEdits),
-            "bypassPermissions" => Ok(Self::BypassPermissions),
-            other => Err(format!(
-                "unsupported permission mode `{other}` (expected default, acceptEdits, or bypassPermissions)"
-            )),
-        }
-    }
-
-    const fn label(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::AcceptEdits => "acceptEdits",
-            Self::BypassPermissions => "bypassPermissions",
-        }
-    }
-
-    const fn description(self) -> &'static str {
-        match self {
-            Self::Default => "Ask before edits and commands",
-            Self::AcceptEdits => "Auto-approve file edits",
-            Self::BypassPermissions => "Auto-approve all tools",
-        }
-    }
-}
-
 impl McpCap for TuiSessionManager {
     fn list_mcp_servers(&self) -> Vec<McpServerSummary> {
         self.connections()
@@ -152,7 +118,7 @@ impl PermissionModeCap for SharedPermissionMode {
         self.mode
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .label()
+            .as_str()
             .to_owned()
     }
 
@@ -160,7 +126,7 @@ impl PermissionModeCap for SharedPermissionMode {
         PermissionMode::ALL
             .iter()
             .map(|m| PermissionModeOption {
-                id: m.label().to_owned(),
+                id: m.as_str().to_owned(),
                 description: m.description().to_owned(),
             })
             .collect()
@@ -173,7 +139,7 @@ impl PermissionModeCap for SharedPermissionMode {
             &self.jimu_home,
             None,
             "permission_mode",
-            parsed.label().to_owned(),
+            parsed.as_str().to_owned(),
         );
         Ok(())
     }
@@ -198,7 +164,14 @@ impl DynamicPermissionMiddleware {
                 Some(HookPermissionOverride::Ask) => true,
                 None => {
                     let current = *mode.lock().unwrap_or_else(|e| e.into_inner());
-                    is_approval_required(current, ctx.tool_call.name.as_str(), &enabled_builtins)
+                    let name = ctx.tool_call.name.as_str();
+                    if matches!(classify_tool_permission(name), ToolPermissionClass::Gateway) {
+                        false
+                    } else if enabled_builtins.contains(name) {
+                        tool_requires_approval(name, current)
+                    } else {
+                        !matches!(current, PermissionMode::BypassPermissions)
+                    }
                 }
             }
         });
@@ -275,18 +248,7 @@ impl DynamicChromeSlots {
             .map(|p| p.to_string_lossy().into_owned())
             .unwrap_or_default();
         let (context_window_size, used_percentage) = match state.context {
-            Some(ctx) => {
-                let cap = u64::from(ctx.context_window);
-                let used = ctx.tokens.unwrap_or(ctx.estimated_tokens);
-                let pct = ctx.percent.unwrap_or_else(|| {
-                    if cap > 0 {
-                        (used as f64 / cap as f64) * 100.0
-                    } else {
-                        0.0
-                    }
-                });
-                (cap, pct)
-            }
+            Some(ctx) => (u64::from(ctx.context_window), ctx.used_percent()),
             None => (u64::from(model.context_window), 0.0),
         };
         let has_last = usage_summary.last_input_tokens > 0
@@ -448,40 +410,15 @@ impl SlashCommand for ReloadCommand {
                 return;
             }
 
-            let old_names: Vec<String> = self
-                .command_tool_names
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clone();
-            let old_name_set: HashSet<&str> = old_names.iter().map(String::as_str).collect();
-
-            let mut existing_names: HashSet<String> = session
-                .resident_tool_definitions()
-                .into_iter()
-                .map(|def| def.name)
-                .collect();
-            for def in session.deferred_tools() {
-                if !old_name_set.contains(def.name.as_str()) {
-                    existing_names.insert(def.name);
-                }
-            }
-
             let mut host = self.sessions.connections().host.clone();
-            let reload_cwd = self.cwd.clone();
             let reload_result = tokio::task::spawn_blocking(move || {
                 host.resolve();
-                let tools = host.build_command_tools(&reload_cwd, &existing_names)?;
-                Ok::<_, String>((tools, host))
+                host
             })
             .await;
 
-            let (new_tools, host) = match reload_result {
-                Ok(Ok(pair)) => pair,
-                Ok(Err(err)) => {
-                    ctx.controller.push_notice(NoticeLevel::Error, err);
-                    ctx.controller.invalidate_history_layout();
-                    return;
-                }
+            let host = match reload_result {
+                Ok(host) => host,
                 Err(err) => {
                     ctx.controller.push_notice(
                         NoticeLevel::Error,
@@ -497,51 +434,33 @@ impl SlashCommand for ReloadCommand {
                     .push_notice(NoticeLevel::Warning, warning.clone());
             }
 
-            let has_gateway = session
-                .resident_tool_definitions()
-                .into_iter()
-                .any(|def| def.name == CALL_TOOL_NAME || def.name == CODEMODE_EXEC_TOOL_NAME);
-
-            let old_refs: Vec<&str> = old_names.iter().map(String::as_str).collect();
-            if !old_refs.is_empty()
-                && let Err(err) = session.remove_tools(&old_refs)
-            {
-                ctx.controller.push_notice(
-                    NoticeLevel::Error,
-                    format!("Failed to detach old command tools: {err}"),
-                );
-                return;
-            }
-
-            let next_names = if new_tools.is_empty() {
-                Vec::new()
-            } else if has_gateway {
-                let names: Vec<String> = new_tools.iter().map(|t| t.definition().name).collect();
-                if let Err(err) = session.upsert_tools(new_tools) {
-                    ctx.controller.push_notice(
-                        NoticeLevel::Error,
-                        format!("Failed to attach reloaded command tools: {err}"),
-                    );
-                    return;
-                }
-                names
-            } else {
-                ctx.controller.push_notice(
-                    NoticeLevel::Info,
-                    "New command tools will activate on /new (current session has no tool gateway)",
-                );
-                Vec::new()
-            };
-
-            let tool_count = next_names.len();
-            *self
+            let mut tracked = self
                 .command_tool_names
                 .lock()
-                .unwrap_or_else(|e| e.into_inner()) = next_names;
+                .unwrap_or_else(|e| e.into_inner());
+            let reloaded = match reload_session_extensions(
+                &session,
+                &host,
+                &self.cwd,
+                &mut tracked,
+                Some(&self.hook_runtime),
+                None,
+            ) {
+                Ok(reloaded) => reloaded,
+                Err(err) => {
+                    ctx.controller.push_notice(NoticeLevel::Error, err);
+                    ctx.controller.invalidate_history_layout();
+                    return;
+                }
+            };
+            drop(tracked);
 
-            self.hook_runtime
-                .replace_config(host.hooks.clone(), host.env.clone());
-            let hook_count = self.hook_runtime.handler_count();
+            for warning in &reloaded.warnings {
+                ctx.controller
+                    .push_notice(NoticeLevel::Info, warning.clone());
+            }
+            let tool_count = reloaded.command_tool_names.len();
+            let hook_count = reloaded.hook_count;
 
             *self
                 .status_line_runner
@@ -658,6 +577,7 @@ impl SessionTemplate {
         connections: &HostConnections,
         store: Option<Arc<dyn SessionStore>>,
         restore_model: bool,
+        overrides: &SessionOpenOverrides,
     ) -> Result<BuiltTuiSession, String> {
         let host = &connections.host;
         let cwd = &host.cwd;
@@ -690,6 +610,7 @@ impl SessionTemplate {
             crate::session::SessionResources {
                 cwd,
                 transport: &connections.transport,
+                provider_store: Some(Arc::clone(&connections.provider_store)),
                 additional_directories: &[],
                 web_fetch: None,
                 wrap_tool: None,
@@ -697,29 +618,16 @@ impl SessionTemplate {
                 has_mcp: !connections.mcp_hub.is_empty(),
             },
         )?;
-        let session = Arc::new(opened.session);
+        let session = opened.session;
         let built_tools = opened.built_tools;
         let attached_command_tools = opened.command_tool_names;
-        {
-            let weak = Arc::downgrade(&session);
-            self.hook_runtime.bind_session(
-                session.session_id(),
-                Arc::new(move |reason| {
-                    if let Some(s) = weak.upgrade() {
-                        s.follow_up_meta(format!("stop_hook_{}", Uuid::now_v7()), reason);
-                    }
-                }),
-            );
-        }
 
         if let Err(err) = apply_session_model_on_open(
             &session,
             &connections.provider_store,
             &requested_model,
             restore_model && host.explicit_model.is_none() && host.provider.is_none(),
-            host.api.clone(),
-            host.base_url.clone(),
-            host.context_window,
+            overrides,
         ) {
             built_tools.shutdown().await;
             return Err(err);
@@ -791,9 +699,14 @@ impl TuiSessionManager {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        let overrides = SessionOpenOverrides::default();
         if let Some(host) = pending {
             let (connections, warnings) = HostConnections::open(host, CancelToken::new()).await?;
-            match self.template.build(&connections, store, restore).await {
+            match self
+                .template
+                .build(&connections, store, restore, &overrides)
+                .await
+            {
                 Ok(mut built) => {
                     built.warnings.extend(warnings);
                     Ok((built, Arc::new(connections)))
@@ -805,7 +718,10 @@ impl TuiSessionManager {
             }
         } else {
             let connections = self.connections();
-            let built = self.template.build(&connections, store, restore).await?;
+            let built = self
+                .template
+                .build(&connections, store, restore, &overrides)
+                .await?;
             Ok((built, connections))
         }
     }
@@ -1048,107 +964,21 @@ impl JimuSessionController for TuiSessionManager {
 }
 
 fn scan_sessions(dir: &Path, current_id: &str, cwd: &Path) -> Vec<SessionOption> {
-    let Ok(entries) = fs::read_dir(dir) else {
-        return Vec::new();
-    };
-    let mut rows: Vec<(u64, SessionOption)> = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        let Some(id) = name.strip_suffix(".jsonl") else {
-            continue;
-        };
-        let store = JsonlSessionStore::new(&path);
-        let Ok((header, items)) = store.load() else {
-            continue;
-        };
-        if let Some(header_cwd) = header.as_ref().and_then(|h| h.cwd.as_deref())
-            && !paths_same_dir(Path::new(header_cwd), cwd)
-        {
-            continue;
-        }
-        let message_count = items
-            .iter()
-            .filter(|item| matches!(item.payload, SessionEntryPayload::Message { .. }))
-            .count();
-        if message_count == 0 && id != current_id {
-            continue;
-        }
-        let meta_title = read_meta_title(&dir.join(format!("{id}.meta.json")));
-        let first_user = items.iter().find_map(|item| match &item.payload {
-            SessionEntryPayload::Message {
-                message: AgentMessage::Llm(Message::User(user)),
-            } if !user.is_meta => {
-                let text = user
-                    .content
-                    .iter()
-                    .filter_map(|p| match p {
-                        ContentPart::Text(t) if !t.text.trim().is_empty() => Some(t.text.as_str()),
-                        ContentPart::Image(_) => Some("[image]"),
-                        _ => None,
-                    })
-                    .collect::<Vec<_>>()
-                    .join(" ");
-                let collapsed = collapse_preview(&text, 64);
-                (!collapsed.is_empty()).then_some(collapsed)
-            }
-            _ => None,
-        });
-        let title = meta_title
-            .or(first_user)
-            .unwrap_or_else(|| id.chars().take(12).collect());
-        let last_ts = items
-            .iter()
-            .map(|item| item.timestamp)
-            .max()
-            .or_else(|| header.map(|h| h.created_at))
-            .unwrap_or(0);
-        let sort_ms = if last_ts > 0 {
-            last_ts
-        } else {
-            fs::metadata(&path)
-                .ok()
-                .and_then(|m| m.modified().ok())
-                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-                .map(|d| d.as_millis() as u64)
-                .unwrap_or(0)
-        };
-        rows.push((
-            sort_ms,
+    scan_session_records(dir, Some(cwd), false)
+        .into_iter()
+        .filter(|rec| rec.message_count > 0 || rec.id == current_id)
+        .map(|rec| {
+            let title = rec
+                .title
+                .unwrap_or_else(|| rec.id.chars().take(12).collect());
             SessionOption {
-                id: id.to_owned(),
+                id: rec.id,
                 title,
-                updated_at: format_session_time(sort_ms),
-                message_count: Some(message_count),
-            },
-        ));
-    }
-    rows.sort_by_key(|row| std::cmp::Reverse(row.0));
-    rows.into_iter().map(|(_, opt)| opt).collect()
-}
-
-fn read_meta_title(path: &Path) -> Option<String> {
-    let raw = fs::read_to_string(path).ok()?;
-    let val: serde_json::Value = serde_json::from_str(&raw).ok()?;
-    val.get("title")
-        .and_then(|v| v.as_str())
-        .map(|s| collapse_preview(s, 64))
-        .filter(|s| !s.is_empty())
-}
-
-fn collapse_preview(raw: &str, max_chars: usize) -> String {
-    let collapsed: String = raw.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut out = String::new();
-    for (i, ch) in collapsed.chars().enumerate() {
-        if i >= max_chars {
-            out.push('…');
-            break;
-        }
-        out.push(ch);
-    }
-    out
+                updated_at: format_session_time(rec.updated_at),
+                message_count: Some(rec.message_count),
+            }
+        })
+        .collect()
 }
 
 fn format_session_time(ms: u64) -> Option<String> {
@@ -1161,39 +991,6 @@ fn format_session_time(ms: u64) -> Option<String> {
             .format("%m-%d %H:%M")
             .to_string(),
     )
-}
-
-fn is_read_only_builtin(name: &str) -> bool {
-    matches!(name, "read" | "find" | "grep" | "sleep")
-}
-
-fn is_delegating_gateway_tool(name: &str) -> bool {
-    // Delegated inner tools (MCP, extension, or workspace tools) pass through middleware individually.
-    matches!(name, "call_tool" | "exec")
-}
-
-fn is_edit_builtin(name: &str) -> bool {
-    matches!(name, "write" | "edit" | "apply_patch")
-}
-
-fn is_approval_required(
-    mode: PermissionMode,
-    tool_name: &str,
-    enabled_builtins: &HashSet<String>,
-) -> bool {
-    if tool_name == "tool_search" || is_delegating_gateway_tool(tool_name) {
-        return false;
-    }
-    if enabled_builtins.contains(tool_name) && is_read_only_builtin(tool_name) {
-        return false;
-    }
-    match mode {
-        PermissionMode::Default => true,
-        PermissionMode::AcceptEdits => {
-            !(enabled_builtins.contains(tool_name) && is_edit_builtin(tool_name))
-        }
-        PermissionMode::BypassPermissions => false,
-    }
 }
 
 fn find_custom_theme_name(
@@ -1362,8 +1159,14 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
             (None, Uuid::now_v7().to_string(), None, false, false)
         };
 
+    let initial_overrides = host.open_overrides();
     let initial_built = match template
-        .build(&connections, initial_store, should_restore)
+        .build(
+            &connections,
+            initial_store,
+            should_restore,
+            &initial_overrides,
+        )
         .await
     {
         Ok(built) => built,
@@ -1404,9 +1207,14 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
 
     let catalog = Arc::clone(&session_manager);
     let resolver = Arc::clone(&session_manager);
+    let branch_resolver = Arc::clone(&session_manager);
+    let shell_env = Arc::clone(&session_manager);
     let levels = Arc::clone(&session_manager);
+    let clamp_sessions = Arc::clone(&session_manager);
+    let clamp_active = Arc::clone(&active_session);
     let model_home = jimu_home.clone();
     let effort_home = jimu_home.clone();
+    let clamp_effort_home = jimu_home.clone();
     let theme_home = jimu_home.clone();
     let harness = JimuHarness::with_interaction_sink(Arc::clone(&session), sink)
         .with_models(selectable_models)
@@ -1419,6 +1227,10 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
                 .provider_store
                 .select_model(key, current_provider)
         }))
+        .with_branch_model_resolver(Arc::new(move |meta| {
+            let store = branch_resolver.connections().provider_store.clone();
+            resolve_model_metadata(Some(meta), &store)
+        }))
         .with_thinking_levels_resolver(Arc::new(move |provider, id| {
             levels
                 .connections()
@@ -1428,6 +1240,16 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
         .with_on_model_change(Arc::new(move |model| {
             let key = model_key(model);
             let _ = save_preference(&model_home, None, "model", key);
+            let store = clamp_sessions.connections().provider_store.clone();
+            let active = clamp_active
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let current_level = active.thinking_level();
+            let clamped = clamp_thinking_level_for_model(&store, model, current_level);
+            if clamped != current_level && active.set_thinking_level(clamped).is_ok() {
+                let _ = save_preference(&clamp_effort_home, None, "thinking", clamped);
+            }
         }))
         .with_on_thinking_change(Arc::new(move |level| {
             let _ = save_preference(&effort_home, None, "thinking", level);
@@ -1438,7 +1260,11 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
         }))
         .with_mcp(session_manager.clone())
         .with_session_controller(Arc::clone(&session_manager) as Arc<dyn JimuSessionController>)
-        .with_shell_cwd(cwd.clone());
+        .with_shell_cwd(cwd.clone())
+        .with_shell_env_provider(Arc::new(move || {
+            let env = &shell_env.connections().host.env;
+            (env.values().collect(), env.removed().cloned().collect())
+        }));
 
     let effective_model = session.model();
     let auth_hint = if effective_model.id.is_empty() {

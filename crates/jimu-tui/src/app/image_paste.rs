@@ -32,7 +32,7 @@ const REENCODE_PARAMS: ReEncodeParams = ReEncodeParams {
 
 /// Build user-visible transcript text that preserves `[Image #1]`..`[Image #N]` placeholders
 /// for attached images without mutating the clean text sent to the model.
-pub(super) fn format_user_display(text: &str, image_count: usize) -> String {
+pub(crate) fn format_user_display(text: &str, image_count: usize) -> String {
     if image_count == 0 {
         return text.to_owned();
     }

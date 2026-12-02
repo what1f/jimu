@@ -8,7 +8,7 @@ use crate::acp::{
 };
 use crate::session::HostConfig;
 use base64::Engine;
-use jimu_ai::{CancelToken, Client, HttpTransport, StreamProvider};
+use jimu_ai::{CancelToken, HttpTransport, StreamProvider};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -73,11 +73,14 @@ impl AcpServer {
         let mode = Mode::parse(&config.initial_mode).ok_or("Unknown session mode.")?;
         let transport =
             crate::session::build_http_transport(config.transport_override.clone(), &config.env);
-        let provider = config
-            .provider_override
-            .clone()
-            .unwrap_or_else(|| Arc::new(Client::new(transport.clone())));
         let auth = Arc::new(Auth::new(&config, parent_auth));
+        let provider = crate::session::build_auth_provider(
+            Arc::clone(auth.store()),
+            Arc::clone(&transport),
+            config.provider_override.clone(),
+            config.provider_override.is_some(),
+            true,
+        );
         let sessions = match shared_sessions {
             Some(shared) => shared,
             None => Arc::new(Sessions::new(

@@ -87,7 +87,9 @@ impl ToolBlockData {
                 ToolCallBlock::WebSearch(tool) => tool.error = error,
                 ToolCallBlock::IntegrationSearch(tool) => tool.error = error,
                 ToolCallBlock::UseTool(tool) => {
-                    tool.output = Some(output.text);
+                    if !output.text.is_empty() {
+                        tool.output = Some(output.text);
+                    }
                     tool.error = error;
                 }
                 ToolCallBlock::MemorySearch(tool) => tool.error = error,

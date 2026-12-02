@@ -102,6 +102,7 @@ fn assistant_stream_from_blocks(
         api: model.api.clone(),
         provider: model.provider.clone(),
         model: model.id.clone(),
+        endpoint: Some(jimu_ai::endpoint_hash(&model.base_url)),
         response_id: None,
         thinking_level: None,
         usage: Usage::default(),
@@ -157,6 +158,7 @@ fn assistant_stream_from_blocks(
         api: model.api.clone(),
         provider: model.provider.clone(),
         model: model.id.clone(),
+        endpoint: Some(jimu_ai::endpoint_hash(&model.base_url)),
         response_id: Some("resp_1".into()),
         thinking_level: None,
         usage,
@@ -1388,6 +1390,7 @@ fn engine_floodgate_caps_oversized_tool_results_while_preserving_codemode_struct
             api: jimu_ai::ApiKind::OpenaiResponses,
             provider: "test".into(),
             model: "m".into(),
+            endpoint: None,
             response_id: None,
             thinking_level: None,
             usage: Usage::default(),
@@ -1535,5 +1538,174 @@ fn hosted_mcp_gets_an_explicit_decision_and_continues_without_local_execution() 
             );
             assert_eq!(provider.requests().len(), 2);
         }
+    });
+}
+
+#[test]
+fn non_streaming_abort_and_pause_before_queued_input_admission() {
+    block_on(async {
+        // 1. Non-streaming `prompt_messages` uses SharedRunDriver so `abort().await` settles a
+        //    parked/unpolled future without leaving the agent stuck in `Busy`.
+        let block_provider = ScriptedProvider::new(vec![Box::new(|model, _ctx, opts| {
+            let model = model.clone();
+            let cancel = opts.cancel.clone();
+            Box::pin(futures_util::stream::unfold(
+                (Some(model), cancel, false),
+                |(mut m, cancel, done)| async move {
+                    if done {
+                        return None;
+                    }
+                    if let Some(model) = m.take() {
+                        cancel.cancelled().await;
+                        let msg = AssistantMessage {
+                            content: Vec::new(),
+                            api: model.api.clone(),
+                            provider: model.provider.clone(),
+                            model: model.id.clone(),
+                            endpoint: Some(jimu_ai::endpoint_hash(&model.base_url)),
+                            response_id: None,
+                            thinking_level: None,
+                            usage: Usage::default(),
+                            stop_reason: StopReason::Aborted,
+                            error_message: Some("aborted".into()),
+                            diagnostics: Vec::new(),
+                            timestamp: 1,
+                            duration_ms: None,
+                        };
+                        return Some((
+                            AssistantMessageEvent::Error {
+                                reason: StopReason::Aborted,
+                                error: msg,
+                            },
+                            (None, cancel, true),
+                        ));
+                    }
+                    None
+                },
+            ))
+        })]);
+
+        let agent = Agent::new(block_provider, AgentConfig::new(test_model("m")));
+        let mut parked_fut = Box::pin(agent.prompt("parked-non-streaming"));
+        let waker = futures_util::task::noop_waker();
+        let mut cx = std::task::Context::from_waker(&waker);
+        assert!(parked_fut.as_mut().poll(&mut cx).is_pending());
+        assert!(agent.is_running());
+
+        // Without polling `parked_fut` again, `abort().await` drives cancellation via SharedRunDriver.
+        agent.abort().await;
+        assert!(!agent.is_running());
+        let msgs = parked_fut.await.expect("settled non-streaming prompt");
+        assert!(msgs.iter().any(|m| matches!(
+            m,
+            AgentMessage::Llm(Message::Assistant(a)) if a.stop_reason == StopReason::Aborted
+        )));
+
+        // 2. `pause_before_queued_input(true)` pauses cleanly with PauseReason::Steering / FollowUp
+        //    so host admission can drain, prepare, and resume with `steered = true`.
+        let provider = ScriptedProvider::new(vec![
+            Box::new(|model, _ctx, _opts| {
+                assistant_stream_from_blocks(
+                    model,
+                    vec![AssistantBlock::ToolCall(make_tool_call(
+                        "c1",
+                        "step_tool",
+                        json!({}),
+                        None,
+                    ))],
+                    StopReason::ToolUse,
+                    Usage::default(),
+                    None,
+                )
+            }),
+            Box::new(|model, _ctx, _opts| {
+                assistant_stream_from_blocks(
+                    model,
+                    vec![AssistantBlock::Text(TextContent::plain("steered reply"))],
+                    StopReason::Stop,
+                    Usage::default(),
+                    None,
+                )
+            }),
+        ]);
+
+        let agent_ref: Arc<std::sync::Mutex<Option<Arc<Agent>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let agent_for_tool = Arc::clone(&agent_ref);
+        let step_tool = Arc::new(ClosureTool::new(
+            ToolDefinition {
+                name: "step_tool".into(),
+                description: "Enqueues steering and follow-up during tool execution".into(),
+                parameters: json!({ "type": "object", "properties": {} }),
+            },
+            move |_call_id, _args, _cancel, _progress| {
+                let agent_for_tool = Arc::clone(&agent_for_tool);
+                Box::pin(async move {
+                    if let Some(a) = agent_for_tool.lock().unwrap().as_ref() {
+                        a.steer("s1", "redirect now");
+                        a.follow_up_meta("f1", "hidden follow-up");
+                    }
+                    Ok(jimu_agent::AgentToolResult::text("tool ok"))
+                })
+            },
+        ));
+
+        let agent = Arc::new(Agent::new(
+            provider,
+            AgentConfig::new(test_model("m"))
+                .with_tool(step_tool)
+                .with_pause_before_queued_input(true),
+        ));
+        *agent_ref.lock().unwrap() = Some(Arc::clone(&agent));
+
+        // First segment runs tool call, sees steering queued, and pauses with PauseReason::Steering.
+        let _ = agent
+            .prompt_stream("start")
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(agent.last_run_paused());
+        assert_eq!(
+            agent.last_pause_reason(),
+            Some(jimu_agent::PauseReason::Steering)
+        );
+        assert!(agent.has_queued_steering());
+        assert!(agent.has_queued_follow_up());
+
+        // Host drains next steering batch, marks it steered, and resumes via prompt_messages_stream.
+        let steers = agent.drain_next_steering();
+        assert_eq!(steers.len(), 1);
+        let steer_msg = steers
+            .into_iter()
+            .next()
+            .unwrap()
+            .into_steered_agent_message();
+        assert!(matches!(
+            &steer_msg,
+            AgentMessage::Llm(Message::User(u)) if u.steered && !u.is_meta
+        ));
+
+        let events = agent
+            .prompt_messages_stream(vec![steer_msg])
+            .unwrap()
+            .collect::<Vec<_>>()
+            .await;
+        assert!(events.iter().any(|ev| matches!(
+            ev,
+            AgentEvent::Steered { id, text } if id == "s1" && text == "redirect now"
+        )));
+        // After answering the steered prompt, the loop pauses for the queued follow-up.
+        assert_eq!(
+            agent.last_pause_reason(),
+            Some(jimu_agent::PauseReason::FollowUp)
+        );
+
+        // `clear_all_queues()` returns the remaining items with accurate `kind` and `is_meta`.
+        let cleared = agent.clear_all_queues();
+        assert_eq!(cleared.len(), 1);
+        assert_eq!(cleared[0].id, "f1");
+        assert_eq!(cleared[0].kind, jimu_agent::QueuedInputKind::FollowUp);
+        assert!(cleared[0].is_meta);
+        assert!(!agent.has_queued_messages());
     });
 }

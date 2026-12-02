@@ -83,6 +83,53 @@ impl fmt::Display for LineRange {
     }
 }
 
+/// Canonical tool category shared by [`ToolCallBlock::from_name`] and structured
+/// transcript tool construction so live streaming and history replay always classify
+/// every tool into the same card and auto-folding group.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolCategory {
+    Execute,
+    WriteStdin,
+    Read,
+    Edit,
+    Write,
+    ApplyPatch,
+    ListDir,
+    Search,
+    WebFetch,
+    WebSearch,
+    IntegrationSearch,
+    UseTool,
+    Skill,
+    Other,
+}
+
+impl ToolCategory {
+    pub fn classify(name: &str) -> Self {
+        match name.to_ascii_lowercase().as_str() {
+            "run_terminal_command"
+            | "run_terminal_cmd"
+            | "exec_command"
+            | "bash"
+            | "shell"
+            | "execute" => Self::Execute,
+            "write_stdin" => Self::WriteStdin,
+            "read_file" | "read" => Self::Read,
+            "search_replace" | "edit" | "strreplace" => Self::Edit,
+            "write" => Self::Write,
+            "apply_patch" => Self::ApplyPatch,
+            "list_dir" | "ls" => Self::ListDir,
+            "grep" | "search" | "find" | "glob" => Self::Search,
+            "web_fetch" | "fetch" => Self::WebFetch,
+            "web_search" => Self::WebSearch,
+            "search_tool" | "tool_search" => Self::IntegrationSearch,
+            "use_tool" | "call_tool" => Self::UseTool,
+            "skill" => Self::Skill,
+            _ => Self::Other,
+        }
+    }
+}
+
 /// Names what a verb-groupable (non-destructive) run member touched. A folded run of consecutive rows renders as
 /// "Read 3 files" or "Searched 4 patterns". Most kinds classify tool blocks via [`ToolCallBlock::verb_group_kind`].
 /// `Subagent` classifies subagent lifecycle render blocks, which are not tool calls.
@@ -512,33 +559,29 @@ impl ToolCallBlock {
 
     /// Create from tool name string (for parsing ACP tool calls).
     pub fn from_name(name: &str, summary: impl Into<String>) -> Self {
-        let mut block = match name.to_lowercase().as_str() {
-            "run_terminal_command"
-            | "run_terminal_cmd"
-            | "exec_command"
-            | "write_stdin"
-            | "bash"
-            | "shell"
-            | "execute" => ToolCallBlock::Execute(ExecuteToolCallBlock::new(summary)),
-            "read_file" | "read" => ToolCallBlock::Read(ReadToolCallBlock::new(summary)),
-            "search_replace" | "edit" | "apply_patch" | "strreplace" => {
+        let mut block = match ToolCategory::classify(name) {
+            ToolCategory::Execute | ToolCategory::WriteStdin => {
+                ToolCallBlock::Execute(ExecuteToolCallBlock::new(summary))
+            }
+            ToolCategory::Read => ToolCallBlock::Read(ReadToolCallBlock::new(summary)),
+            ToolCategory::Edit | ToolCategory::ApplyPatch => {
                 ToolCallBlock::Edit(EditToolCallBlock::new(summary, Vec::new()))
             }
-            "write" => ToolCallBlock::Edit(
+            ToolCategory::Write => ToolCallBlock::Edit(
                 EditToolCallBlock::new(summary, Vec::new()).with_prefix("Creating "),
             ),
-            "list_dir" | "ls" => ToolCallBlock::ListDir(ListDirToolCallBlock::new(summary)),
-            "grep" | "search" | "find" | "glob" => {
-                ToolCallBlock::Search(SearchToolCallBlock::new(summary.into()))
+            ToolCategory::ListDir => ToolCallBlock::ListDir(ListDirToolCallBlock::new(summary)),
+            ToolCategory::Search => ToolCallBlock::Search(SearchToolCallBlock::new(summary.into())),
+            ToolCategory::WebFetch => ToolCallBlock::WebFetch(WebFetchToolCallBlock::new(summary)),
+            ToolCategory::WebSearch => {
+                ToolCallBlock::WebSearch(WebSearchToolCallBlock::new(summary))
             }
-            "web_fetch" | "fetch" => ToolCallBlock::WebFetch(WebFetchToolCallBlock::new(summary)),
-            "web_search" => ToolCallBlock::WebSearch(WebSearchToolCallBlock::new(summary)),
-            "search_tool" | "tool_search" => {
+            ToolCategory::IntegrationSearch => {
                 ToolCallBlock::IntegrationSearch(IntegrationSearchToolCallBlock::new(summary))
             }
-            "use_tool" | "call_tool" => ToolCallBlock::UseTool(UseToolCallBlock::new(summary)),
-            "skill" => ToolCallBlock::Skill(OtherToolCallBlock::new("Skill", summary)),
-            _ => ToolCallBlock::Other(OtherToolCallBlock::new(name, summary)),
+            ToolCategory::UseTool => ToolCallBlock::UseTool(UseToolCallBlock::new(summary)),
+            ToolCategory::Skill => ToolCallBlock::Skill(OtherToolCallBlock::new("Skill", summary)),
+            ToolCategory::Other => ToolCallBlock::Other(OtherToolCallBlock::new(name, summary)),
         };
         block.set_tool_name(name);
         block

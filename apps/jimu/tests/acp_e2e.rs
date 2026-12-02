@@ -1625,3 +1625,137 @@ async fn codex_catalog_merges_overrides_and_isolates_accounts() {
         providers.to_string()
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_pre_tool_use_permission_override_and_unified_tool_classification() {
+    use jimu::tools::{
+        PermissionMode, ToolPermissionClass, classify_tool_permission, tool_requires_approval,
+    };
+
+    // Unified tool classification invariants across modes.
+    assert_eq!(
+        classify_tool_permission("sleep"),
+        ToolPermissionClass::ReadOnly
+    );
+    assert_eq!(
+        classify_tool_permission("web_fetch"),
+        ToolPermissionClass::ReadOnly
+    );
+    assert_eq!(classify_tool_permission("write"), ToolPermissionClass::Edit);
+    assert_eq!(
+        classify_tool_permission("exec_command"),
+        ToolPermissionClass::Execute
+    );
+    assert_eq!(
+        classify_tool_permission("call_tool"),
+        ToolPermissionClass::Gateway
+    );
+    assert!(!tool_requires_approval("sleep", PermissionMode::Default));
+    assert!(!tool_requires_approval(
+        "web_fetch",
+        PermissionMode::Default
+    ));
+    assert!(tool_requires_approval("write", PermissionMode::Default));
+    assert!(!tool_requires_approval(
+        "write",
+        PermissionMode::AcceptEdits
+    ));
+    assert!(tool_requires_approval(
+        "exec_command",
+        PermissionMode::AcceptEdits
+    ));
+    assert!(!tool_requires_approval(
+        "exec_command",
+        PermissionMode::BypassPermissions
+    ));
+
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
+    let note = cwd.join("note.txt");
+    std::fs::write(&note, "ACP_HOOK_READ_OK\n").unwrap();
+
+    // PreToolUse hook: allow `exec_command` without prompt; force `ask` on `read`.
+    let hook_cmd = concat!(
+        "python3 -c 'import json,sys; d=json.load(sys.stdin); ",
+        "n=d.get(\"tool_name\"); ",
+        "dec=\"allow\" if n==\"exec_command\" else (\"ask\" if n==\"read\" else None); ",
+        "dec and print(json.dumps({\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":dec}}))'"
+    );
+    std::fs::write(
+        home.path().join("settings.json"),
+        json!({
+            "hooks": {
+                "PreToolUse": [{
+                    "matcher": "*",
+                    "hooks": [{ "type": "command", "command": hook_cmd }]
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+
+    let model = ModelFixture::start(vec![
+        tool(
+            "sleep-1",
+            "sleep",
+            json!({"duration_ms": 1, "reason": "brief"}),
+        ),
+        tool(
+            "exec-1",
+            "exec_command",
+            json!({"cmd": "echo HOOK_ALLOW_OK"}),
+        ),
+        tool("read-1", "read", json!({"path": "note.txt"})),
+        text("All three tools finished."),
+    ])
+    .await;
+
+    let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+    Client
+        .v1()
+        .on_receive_request(
+            {
+                let asked = asked.clone();
+                async move |req: RequestPermissionRequest, reply, _| {
+                    asked
+                        .lock()
+                        .unwrap()
+                        .push(req.tool_call.tool_call_id.0.as_ref().to_owned());
+                    reply.respond(approved())
+                }
+            },
+            agent_client_protocol::on_receive_request!(),
+        )
+        .connect_with(
+            model.agent(home.path(), true),
+            async |cx: ConnectionTo<Agent>| {
+                let _ = cx
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let created = cx
+                    .send_request(NewSessionRequest::new(cwd.clone()))
+                    .block_task()
+                    .await?;
+                let reply = ask(&cx, &created.session_id, "Run sleep, exec, and read").await?;
+                assert_eq!(reply.stop_reason, StopReason::EndTurn);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+    // Only `read-1` asked for permission: `sleep-1` is ReadOnly and `exec-1` was allowed by PreToolUse.
+    assert_eq!(*asked.lock().unwrap(), vec!["read-1"]);
+    let reqs = model.finish().await;
+    assert_eq!(reqs.len(), 4);
+    assert!(reqs[2].to_string().contains("HOOK_ALLOW_OK"), "{}", reqs[2]);
+    assert!(
+        reqs[3].to_string().contains("ACP_HOOK_READ_OK"),
+        "{}",
+        reqs[3]
+    );
+}

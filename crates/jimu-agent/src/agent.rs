@@ -1,7 +1,7 @@
 use crate::context::{ConvertToLlmFn, now_ms};
 use crate::error::AgentError;
 use crate::loop_runner::{
-    AgentLoopConfig, ApiKeyResolver, QueueSource, QueuedInput, agent_loop_with_queues,
+    AgentLoopConfig, ApiKeyResolver, PauseReason, QueueSource, QueuedInput, agent_loop_with_queues,
     validate_continuable,
 };
 use crate::{AgentEvent, AgentMessage, AgentMiddleware, AgentTool, QueueMode, ToolExecutionMode};
@@ -74,6 +74,10 @@ pub struct AgentConfig {
     /// rolled back from `Agent` history and `AgentEvent::AgentEnd { user_message_kept: false }`
     /// is emitted. Defaults to `false`.
     pub rollback_first_turn_on_failure: bool,
+    /// When `true`, the loop pauses with [`PauseReason::Steering`] / [`PauseReason::FollowUp`]
+    /// instead of draining queued inputs inline, letting a host (e.g. `KitSession`) run its
+    /// unified turn-admission pipeline before resuming. Defaults to `false`.
+    pub pause_before_queued_input: bool,
 }
 
 impl AgentConfig {
@@ -100,6 +104,7 @@ impl AgentConfig {
             initial_messages: Vec::new(),
             max_tool_result_bytes: Some(crate::DEFAULT_MAX_TOOL_RESULT_BYTES),
             rollback_first_turn_on_failure: false,
+            pause_before_queued_input: false,
         }
     }
 
@@ -157,6 +162,11 @@ impl AgentConfig {
         self.max_tool_result_bytes = max_bytes;
         self
     }
+
+    pub fn with_pause_before_queued_input(mut self, pause: bool) -> Self {
+        self.pause_before_queued_input = pause;
+        self
+    }
 }
 
 struct PendingQueue {
@@ -181,6 +191,18 @@ impl PendingQueue {
             QueueMode::All => self.items.drain(..).collect(),
             QueueMode::OneAtATime => self.items.pop_front().into_iter().collect(),
         }
+    }
+
+    fn clear_summaries(&mut self, kind: QueuedInputKind) -> Vec<QueuedInputSummary> {
+        self.items
+            .drain(..)
+            .map(|item| QueuedInputSummary {
+                id: item.id,
+                kind,
+                text: item.text,
+                is_meta: item.is_meta,
+            })
+            .collect()
     }
 
     fn clear(&mut self) {
@@ -219,15 +241,15 @@ impl QueueSource for SharedQueues {
             .clear();
     }
 
-    fn has_pending(&self) -> bool {
-        let has_steer = !self
+    fn has_steering(&self) -> bool {
+        !self
             .steering
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
-        if has_steer {
-            return true;
-        }
+            .is_empty()
+    }
+
+    fn has_follow_up(&self) -> bool {
         !self
             .follow_up
             .lock()
@@ -276,7 +298,7 @@ struct ActiveRun {
     run_id: u64,
     cancel: CancelToken,
     idle_waiters: Vec<oneshot::Sender<()>>,
-    shared_driver: Option<Arc<SharedRunDriver>>,
+    shared_driver: Arc<SharedRunDriver>,
 }
 
 struct AgentInner {
@@ -300,12 +322,13 @@ struct AgentInner {
     sampling_params: Map<String, Value>,
     max_tool_result_bytes: Option<usize>,
     rollback_first_turn_on_failure: bool,
+    pause_before_queued_input: bool,
 
     messages: Vec<AgentMessage>,
     streaming_message: Option<AgentMessage>,
     pending_tool_calls: Vec<String>,
     error_message: Option<String>,
-    last_run_paused: bool,
+    last_pause_reason: Option<PauseReason>,
     paused_explicit_continuation: bool,
     active_run: Option<ActiveRun>,
     listeners: Vec<(SubscriptionId, EventListener)>,
@@ -332,6 +355,7 @@ impl AgentInner {
             sampling_params: self.sampling_params.clone(),
             max_tool_result_bytes: self.max_tool_result_bytes,
             rollback_first_turn_on_failure: self.rollback_first_turn_on_failure,
+            pause_before_queued_input: self.pause_before_queued_input,
             system_prompt_updated: self.system_prompt_updated,
             tools_updated: self.tools_updated,
         }
@@ -379,7 +403,7 @@ impl RunGuard {
         state_lock: &Mutex<RunGuardState>,
         final_messages: &[AgentMessage],
         rolled_back: bool,
-        paused: bool,
+        pause_reason: Option<PauseReason>,
         paused_explicit_continuation: bool,
     ) {
         let waiters = {
@@ -387,7 +411,7 @@ impl RunGuard {
             if rolled_back {
                 inner.messages = final_messages.to_vec();
             }
-            inner.last_run_paused = paused;
+            inner.last_pause_reason = pause_reason;
             inner.paused_explicit_continuation = paused_explicit_continuation;
             if inner
                 .active_run
@@ -533,6 +557,60 @@ impl Drop for AgentEventStream<'_> {
     }
 }
 
+struct SharedRunFuture<T> {
+    driver: Arc<SharedRunDriver>,
+    result: Arc<Mutex<Option<T>>>,
+}
+
+impl<T: Default> Future for SharedRunFuture<T> {
+    type Output = T;
+
+    fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+        let this = self.get_mut();
+        if !this.driver.completed.load(Ordering::Acquire) {
+            this.driver.stream_waker.register(cx.waker());
+            if let Some(mut guard) = this.driver.future.try_lock() {
+                if let Some(fut) = guard.as_mut() {
+                    match fut.as_mut().poll(cx) {
+                        Poll::Ready(()) => {
+                            *guard = None;
+                            this.driver.completed.store(true, Ordering::Release);
+                        }
+                        Poll::Pending => return Poll::Pending,
+                    }
+                } else {
+                    this.driver.completed.store(true, Ordering::Release);
+                }
+            } else if !this.driver.completed.load(Ordering::Acquire) {
+                return Poll::Pending;
+            }
+        }
+        let val = this
+            .result
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+            .unwrap_or_default();
+        Poll::Ready(val)
+    }
+}
+
+impl<T> Drop for SharedRunFuture<T> {
+    fn drop(&mut self) {
+        if self.driver.completed.load(Ordering::Acquire) {
+            return;
+        }
+        if let Some(mut guard) = self.driver.future.try_lock() {
+            let dropped_fut = guard.take();
+            self.driver.completed.store(true, Ordering::Release);
+            drop(guard);
+            drop(dropped_fut);
+        } else {
+            self.driver.cancel.cancel();
+        }
+    }
+}
+
 /// Stateful, thread-safe, runtime-agnostic Agent orchestrating multi-turn LLM + tool execution.
 pub struct Agent {
     provider: Arc<dyn StreamProvider>,
@@ -570,11 +648,12 @@ impl Agent {
             sampling_params: config.sampling_params,
             max_tool_result_bytes: config.max_tool_result_bytes,
             rollback_first_turn_on_failure: config.rollback_first_turn_on_failure,
+            pause_before_queued_input: config.pause_before_queued_input,
             messages: config.initial_messages,
             streaming_message: None,
             pending_tool_calls: Vec::new(),
             error_message: None,
-            last_run_paused: false,
+            last_pause_reason: None,
             paused_explicit_continuation: false,
             active_run: None,
             listeners: Vec::new(),
@@ -706,28 +785,30 @@ impl Agent {
             .mode
     }
 
-    pub fn has_queued_messages(&self) -> bool {
-        let s = !self
-            .queues
-            .steering
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
-        let f = !self
-            .queues
-            .follow_up
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .is_empty();
-        s || f
+    pub fn has_queued_steering(&self) -> bool {
+        self.queues.has_steering()
     }
 
-    /// Returns `true` if the most recent completed run paused cleanly via [`TurnDecision::Pause`].
+    pub fn has_queued_follow_up(&self) -> bool {
+        self.queues.has_follow_up()
+    }
+
+    pub fn has_queued_messages(&self) -> bool {
+        self.queues.has_pending()
+    }
+
+    /// Returns `true` if the most recent completed run paused cleanly (via middleware or queued
+    /// input admission).
     pub fn last_run_paused(&self) -> bool {
+        self.last_pause_reason().is_some()
+    }
+
+    /// Returns the specific reason the most recent completed run paused cleanly, if any.
+    pub fn last_pause_reason(&self) -> Option<PauseReason> {
         self.inner
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .last_run_paused
+            .last_pause_reason
     }
 
     // ---- State Mutations (Guarded against Busy) ----
@@ -791,7 +872,7 @@ impl Agent {
             inner.streaming_message = None;
             inner.pending_tool_calls.clear();
             inner.error_message = None;
-            inner.last_run_paused = false;
+            inner.last_pause_reason = None;
             inner.paused_explicit_continuation = false;
         })?;
         self.clear_all_queues();
@@ -807,6 +888,12 @@ impl Agent {
     pub fn set_tool_execution_mode(&self, mode: ToolExecutionMode) -> Result<(), AgentError> {
         self.with_idle_inner(|inner| {
             inner.tool_execution_mode = mode;
+        })
+    }
+
+    pub fn set_pause_before_queued_input(&self, pause: bool) -> Result<(), AgentError> {
+        self.with_idle_inner(|inner| {
+            inner.pause_before_queued_input = pause;
         })
     }
 
@@ -876,12 +963,13 @@ impl Agent {
             .mode = mode;
     }
 
-    pub fn clear_steering_queue(&self) {
+    /// Clear all pending steering items and return their summaries in FIFO order.
+    pub fn clear_steering_queue(&self) -> Vec<QueuedInputSummary> {
         self.queues
             .steering
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .clear_summaries(QueuedInputKind::Steering)
     }
 
     /// Drain all remaining unconsumed steering items in FIFO order as `(id, content)`.
@@ -896,17 +984,33 @@ impl Agent {
             .collect()
     }
 
-    pub fn clear_follow_up_queue(&self) {
+    /// Drain the next batch of steering items according to the configured `steering_mode`
+    /// (`QueueMode::OneAtATime` pops one; `QueueMode::All` drains all).
+    pub fn drain_next_steering(&self) -> Vec<QueuedInput> {
+        self.queues.drain_steering()
+    }
+
+    /// Drain the next batch of follow-up items according to the configured `follow_up_mode`
+    /// (`QueueMode::OneAtATime` pops one; `QueueMode::All` drains all).
+    pub fn drain_next_follow_up(&self) -> Vec<QueuedInput> {
+        self.queues.drain_follow_up()
+    }
+
+    /// Clear all pending follow-up items and return their summaries in FIFO order.
+    pub fn clear_follow_up_queue(&self) -> Vec<QueuedInputSummary> {
         self.queues
             .follow_up
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .clear();
+            .clear_summaries(QueuedInputKind::FollowUp)
     }
 
-    pub fn clear_all_queues(&self) {
-        self.clear_steering_queue();
-        self.clear_follow_up_queue();
+    /// Clear both steering and follow-up queues and return all cleared summaries in FIFO order
+    /// (steering items first, then follow-up items).
+    pub fn clear_all_queues(&self) -> Vec<QueuedInputSummary> {
+        let mut cleared = self.clear_steering_queue();
+        cleared.extend(self.clear_follow_up_queue());
+        cleared
     }
 
     /// Snapshot pending steering and follow-up inputs in FIFO order (steering first).
@@ -1024,7 +1128,7 @@ impl Agent {
                 active.cancel.cancel();
                 let (tx, rx) = oneshot::channel();
                 active.idle_waiters.push(tx);
-                (Some(rx), active.shared_driver.clone())
+                (Some(rx), Some(Arc::clone(&active.shared_driver)))
             } else {
                 (None, None)
             }
@@ -1044,7 +1148,7 @@ impl Agent {
             if let Some(active) = inner.active_run.as_mut() {
                 let (tx, rx) = oneshot::channel();
                 active.idle_waiters.push(tx);
-                (Some(rx), active.shared_driver.clone())
+                (Some(rx), Some(Arc::clone(&active.shared_driver)))
             } else {
                 (None, None)
             }
@@ -1096,15 +1200,10 @@ impl Agent {
         if messages.is_empty() {
             return Err(AgentError::EmptyPrompt);
         }
-        let (prepared, _) = self.begin_run(messages, false, false)?;
-        Ok(drive_prepared_run(
-            Arc::clone(&self.provider),
-            Arc::clone(&self.inner),
-            Arc::clone(&self.queues),
-            prepared,
-            None,
-        )
-        .await)
+        let (prepared, (driver, init_guard)) = self.begin_run(messages, false)?;
+        Ok(self
+            .spawn_non_streaming_driver(prepared, driver, init_guard)
+            .await)
     }
 
     /// Run a text prompt as a [`Stream`] of [`AgentEvent`]s.
@@ -1132,28 +1231,21 @@ impl Agent {
         if messages.is_empty() {
             return Err(AgentError::EmptyPrompt);
         }
-        let (prepared, driver_slot) = self.begin_run(messages, false, true)?;
-        let (driver, init_guard) = driver_slot.expect("stream run initializes shared driver");
+        let (prepared, (driver, init_guard)) = self.begin_run(messages, false)?;
         Ok(self.spawn_stream_driver(prepared, driver, init_guard))
     }
 
     /// Continue from the current transcript without adding a new prompt.
     pub async fn continue_run(&self) -> Result<Vec<AgentMessage>, AgentError> {
-        let (prepared, _) = self.begin_continue_run(false)?;
-        Ok(drive_prepared_run(
-            Arc::clone(&self.provider),
-            Arc::clone(&self.inner),
-            Arc::clone(&self.queues),
-            prepared,
-            None,
-        )
-        .await)
+        let (prepared, (driver, init_guard)) = self.begin_continue_run()?;
+        Ok(self
+            .spawn_non_streaming_driver(prepared, driver, init_guard)
+            .await)
     }
 
     /// Continue from the current transcript as a [`Stream`] of [`AgentEvent`]s.
     pub fn continue_stream(&self) -> Result<AgentEventStream<'_>, AgentError> {
-        let (prepared, driver_slot) = self.begin_continue_run(true)?;
-        let (driver, init_guard) = driver_slot.expect("stream run initializes shared driver");
+        let (prepared, (driver, init_guard)) = self.begin_continue_run()?;
         Ok(self.spawn_stream_driver(prepared, driver, init_guard))
     }
 
@@ -1161,8 +1253,7 @@ impl Agent {
         &self,
         prompts: Vec<AgentMessage>,
         skip_initial_steering: bool,
-        with_shared_driver: bool,
-    ) -> Result<(PreparedRun, Option<SharedDriverInit>), AgentError> {
+    ) -> Result<(PreparedRun, SharedDriverInit), AgentError> {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if inner.active_run.is_some() {
             return Err(AgentError::Busy);
@@ -1170,26 +1261,21 @@ impl Agent {
 
         let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
         let cancel = CancelToken::new();
-        let driver_init = if with_shared_driver {
-            let driver = Arc::new(SharedRunDriver::new(cancel.clone()));
-            let guard = Arc::clone(&driver.future)
-                .try_lock_owned()
-                .expect("fresh shared driver mutex");
-            Some((driver, guard))
-        } else {
-            None
-        };
+        let driver = Arc::new(SharedRunDriver::new(cancel.clone()));
+        let init_guard = Arc::clone(&driver.future)
+            .try_lock_owned()
+            .expect("fresh shared driver mutex");
 
         inner.active_run = Some(ActiveRun {
             run_id,
             cancel: cancel.clone(),
             idle_waiters: Vec::new(),
-            shared_driver: driver_init.as_ref().map(|(d, _)| Arc::clone(d)),
+            shared_driver: Arc::clone(&driver),
         });
         inner.streaming_message = None;
         inner.pending_tool_calls.clear();
         inner.error_message = None;
-        inner.last_run_paused = false;
+        inner.last_pause_reason = None;
         inner.paused_explicit_continuation = false;
 
         let config = inner.snapshot_loop_config();
@@ -1206,14 +1292,11 @@ impl Agent {
                 skip_initial_steering,
                 guard: RunGuard::new(run_id, Arc::clone(&self.inner), Arc::clone(&self.queues)),
             },
-            driver_init,
+            (driver, init_guard),
         ))
     }
 
-    fn begin_continue_run(
-        &self,
-        with_shared_driver: bool,
-    ) -> Result<(PreparedRun, Option<SharedDriverInit>), AgentError> {
+    fn begin_continue_run(&self) -> Result<(PreparedRun, SharedDriverInit), AgentError> {
         // Acquire active_run atomically under `inner` lock before touching queues.
         let (
             run_id,
@@ -1222,7 +1305,8 @@ impl Agent {
             config,
             existing_messages,
             cancel,
-            driver_init,
+            driver,
+            init_guard,
         ) = {
             let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             if inner.active_run.is_some() {
@@ -1248,27 +1332,22 @@ impl Agent {
 
             let run_id = self.next_run_id.fetch_add(1, Ordering::Relaxed);
             let cancel = CancelToken::new();
-            let driver_init = if with_shared_driver {
-                let driver = Arc::new(SharedRunDriver::new(cancel.clone()));
-                let guard = Arc::clone(&driver.future)
-                    .try_lock_owned()
-                    .expect("fresh shared driver mutex");
-                Some((driver, guard))
-            } else {
-                None
-            };
+            let driver = Arc::new(SharedRunDriver::new(cancel.clone()));
+            let init_guard = Arc::clone(&driver.future)
+                .try_lock_owned()
+                .expect("fresh shared driver mutex");
 
             let allow_explicit_continuation = inner.paused_explicit_continuation;
             inner.active_run = Some(ActiveRun {
                 run_id,
                 cancel: cancel.clone(),
                 idle_waiters: Vec::new(),
-                shared_driver: driver_init.as_ref().map(|(d, _)| Arc::clone(d)),
+                shared_driver: Arc::clone(&driver),
             });
             inner.streaming_message = None;
             inner.pending_tool_calls.clear();
             inner.error_message = None;
-            inner.last_run_paused = false;
+            inner.last_pause_reason = None;
             inner.paused_explicit_continuation = false;
 
             (
@@ -1278,46 +1357,49 @@ impl Agent {
                 inner.snapshot_loop_config(),
                 inner.messages.clone(),
                 cancel,
-                driver_init,
+                driver,
+                init_guard,
             )
         };
 
         let guard = RunGuard::new(run_id, Arc::clone(&self.inner), Arc::clone(&self.queues));
 
         if last_is_assistant {
-            let queued_steers = self.queues.drain_steering();
-            if !queued_steers.is_empty() {
-                return Ok((
-                    PreparedRun {
-                        prompts: Vec::new(),
-                        initial_steers: queued_steers,
-                        existing_messages,
-                        config,
-                        cancel,
-                        skip_initial_steering: true,
-                        guard,
-                    },
-                    driver_init,
-                ));
-            }
-            let queued_follow_ups = self.queues.drain_follow_up();
-            if !queued_follow_ups.is_empty() {
-                let msgs = queued_follow_ups
-                    .into_iter()
-                    .map(QueuedInput::into_agent_message)
-                    .collect();
-                return Ok((
-                    PreparedRun {
-                        prompts: msgs,
-                        initial_steers: Vec::new(),
-                        existing_messages,
-                        config,
-                        cancel,
-                        skip_initial_steering: false,
-                        guard,
-                    },
-                    driver_init,
-                ));
+            if !config.pause_before_queued_input {
+                let queued_steers = self.queues.drain_steering();
+                if !queued_steers.is_empty() {
+                    return Ok((
+                        PreparedRun {
+                            prompts: Vec::new(),
+                            initial_steers: queued_steers,
+                            existing_messages,
+                            config,
+                            cancel,
+                            skip_initial_steering: true,
+                            guard,
+                        },
+                        (driver, init_guard),
+                    ));
+                }
+                let queued_follow_ups = self.queues.drain_follow_up();
+                if !queued_follow_ups.is_empty() {
+                    let msgs = queued_follow_ups
+                        .into_iter()
+                        .map(QueuedInput::into_agent_message)
+                        .collect();
+                    return Ok((
+                        PreparedRun {
+                            prompts: msgs,
+                            initial_steers: Vec::new(),
+                            existing_messages,
+                            config,
+                            cancel,
+                            skip_initial_steering: false,
+                            guard,
+                        },
+                        (driver, init_guard),
+                    ));
+                }
             }
             if allow_explicit_continuation {
                 return Ok((
@@ -1330,14 +1412,12 @@ impl Agent {
                         skip_initial_steering: false,
                         guard,
                     },
-                    driver_init,
+                    (driver, init_guard),
                 ));
             }
-            if let Some((driver, init_guard)) = driver_init {
-                driver.completed.store(true, Ordering::Release);
-                drop(init_guard);
-                driver.stream_waker.wake();
-            }
+            driver.completed.store(true, Ordering::Release);
+            drop(init_guard);
+            driver.stream_waker.wake();
             guard.settle();
             return Err(AgentError::CannotContinue(
                 "cannot continue from message role: assistant".into(),
@@ -1354,8 +1434,28 @@ impl Agent {
                 skip_initial_steering: false,
                 guard,
             },
-            driver_init,
+            (driver, init_guard),
         ))
+    }
+
+    fn spawn_non_streaming_driver(
+        &self,
+        prepared: PreparedRun,
+        driver: Arc<SharedRunDriver>,
+        mut init_guard: OwnedMutexGuard<Option<BoxFuture<'static, ()>>>,
+    ) -> SharedRunFuture<Vec<AgentMessage>> {
+        let provider = Arc::clone(&self.provider);
+        let inner = Arc::clone(&self.inner);
+        let queues = Arc::clone(&self.queues);
+        let result = Arc::new(Mutex::new(None));
+        let result_slot = Arc::clone(&result);
+        let fut: BoxFuture<'static, ()> = Box::pin(async move {
+            let messages = drive_prepared_run(provider, inner, queues, prepared, None).await;
+            *result_slot.lock().unwrap_or_else(|e| e.into_inner()) = Some(messages);
+        });
+        *init_guard = Some(fut);
+        drop(init_guard);
+        SharedRunFuture { driver, result }
     }
 
     fn spawn_stream_driver(
@@ -1451,14 +1551,14 @@ async fn drive_prepared_run(
     let inner_for_sync = Arc::clone(&inner);
     let guard_state_for_sync = Arc::clone(&prepared.guard.state);
     let before_agent_end: crate::loop_runner::BeforeAgentEndHook = Box::new(
-        move |final_messages, rolled_back, paused, paused_explicit_continuation| {
+        move |final_messages, rolled_back, pause_reason, paused_explicit_continuation| {
             RunGuard::clear_active_for_agent_end(
                 run_id,
                 &inner_for_sync,
                 &guard_state_for_sync,
                 final_messages,
                 rolled_back,
-                paused,
+                pause_reason,
                 paused_explicit_continuation,
             );
         },

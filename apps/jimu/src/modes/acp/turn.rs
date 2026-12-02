@@ -1,18 +1,17 @@
 use crate::acp::{
     AcpServer,
-    auth::Auth,
     rpc::{Result, failed, invalid},
     schema::v1 as acp,
     session::{Mode, Session, branch},
     tools_bridge::{Bridge, delegated, presentation},
 };
 use base64::Engine;
-use futures_util::{StreamExt, stream};
+use futures_util::StreamExt;
 use jimu_agent::{AgentEvent, AgentMessage};
 use jimu_ai::{
-    AssistantBlock, AssistantEventStream, AssistantMessage, AssistantMessageEvent, BoxFuture,
-    CancelToken, ContentPart, HttpTransport, ImageContent, Message, Model, SimpleStreamOptions,
-    StopReason, StreamProvider, TextContent, TranscriptContext, Usage,
+    AssistantBlock, AssistantEventStream, AssistantMessageEvent, BoxFuture, CancelToken,
+    ContentPart, ImageContent, Message, Model, SimpleStreamOptions, StopReason, StreamProvider,
+    TextContent, TranscriptContext, Usage,
 };
 use jimu_kit::KitEvent;
 use jimu_session::{
@@ -188,9 +187,6 @@ impl CompactionStrategy for Compaction {
 
 pub(crate) struct ModelStream {
     provider: Arc<dyn StreamProvider>,
-    transport: Arc<dyn HttpTransport>,
-    auth: Arc<Auth>,
-    override_provider: bool,
     bridge: Arc<Bridge>,
     turn: Arc<TurnSlot>,
     compaction: Arc<Compaction>,
@@ -205,30 +201,10 @@ impl ModelStream {
     ) -> Self {
         Self {
             provider: server.provider.clone(),
-            transport: server.transport.clone(),
-            auth: server.auth.clone(),
-            override_provider: server.config.provider_override.is_some(),
             bridge: bridge.clone(),
             turn,
             compaction,
         }
-    }
-}
-
-fn error_assistant_message(model: &Model, message: String) -> AssistantMessage {
-    AssistantMessage {
-        content: Vec::new(),
-        api: model.api.clone(),
-        provider: model.provider.clone(),
-        model: model.id.clone(),
-        response_id: None,
-        thinking_level: None,
-        usage: Usage::default(),
-        stop_reason: StopReason::Error,
-        error_message: Some(message),
-        diagnostics: Vec::new(),
-        timestamp: crate::acp::auth::now_ms(),
-        duration_ms: None,
     }
 }
 
@@ -237,94 +213,43 @@ impl StreamProvider for ModelStream {
         &self,
         model: &Model,
         context: &TranscriptContext,
-        mut options: SimpleStreamOptions,
+        options: SimpleStreamOptions,
     ) -> AssistantEventStream {
-        let model = model.clone();
-        let context = context.clone();
         let summarizing = self
             .compaction
             .active
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .is_some();
-        let turn = self.turn.current();
+        if !summarizing
+            && let Some(turn) = self.turn.current()
+            && !turn.cancel.is_cancelled()
+        {
+            turn.running.store(true, Ordering::Release);
+        }
         let bridge = self.bridge.clone();
-        let provider = self.provider.clone();
-        let transport = self.transport.clone();
-        let auth = self.auth.clone();
-        let override_provider = self.override_provider;
-        Box::pin(
-            stream::once(async move {
-                let (mut resolved, headers) = match auth.resolve_call(&model, override_provider) {
-                    Ok(pair) => pair,
-                    Err(message) => {
-                        let error = error_assistant_message(&model, message);
-                        return Box::pin(stream::once(async move {
-                            AssistantMessageEvent::Error {
-                                reason: StopReason::Error,
-                                error,
-                            }
-                        })) as AssistantEventStream;
+        let upstream = self.provider.stream(model, context, options);
+        Box::pin(upstream.map(move |event| {
+            if !summarizing {
+                let update = match &event {
+                    AssistantMessageEvent::TextDelta { delta, .. } if !delta.is_empty() => {
+                        Some(acp::SessionUpdate::AgentMessageChunk(
+                            acp::ContentChunk::new(acp::ContentBlock::from(delta.as_str())),
+                        ))
                     }
-                };
-                let default_base_url = resolved.base_url.clone();
-                let mut cross_origin_override = false;
-                // Honor the active session model's capability and limit fields alongside its
-                // recorded API and endpoint so restored/overridden models reach the wire intact.
-                resolved.server_tools = if resolved.api == model.api
-                    && crate::providers::same_origin(&resolved.base_url, &model.base_url)
-                {
-                    model.server_tools.clone()
-                } else {
-                    Vec::new()
-                };
-                resolved.context_window = model.context_window;
-                resolved.max_output_tokens = model.max_output_tokens;
-                resolved.supports_images = model.supports_images;
-                resolved.supports_reasoning = model.supports_reasoning;
-                resolved.api = model.api.clone();
-                if !model.base_url.is_empty() {
-                    cross_origin_override = !default_base_url.is_empty()
-                        && !crate::providers::same_origin(&default_base_url, &model.base_url);
-                    resolved.base_url = model.base_url.clone();
-                }
-                if !override_provider && !cross_origin_override {
-                    options.api_key = auth.api_key(&resolved, &*transport, &options.cancel).await;
-                    resolved.headers.extend(headers);
-                }
-                if !summarizing
-                    && let Some(turn) = &turn
-                    && !turn.cancel.is_cancelled()
-                {
-                    turn.running.store(true, Ordering::Release);
-                }
-                let upstream = provider.stream(&resolved, &context, options);
-                Box::pin(upstream.map(move |event| {
-                    if !summarizing {
-                        let update = match &event {
-                            AssistantMessageEvent::TextDelta { delta, .. } if !delta.is_empty() => {
-                                Some(acp::SessionUpdate::AgentMessageChunk(
-                                    acp::ContentChunk::new(acp::ContentBlock::from(delta.as_str())),
-                                ))
-                            }
-                            AssistantMessageEvent::ThinkingDelta { delta, .. }
-                                if !delta.is_empty() =>
-                            {
-                                Some(acp::SessionUpdate::AgentThoughtChunk(
-                                    acp::ContentChunk::new(acp::ContentBlock::from(delta.as_str())),
-                                ))
-                            }
-                            _ => None,
-                        };
-                        if let Some(update) = update {
-                            bridge.update(update);
-                        }
+                    AssistantMessageEvent::ThinkingDelta { delta, .. } if !delta.is_empty() => {
+                        Some(acp::SessionUpdate::AgentThoughtChunk(
+                            acp::ContentChunk::new(acp::ContentBlock::from(delta.as_str())),
+                        ))
                     }
-                    event
-                })) as AssistantEventStream
-            })
-            .flatten(),
-        )
+                    _ => None,
+                };
+                if let Some(update) = update {
+                    bridge.update(update);
+                }
+            }
+            event
+        }))
     }
 }
 
@@ -494,6 +419,11 @@ pub(crate) async fn drive(
     };
     state.running.store(false, Ordering::Release);
     session.bridge.settle();
+    if let Some(hooks) = &session.hook_runtime {
+        for err in hooks.take_errors() {
+            eprintln!("warning: {err}");
+        }
+    }
     if state.cancel.is_cancelled() {
         cancelled()
     } else {
@@ -544,16 +474,6 @@ pub(crate) async fn run_prompt(
         "/compact" => {
             compact = true;
             *session.compaction.focus.lock().unwrap() = (!args.is_empty()).then(|| args.to_owned());
-        }
-        command if command.starts_with('/') => {
-            session.sync_skills(false);
-            let raw = &command[1..];
-            let skill_name = raw.strip_prefix("skill:").unwrap_or(raw);
-            if let Some(skill) = session.kit.skills().get(skill_name)
-                && let Ok(expanded) = skill.render_invocation(args)
-            {
-                parts[0] = ContentPart::Text(TextContent::plain(expanded));
-            }
         }
         _ => {
             if !is_meta {
@@ -645,24 +565,7 @@ pub(crate) async fn run_prompt(
         }
     }
 
-    let mut cost = 0.0;
-    let mut last_usage = None;
     let mut turn_usage = Usage::default();
-    for entry in &entries {
-        let usage = match &entry.payload {
-            SessionEntryPayload::Message {
-                message: AgentMessage::Llm(Message::Assistant(message)),
-            } => Some(&message.usage),
-            SessionEntryPayload::Compaction { usage, .. } => usage.as_ref(),
-            _ => None,
-        };
-        if let Some(usage) = usage {
-            cost += usage.cost_total;
-            if usage_tokens(usage) > 0 {
-                last_usage = Some(usage);
-            }
-        }
-    }
     for entry in latest {
         let usage = match &entry.payload {
             SessionEntryPayload::Message {
@@ -683,12 +586,21 @@ pub(crate) async fn run_prompt(
             }
         }
     }
-    let used = if compacted {
-        jimu_session::estimate_context_tokens(&session.kit.messages()).total_tokens
-    } else {
-        last_usage.map_or(0, usage_tokens)
-    };
-    let usage = acp::UsageUpdate::new(used, u64::from(model.context_window))
+    let summary = session.kit.usage_summary();
+    let (used, limit) =
+        session
+            .kit
+            .context_usage()
+            .map_or((0, u64::from(model.context_window)), |context_usage| {
+                (
+                    context_usage
+                        .tokens
+                        .unwrap_or(context_usage.estimated_tokens),
+                    u64::from(context_usage.context_window),
+                )
+            });
+    let cost = summary.total_cost_usd;
+    let usage = acp::UsageUpdate::new(used, limit)
         .cost((cost.is_finite() && cost > 0.0).then(|| acp::Cost::new(cost, "USD")));
     session
         .bridge

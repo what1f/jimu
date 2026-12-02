@@ -69,7 +69,8 @@ async fn run_jimu_tui(
 - `.with_permission_mode(controller)`：解锁 `/permissions` 与 `Shift+Tab` 权限档位循环；
 - `.with_mcp(mcp_cap)`：解锁 `/mcp` 查看已连接 MCP 服务器及暴露工具数；
 - `.with_session_controller(controller)`：解锁 `/resume` 恢复历史会话与 `/new`（`/clear`）新建会话；
-- `.with_shell_cwd(cwd)`：开启 `!` 本地快捷 Shell 模式并绑定工作目录（`ShellCap`），独立进程组运行并支持 `Ctrl+C`/`Esc` 随时取消，结果渲染到对话区并追加至会话上下文；
+- `.with_branch_model_resolver(resolver)`：为 `/rewind` 分支切换注入与会话打开一致的模型元数据补全；
+- `.with_shell_cwd(cwd)` / `.with_shell_env_provider(provider)`：开启 `!` 本地快捷 Shell 模式并绑定工作目录与会话环境（`ShellCap`），独立进程组运行、始终剥离 `OSC7577_TOKEN` 并支持 `Ctrl+C`/`Esc` 随时取消，结果渲染到对话区并追加至会话上下文；
 - `.with_process_manager(pm)` / `.with_monitor_manager(mm)`：当有后台 `exec_command` 或 `monitor` 运行时，自动在底部状态条展示，点击可查看与终止（空闲无后台进程时自动隐藏）；
 - 默认已自动接通：`ContextMeterCap`（状态栏上下文进度条与 `/context`）、`RewindCap`（原生树形分支 `/rewind` / `/tree` 与双击 `Esc`）、`CompactionCap`（`/compact`）、`SkillsCap`（`/skills`，随回合与查询自动热加载）、后台事件自动唤醒。
 
@@ -121,7 +122,7 @@ async fn run_jimu_tui(
   - `Enter` 发送/插话、`Shift+Enter` / `Alt+Enter` / `Ctrl+J` / `\`+`Enter` 换行、`Ctrl+Enter` 排队 `follow_up`、`Alt+M` 切换持久多行、`Tab` 补全
 - **内置 Slash Commands、Skills 与高亮**：
   - 严格行首 `/` 触发命令与 Skill（保留前导空格；多段/带点绝对路径或已存在的单段路径自动放行作为普通消息；真实拼错给出编辑距离 ≤ 2 的相近命令提示）；粘贴事件主动关闭补全不打断输入。
-  - 行首 `/` 下拉同时合并内置/宿主命令与动态发现的 Skills（`/<skill-name>`，重名时支持 `/skill:<name>`），行首触发直接展开 `SKILL.md` 正文（支持 `$ARGUMENTS` / `$1` 参数替换）并在聊天区保持简洁展示；句中空白或标点后支持 `/<skill>` 与 `$<skill>` 补全引用；输入 `/model `、`/effort `、`/permissions `、`/theme `、`/fast ` 及任意实现 `SlashCommand::completions` 的宿主命令均支持参数 Inline 模糊补全；输入框内所有已识别的 `/command`、`/skill` 与 `$skill` 均以主题强调色实时高亮。
+  - 行首 `/` 下拉同时合并内置/宿主命令与动态发现的 Skills（`/<skill-name>`，重名时支持 `/skill:<name>`），行首与句中显式引用（`/<skill>` / `$<skill>`）统一由 `jimu-kit` 内核以隐藏 `is_meta` 消息自动展开 `SKILL.md` 正文（支持 `$ARGUMENTS` / `$1` 参数替换），输入框、插话队列、已发送记录与 `resume` 回放始终只展示技能名称与原始输入；输入 `/model `、`/effort `、`/permissions `、`/theme `、`/fast ` 及任意实现 `SlashCommand::completions` 的宿主命令均支持参数 Inline 模糊补全；输入框内所有已识别的 `/command`、`/skill` 与 `$skill` 均以主题强调色实时高亮。
   - `/model`（`Alt+P`）打开组合选择器：上方可搜索模型列表（`↑`/`↓`），下方 Effort 进度条（`←`/`→` 或鼠标点选），回车应用选择。TUI 仅将用户更改的偏好字段写入 `~/.jimu/settings.json`。
   - 会话：`/new`（别名 `/clear`，新建会话）、`/resume`、`/rewind`（别名 `/tree`）、`/export [path]`、`/exit`（别名 `/quit`）
   - 模型与权限：`/model [provider/id]`、`/effort`（别名 `/thinking`）、`/fast [on|off]`、`/compact`、`/context`、`/permissions`

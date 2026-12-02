@@ -1,7 +1,5 @@
 import CJimu
-import CryptoKit
 import Foundation
-import Security
 
 /// Pending OpenAI Codex OAuth PKCE authorization request.
 public struct JimuCodexAuthorization: Sendable, Equatable {
@@ -37,12 +35,13 @@ public struct JimuCodexCredentials: Codable, Sendable, Equatable {
         self.expiresAt = expiresAt
     }
 
-    /// Decodes the unverified payload claims of a JWT (RFC 4648 base64url middle segment).
+    /// Decodes the unverified payload claims of a JWT via `jimu-ai::oauth`.
     public static func decodeJWTClaims(_ token: String) -> JSONValue? {
-        let parts = token.split(separator: ".", omittingEmptySubsequences: false)
-        guard parts.count == 3, !parts[1].isEmpty else { return nil }
-        guard let payloadData = decodeBase64URL(String(parts[1])) else { return nil }
-        return try? JSONDecoder().decode(JSONValue.self, from: payloadData)
+        let raw = token.withCString { jimu_codex_oauth_decode_jwt_claims($0) }
+        guard let json = takeOwnedCString(raw), let data = json.data(using: .utf8) else {
+            return nil
+        }
+        return try? JSONDecoder().decode(JSONValue.self, from: data)
     }
 
     /// Account email parsed from the access token's JWT claims, if present.
@@ -117,7 +116,7 @@ public enum JimuCodexOAuthError: Error, Sendable, Equatable, LocalizedError {
     }
 }
 
-/// Pure-Swift 6 OpenAI Codex OAuth PKCE client using `CryptoKit`, `Security`, and `JimuHTTPClient`.
+/// Thin Swift 6 wrapper over `jimu-ai::oauth` via `jimu-ffi` and `JimuHTTPClient`.
 public struct JimuCodexOAuth: Sendable {
     public static let clientID = "app_EMoamEEZ73f0CkXaXp7hrann"
     public static let authorizeURL = "https://auth.openai.com/oauth/authorize"
@@ -126,10 +125,6 @@ public struct JimuCodexOAuth: Sendable {
     public static let codexBaseURL = "https://chatgpt.com/backend-api"
     public static let callbackPort: UInt16 = 1455
     public static let callbackPath = "/auth/callback"
-
-    private static let scope = "openid profile email offline_access"
-    private static let originator = "jimu"
-    private static let maxTokenResponseBytes = 4 * 1024 * 1024
 
     private let httpClient: any JimuHTTPClient
     public let redirectURI: String
@@ -144,37 +139,21 @@ public struct JimuCodexOAuth: Sendable {
 
     /// Generates a PKCE verifier, S256 challenge, random state, and OpenAI authorization URL.
     public func startAuthorization() throws -> JimuCodexAuthorization {
-        let verifierBytes = try randomBytes(count: 32)
-        let codeVerifier = encodeBase64URL(verifierBytes)
-        let digest = SHA256.hash(data: Data(codeVerifier.utf8))
-        let codeChallenge = encodeBase64URL(Data(digest))
-        let stateBytes = try randomBytes(count: 16)
-        let state = stateBytes.map { String(format: "%02x", $0) }.joined()
-
-        guard var components = URLComponents(string: Self.authorizeURL) else {
+        var errorPtr: UnsafeMutablePointer<CChar>?
+        let rawPtr = redirectURI.withCString { jimu_codex_oauth_begin($0, &errorPtr) }
+        guard let json = takeOwnedCString(rawPtr), let data = json.data(using: .utf8) else {
+            let message = takeOwnedCString(errorPtr) ?? "Failed to initialize Codex OAuth"
+            throw JimuError.internalError(message)
+        }
+        let wire = try JSONDecoder().decode(WireCodexAuthRequest.self, from: data)
+        guard let url = URL(string: wire.url) else {
             throw JimuCodexOAuthError.invalidCallback
         }
-        components.queryItems = [
-            URLQueryItem(name: "response_type", value: "code"),
-            URLQueryItem(name: "client_id", value: Self.clientID),
-            URLQueryItem(name: "redirect_uri", value: redirectURI),
-            URLQueryItem(name: "scope", value: Self.scope),
-            URLQueryItem(name: "code_challenge", value: codeChallenge),
-            URLQueryItem(name: "code_challenge_method", value: "S256"),
-            URLQueryItem(name: "state", value: state),
-            URLQueryItem(name: "id_token_add_organizations", value: "true"),
-            URLQueryItem(name: "codex_cli_simplified_flow", value: "true"),
-            URLQueryItem(name: "originator", value: Self.originator),
-        ]
-        guard let url = components.url else {
-            throw JimuCodexOAuthError.invalidCallback
-        }
-
         return JimuCodexAuthorization(
             url: url,
-            state: state,
-            codeVerifier: codeVerifier,
-            redirectURI: redirectURI
+            state: wire.state,
+            codeVerifier: wire.codeVerifier,
+            redirectURI: wire.redirectURI
         )
     }
 
@@ -183,194 +162,111 @@ public struct JimuCodexOAuth: Sendable {
         _ authorization: JimuCodexAuthorization,
         callback: String
     ) async throws -> JimuCodexCredentials {
-        let parsed = parseCallbackInput(callback)
-        if parsed.requiresState {
-            guard let returnedState = parsed.state, returnedState == authorization.state else {
-                throw JimuCodexOAuthError.stateMismatch
-            }
-        } else if let returnedState = parsed.state, !returnedState.isEmpty, returnedState != authorization.state {
-            throw JimuCodexOAuthError.stateMismatch
-        }
-        guard let code = parsed.code, !code.isEmpty else {
-            throw JimuCodexOAuthError.invalidCallback
-        }
-
-        let formBody = encodeFormURL([
-            ("grant_type", "authorization_code"),
-            ("client_id", Self.clientID),
-            ("code", code),
-            ("code_verifier", authorization.codeVerifier),
-            ("redirect_uri", authorization.redirectURI),
-        ])
-        let tokenResponse = try await postTokenRequest(body: formBody, isRefresh: false)
-        let expiresAt = tokenResponse.expiresIn.map { Date().addingTimeInterval($0) }
-        return try JimuCodexCredentials(
-            accessToken: tokenResponse.accessToken,
-            refreshToken: tokenResponse.refreshToken,
-            accountID: nil,
-            expiresAt: expiresAt
-        ).normalized()
+        let request = WireExchangeRequest(
+            auth: WireCodexAuthRequest(authorization),
+            callback: callback
+        )
+        let json = try await invokeOAuthFFI(
+            requestJSON: try encodeJSONString(request),
+            isRefresh: false,
+            start: jimu_codex_oauth_exchange
+        )
+        let wire = try JSONDecoder().decode(WireCodexCredentials.self, from: Data(json.utf8))
+        return wire.toPublic()
     }
 
     /// Exchanges a refresh token for fresh credentials, preserving omitted `refreshToken`/`accountID`.
     public func refreshCredentials(
         _ credentials: JimuCodexCredentials
     ) async throws -> JimuCodexCredentials {
-        guard let refreshToken = credentials.refreshToken?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !refreshToken.isEmpty
-        else {
-            throw JimuCodexOAuthError.invalidCredentials
-        }
-
-        let formBody = encodeFormURL([
-            ("grant_type", "refresh_token"),
-            ("refresh_token", refreshToken),
-            ("client_id", Self.clientID),
-        ])
-        let tokenResponse = try await postTokenRequest(body: formBody, isRefresh: true)
-        let expiresAt = tokenResponse.expiresIn.map { Date().addingTimeInterval($0) }
-        let nextRefresh = tokenResponse.refreshToken.flatMap { $0.isEmpty ? nil : $0 } ?? refreshToken
-
-        var updated = try JimuCodexCredentials(
-            accessToken: tokenResponse.accessToken,
-            refreshToken: nextRefresh,
-            accountID: nil,
-            expiresAt: expiresAt
-        ).normalized()
-
-        if updated.accountID == nil,
-           let preservedAccount = credentials.accountID,
-           !preservedAccount.isEmpty
-        {
-            updated.accountID = preservedAccount
-        }
-        return updated
-    }
-
-    // MARK: - Private Helpers
-
-    private struct TokenPayload: Decodable {
-        let accessToken: String?
-        let refreshToken: String?
-        let expiresIn: Double?
-
-        enum CodingKeys: String, CodingKey {
-            case accessToken = "access_token"
-            case refreshToken = "refresh_token"
-            case expiresIn = "expires_in"
-        }
-    }
-
-    private struct ValidatedTokenPayload {
-        let accessToken: String
-        let refreshToken: String?
-        let expiresIn: Double?
-    }
-
-    private func postTokenRequest(body: Data, isRefresh: Bool) async throws -> ValidatedTokenPayload {
-        guard let url = URL(string: Self.tokenURL) else {
-            throw isRefresh
-                ? JimuCodexOAuthError.refreshFailed(statusCode: 0, message: "Invalid token URL")
-                : JimuCodexOAuthError.tokenExchangeFailed(statusCode: 0, message: "Invalid token URL")
-        }
-
-        let request = JimuHTTPRequest(
-            method: "POST",
-            url: url,
-            headers: [
-                ("Content-Type", "application/x-www-form-urlencoded"),
-                ("Accept", "application/json"),
-            ],
-            body: body,
-            timeoutInterval: 30
+        let json = try await invokeOAuthFFI(
+            requestJSON: try encodeJSONString(WireCodexCredentials(credentials)),
+            isRefresh: true,
+            start: jimu_codex_oauth_refresh
         )
+        let wire = try JSONDecoder().decode(WireCodexCredentials.self, from: Data(json.utf8))
+        return wire.toPublic()
+    }
 
-        let response = try await httpClient.send(request)
-        defer { response.cancel() }
-
-        var rawBody = Data()
-        for try await chunk in response.body {
-            rawBody.append(chunk)
-            if rawBody.count > Self.maxTokenResponseBytes {
-                let message = "Token response exceeded maximum size"
-                throw isRefresh
-                    ? JimuCodexOAuthError.refreshFailed(statusCode: response.statusCode, message: message)
-                    : JimuCodexOAuthError.tokenExchangeFailed(statusCode: response.statusCode, message: message)
-            }
-        }
-
-        guard (200..<300).contains(response.statusCode) else {
-            let safeError = Self.extractSafeOAuthErrorMessage(from: rawBody, statusCode: response.statusCode)
-            throw isRefresh
-                ? JimuCodexOAuthError.refreshFailed(statusCode: response.statusCode, message: safeError)
-                : JimuCodexOAuthError.tokenExchangeFailed(statusCode: response.statusCode, message: safeError)
-        }
-
-        guard let payload = try? JSONDecoder().decode(TokenPayload.self, from: rawBody),
-              let accessToken = payload.accessToken?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !accessToken.isEmpty
-        else {
-            // Never echo 2xx rawBody into LocalizedError to prevent leaking tokens on partial schema mismatch.
-            let message = "Invalid or incomplete token response payload"
-            throw isRefresh
-                ? JimuCodexOAuthError.refreshFailed(statusCode: response.statusCode, message: message)
-                : JimuCodexOAuthError.tokenExchangeFailed(statusCode: response.statusCode, message: message)
-        }
-
-        return ValidatedTokenPayload(
-            accessToken: accessToken,
-            refreshToken: payload.refreshToken,
-            expiresIn: payload.expiresIn
+    /// Fetches and filters the Codex subscription model catalog via `jimu-ai::oauth::fetch_codex_models`.
+    func fetchModels(
+        baseURL: String?,
+        credentials: JimuCodexCredentials,
+        clientVersion: String
+    ) async throws -> [JimuCodexCatalogModel] {
+        let request = WireFetchModelsRequest(
+            baseURL: baseURL,
+            credentials: WireCodexCredentials(credentials),
+            clientVersion: clientVersion
         )
+        let json = try await invokeCatalogFFI(
+            requestJSON: try encodeJSONString(request),
+            start: jimu_codex_fetch_models
+        )
+        let decoder = JSONDecoder()
+        decoder.keyDecodingStrategy = .convertFromSnakeCase
+        return try decoder.decode([JimuCodexCatalogModel].self, from: Data(json.utf8))
     }
 
-    private struct OAuthErrorEnvelope: Decodable {
-        let error: String?
-        let errorDescription: String?
+    // MARK: - FFI Transport Helpers
 
-        enum CodingKeys: String, CodingKey {
-            case error
-            case errorDescription = "error_description"
+    private func invokeOAuthFFI(
+        requestJSON: String,
+        isRefresh: Bool,
+        start: (UnsafePointer<CChar>?, JimuHttpCallbacks, UnsafeMutableRawPointer?, JimuResultDoneFn?) -> Void
+    ) async throws -> String {
+        do {
+            return try await runAsyncFFI(requestJSON: requestJSON, start: start)
+        } catch let failure as WireOAuthFailure {
+            throw mapOAuthError(failure, isRefresh: isRefresh)
         }
     }
 
-    private static func extractSafeOAuthErrorMessage(from rawBody: Data, statusCode: Int) -> String {
-        if let env = try? JSONDecoder().decode(OAuthErrorEnvelope.self, from: rawBody) {
-            let parts = [env.error, env.errorDescription].compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
-            if !parts.isEmpty {
-                return String(parts.joined(separator: ": ").prefix(256))
+    private func invokeCatalogFFI(
+        requestJSON: String,
+        start: (UnsafePointer<CChar>?, JimuHttpCallbacks, UnsafeMutableRawPointer?, JimuResultDoneFn?) -> Void
+    ) async throws -> String {
+        do {
+            return try await runAsyncFFI(requestJSON: requestJSON, start: start)
+        } catch let failure as WireOAuthFailure {
+            if let payload = failure.decoded {
+                if payload.kind == "cancelled" {
+                    throw JimuError.cancelled
+                }
+                throw JimuError.io(payload.message)
             }
+            throw mapStatusError(failure.status, message: failure.rawMessage)
         }
-        return "HTTP \(statusCode)"
     }
 
-    private func parseCallbackInput(_ input: String) -> (code: String?, state: String?, requiresState: Bool) {
-        let value = input.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !value.isEmpty else { return (nil, nil, false) }
-
-        if let components = URLComponents(string: value), components.scheme != nil {
-            let code = components.queryItems?.first(where: { $0.name == "code" })?.value
-            let state = components.queryItems?.first(where: { $0.name == "state" })?.value
-            return (code, state, true)
-        }
-
-        if let hashIndex = value.firstIndex(of: "#") {
-            let code = String(value[..<hashIndex])
-            let state = String(value[value.index(after: hashIndex)...])
-            return (code.isEmpty ? nil : code, state.isEmpty ? nil : state, true)
-        }
-
-        if value.contains("code=") || value.contains("state=") || value.hasPrefix("?") {
-            let query = value.hasPrefix("?") ? String(value.dropFirst()) : value
-            if let components = URLComponents(string: "http://localhost?\(query)") {
-                let code = components.queryItems?.first(where: { $0.name == "code" })?.value
-                let state = components.queryItems?.first(where: { $0.name == "state" })?.value
-                return (code, state, true)
+    private func runAsyncFFI(
+        requestJSON: String,
+        start: (UnsafePointer<CChar>?, JimuHttpCallbacks, UnsafeMutableRawPointer?, JimuResultDoneFn?) -> Void
+    ) async throws -> String {
+        let bridge = JimuSessionBridge(
+            httpClient: httpClient,
+            authorizeRequest: nil,
+            beforeRequest: nil,
+            initialTools: []
+        )
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { continuation in
+                let httpPointer = Unmanaged.passRetained(bridge).toOpaque()
+                let httpCallbacks = JimuHttpCallbacks(
+                    ctx: httpPointer,
+                    start: jimuHttpStartTrampoline,
+                    cancel: jimuHttpCancelTrampoline,
+                    destroy: jimuBridgeDestroyTrampoline
+                )
+                let box = OAuthResultContinuationBox(continuation)
+                let boxPtr = Unmanaged.passRetained(box).toOpaque()
+                requestJSON.withCString { cstr in
+                    start(cstr, httpCallbacks, boxPtr, jimuOAuthResultDoneTrampoline)
+                }
             }
-            return (nil, nil, true)
+        } onCancel: {
+            bridge.cancelAll()
         }
-
-        return (value, nil, false)
     }
 }
 
@@ -390,7 +286,6 @@ public struct JimuCodexCatalogModel: Codable, Sendable, Equatable {
 
 /// Shared OpenAI Codex subscription manager that coalesces concurrent refreshes and exposes `requestAuthorizer`.
 public actor JimuCodexSubscription {
-    private let httpClient: any JimuHTTPClient
     private static let refreshLeewaySeconds: TimeInterval = 300
 
     private let loadCredentials: @Sendable () async throws -> JimuCodexCredentials
@@ -415,7 +310,6 @@ public actor JimuCodexSubscription {
         httpClient: any JimuHTTPClient = JimuURLSessionHTTPClient(),
         allowedBaseURL: URL = URL(string: JimuCodexOAuth.codexBaseURL)!
     ) {
-        self.httpClient = httpClient
         self.loadCredentials = credentials
         self.onRefresh = onRefresh
         self.oauth = JimuCodexOAuth(httpClient: httpClient)
@@ -424,32 +318,13 @@ public actor JimuCodexSubscription {
 
     /// Fetch metadata only. The host chooses whether and where to persist it.
     public func availableModels(clientVersion: String = "0.172.0") async throws -> [JimuCodexCatalogModel] {
-        var base = allowedBaseURL
-        if base.lastPathComponent == "responses" { base.deleteLastPathComponent() }
-        if base.lastPathComponent != "codex" { base.appendPathComponent("codex") }
-        let url = base.appendingPathComponent("models")
-            .appending(queryItems: [URLQueryItem(name: "client_version", value: clientVersion)])
-        try validateTargetURL(url)
+        try validateTargetURL(allowedBaseURL)
         let credentials = try await currentCredentials()
-        var headers = [("Accept", "application/json"), ("Authorization", "Bearer \(credentials.accessToken)"), ("originator", "jimu")]
-        if let account = credentials.accountID { headers.append(("chatgpt-account-id", account)) }
-        let reply = try await httpClient.send(JimuHTTPRequest(method: "GET", url: url, headers: headers, timeoutInterval: 10))
-        defer { reply.cancel() }
-        guard (200..<300).contains(reply.statusCode) else { throw JimuError.io("Could not load models (HTTP \(reply.statusCode)).") }
-        var body = Data()
-        for try await chunk in reply.body {
-            guard chunk.count <= 4 * 1024 * 1024 - body.count else { throw JimuError.io("Model list is too large.") }
-            body.append(chunk)
-        }
-        guard let json = String(data: body, encoding: .utf8), !json.utf8.contains(0) else { throw JimuError.io("Invalid model list.") }
-        var error: UnsafeMutablePointer<CChar>?
-        let ptr = json.withCString { jimu_parse_codex_catalog($0, &error) }
-        guard let result = takeOwnedCString(ptr) else { throw JimuError.io(takeOwnedCString(error) ?? "Invalid model list.") }
-        let decoder = JSONDecoder()
-        decoder.keyDecodingStrategy = .convertFromSnakeCase
-        return try decoder.decode([JimuCodexCatalogModel].self, from: Data(result.utf8))
-            .filter { $0.visibility == nil || $0.visibility == "list" }
-            .sorted { ($0.priority ?? .max) < ($1.priority ?? .max) }
+        return try await oauth.fetchModels(
+            baseURL: allowedBaseURL.absoluteString,
+            credentials: credentials,
+            clientVersion: clientVersion
+        )
     }
 
     private static func identityKey(for creds: JimuCodexCredentials) -> String {
@@ -462,9 +337,6 @@ public actor JimuCodexSubscription {
         let diskCreds = try await loadCredentials().normalized()
         let diskKey = Self.identityKey(for: diskCreds)
 
-        // If a previous rotation succeeded in OAuth for this exact account/token but `onRefresh`
-        // failed or was deferred during an account switch, retry `onRefresh` only while the store
-        // still holds this account/token.
         let current: JimuCodexCredentials
         if let pending = pendingSaves[diskKey],
            pending.sourceAccountID == diskCreds.accountID,
@@ -498,16 +370,12 @@ public actor JimuCodexSubscription {
         }
 
         let refreshed = try await refreshTask.value
-        // Retain rotated token per account/token identity BEFORE persisting so a transient error
-        // or account switch never loses a single-use refresh token.
         pendingSaves[key] = PendingSave(
             sourceAccountID: current.accountID,
             sourceRefreshToken: current.refreshToken,
             credentials: refreshed
         )
 
-        // Re-check the underlying store before invoking `onRefresh` so a late-finishing refresh
-        // for Account A never overwrites Account B after an account switch.
         if let latestDisk = try? await loadCredentials().normalized(),
            latestDisk.accountID == current.accountID,
            latestDisk.refreshToken == current.refreshToken
@@ -556,48 +424,138 @@ public actor JimuCodexSubscription {
     }
 }
 
-// MARK: - Encoding & Random Helpers
+// MARK: - Private Wire Types & FFI Trampoline
 
-private func randomBytes(count: Int) throws -> Data {
-    var bytes = Data(count: count)
-    let status = bytes.withUnsafeMutableBytes { buf -> OSStatus in
-        guard let base = buf.baseAddress else { return errSecAllocate }
-        return SecRandomCopyBytes(kSecRandomDefault, count, base)
+private struct WireCodexAuthRequest: Codable {
+    let url: String
+    let state: String
+    let codeVerifier: String
+    let redirectURI: String
+
+    enum CodingKeys: String, CodingKey {
+        case url
+        case state
+        case codeVerifier = "code_verifier"
+        case redirectURI = "redirect_uri"
     }
-    guard status == errSecSuccess else {
-        throw JimuError.internalError("SecRandomCopyBytes failed with status \(status)")
+
+    init(_ auth: JimuCodexAuthorization) {
+        self.url = auth.url.absoluteString
+        self.state = auth.state
+        self.codeVerifier = auth.codeVerifier
+        self.redirectURI = auth.redirectURI
     }
-    return bytes
 }
 
-private func encodeBase64URL(_ data: Data) -> String {
-    data.base64EncodedString()
-        .replacingOccurrences(of: "+", with: "-")
-        .replacingOccurrences(of: "/", with: "_")
-        .replacingOccurrences(of: "=", with: "")
-}
+private struct WireCodexCredentials: Codable {
+    let accessToken: String
+    let refreshToken: String?
+    let accountID: String?
+    let expiresAtMs: UInt64?
 
-private func decodeBase64URL(_ input: String) -> Data? {
-    let rem = input.count % 4
-    guard rem != 1 else { return nil }
-    var base64 = input
-        .replacingOccurrences(of: "-", with: "+")
-        .replacingOccurrences(of: "_", with: "/")
-    if rem != 0 {
-        base64 += String(repeating: "=", count: 4 - rem)
+    enum CodingKeys: String, CodingKey {
+        case accessToken = "access_token"
+        case refreshToken = "refresh_token"
+        case accountID = "account_id"
+        case expiresAtMs = "expires_at_ms"
     }
-    return Data(base64Encoded: base64)
+
+    init(_ creds: JimuCodexCredentials) {
+        self.accessToken = creds.accessToken
+        self.refreshToken = creds.refreshToken
+        self.accountID = creds.accountID
+        self.expiresAtMs = creds.expiresAt.map { UInt64(max(0, $0.timeIntervalSince1970 * 1000)) }
+    }
+
+    func toPublic() -> JimuCodexCredentials {
+        JimuCodexCredentials(
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            accountID: accountID,
+            expiresAt: expiresAtMs.map { Date(timeIntervalSince1970: Double($0) / 1000.0) }
+        )
+    }
 }
 
-private let formURLAllowedCharacters = CharacterSet(
-    charactersIn: "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-._~"
-)
+private struct WireExchangeRequest: Encodable {
+    let auth: WireCodexAuthRequest
+    let callback: String
+}
 
-private func encodeFormURL(_ pairs: [(String, String)]) -> Data {
-    let body = pairs.map { key, value in
-        let k = key.addingPercentEncoding(withAllowedCharacters: formURLAllowedCharacters) ?? key
-        let v = value.addingPercentEncoding(withAllowedCharacters: formURLAllowedCharacters) ?? value
-        return "\(k)=\(v)"
-    }.joined(separator: "&")
-    return Data(body.utf8)
+private struct WireFetchModelsRequest: Encodable {
+    let baseURL: String?
+    let credentials: WireCodexCredentials
+    let clientVersion: String
+
+    enum CodingKeys: String, CodingKey {
+        case baseURL = "base_url"
+        case credentials
+        case clientVersion = "client_version"
+    }
+}
+
+private struct WireOAuthErrorPayload: Decodable {
+    let kind: String
+    let statusCode: Int?
+    let message: String
+
+    enum CodingKeys: String, CodingKey {
+        case kind
+        case statusCode = "status_code"
+        case message
+    }
+}
+
+private struct WireOAuthFailure: Error {
+    let status: JimuStatus
+    let rawMessage: String?
+
+    var decoded: WireOAuthErrorPayload? {
+        guard let rawMessage, let data = rawMessage.data(using: .utf8) else { return nil }
+        return try? JSONDecoder().decode(WireOAuthErrorPayload.self, from: data)
+    }
+}
+
+private func mapOAuthError(_ failure: WireOAuthFailure, isRefresh: Bool) -> any Error {
+    guard let payload = failure.decoded else {
+        return mapStatusError(failure.status, message: failure.rawMessage)
+    }
+    switch payload.kind {
+    case "state_mismatch":
+        return JimuCodexOAuthError.stateMismatch
+    case "invalid_callback":
+        return JimuCodexOAuthError.invalidCallback
+    case "invalid_credentials":
+        return JimuCodexOAuthError.invalidCredentials
+    case "cancelled":
+        return JimuError.cancelled
+    default:
+        let code = payload.statusCode ?? 0
+        return isRefresh
+            ? JimuCodexOAuthError.refreshFailed(statusCode: code, message: payload.message)
+            : JimuCodexOAuthError.tokenExchangeFailed(statusCode: code, message: payload.message)
+    }
+}
+
+private final class OAuthResultContinuationBox: @unchecked Sendable {
+    let continuation: CheckedContinuation<String, any Error>
+
+    init(_ continuation: CheckedContinuation<String, any Error>) {
+        self.continuation = continuation
+    }
+}
+
+private let jimuOAuthResultDoneTrampoline: JimuResultDoneFn = { ctx, status, resultJSONPtr, errorPtr in
+    guard let ctx else { return }
+    let box = Unmanaged<OAuthResultContinuationBox>.fromOpaque(ctx).takeRetainedValue()
+    if status != JIMU_OK {
+        let errMsg = errorPtr.map { String(cString: $0) }
+        box.continuation.resume(throwing: WireOAuthFailure(status: status, rawMessage: errMsg))
+        return
+    }
+    guard let resultJSONPtr else {
+        box.continuation.resume(throwing: JimuError.internalError("Missing OAuth result payload"))
+        return
+    }
+    box.continuation.resume(returning: String(cString: resultJSONPtr))
 }

@@ -10,19 +10,19 @@ use crate::harness::{
     BackgroundTask, BoxEventStream, BoxFuture, CompactionCap, ContextMeterCap,
     ContextMeterSnapshot, HarnessCapabilities, HistoryMessage, McpCap, ModelOption, ModelPickerCap,
     NoticeLevel, PermissionModeCap, QueueCap, QueuedItem, RewindCap, RewindOutcome, RewindPoint,
-    SessionOption, SessionPickerCap, ShellCap, ShellCommandResult, SkillSummary, SkillsCap,
-    TasksCap, TuiEvent, TuiHarness, UsageStats, UserInput,
+    SessionMetadata, SessionOption, SessionPickerCap, ShellCap, ShellCommandResult, SkillSummary,
+    SkillsCap, TasksCap, TuiEvent, TuiHarness, UsageStats, UserInput,
 };
 use events::{
     KitEventTranslator, context_usage_to_snapshot, parts_to_user_input, queued_summary_to_item,
-    restore_history, user_input_to_parts,
+    restore_history, usage_summary_to_stats, user_input_to_parts,
 };
 use futures_channel::mpsc;
 use futures_core::Stream;
-use futures_util::StreamExt;
+use futures_util::{FutureExt, StreamExt};
 use jimu_agent::AgentMessage;
 use jimu_ai::{AssistantBlock, ContentPart, Message, Model, ThinkingLevel};
-use jimu_kit::KitSession;
+use jimu_kit::{KitSession, ModelResolver};
 use jimu_session::{SessionEntryPayload, SessionModelMetadata, SessionTreeNode};
 use jimu_tools::{MonitorManager, ProcessSessionManager};
 use std::collections::{HashSet, VecDeque};
@@ -57,6 +57,10 @@ enum DriverCommand {
         target_session_id: String,
         input: UserInput,
     },
+    WakeQueue,
+    Abort {
+        target_session_id: String,
+    },
     ReplaceSession(Arc<KitSession>),
 }
 
@@ -65,6 +69,8 @@ pub type ModelResolverFn = Arc<dyn Fn(&str, Option<&str>) -> Option<Model> + Sen
 pub type ThinkingLevelsFn = Arc<dyn Fn(&str, &str) -> Option<Vec<ThinkingLevel>> + Send + Sync>;
 pub type OnModelChangeFn = Arc<dyn Fn(&Model) + Send + Sync>;
 pub type OnThinkingChangeFn = Arc<dyn Fn(ThinkingLevel) + Send + Sync>;
+pub type ShellEnvOverlay = (Vec<(String, String)>, Vec<String>);
+pub type ShellEnvProviderFn = Arc<dyn Fn() -> ShellEnvOverlay + Send + Sync>;
 
 /// Cancellation-safe FIFO async mutex with direct permit handoff used to serialize session
 /// switches end-to-end (abort -> open/create -> tool shutdown -> harness swap).
@@ -195,11 +201,13 @@ pub struct JimuHarness {
     models: Vec<Model>,
     model_catalog: Option<ModelCatalogFn>,
     model_resolver: Option<ModelResolverFn>,
+    branch_model_resolver: Option<ModelResolver>,
     thinking_levels_resolver: Option<ThinkingLevelsFn>,
     on_model_change: Option<OnModelChangeFn>,
     on_thinking_change: Option<OnThinkingChangeFn>,
     shell_cwd: Option<std::path::PathBuf>,
-    serial: AtomicU64,
+    shell_env_provider: Option<ShellEnvProviderFn>,
+    serial: Arc<AtomicU64>,
 }
 
 impl JimuHarness {
@@ -224,17 +232,33 @@ impl JimuHarness {
             models: Vec::new(),
             model_catalog: None,
             model_resolver: None,
+            branch_model_resolver: None,
             thinking_levels_resolver: None,
             on_model_change: None,
             on_thinking_change: None,
             shell_cwd: None,
-            serial: AtomicU64::new(1),
+            shell_env_provider: None,
+            serial: Arc::new(AtomicU64::new(1)),
         }
     }
 
     /// Set the working directory used by `!` local shell commands.
     pub fn with_shell_cwd(mut self, cwd: std::path::PathBuf) -> Self {
         self.shell_cwd = Some(cwd);
+        self
+    }
+
+    /// Provide a dynamic environment overlay `(set_vars, removed_vars)` applied to `!` local
+    /// shell commands. Removed variables are stripped before `set_vars` are applied, and
+    /// `OSC7577_TOKEN` is always stripped.
+    pub fn with_shell_env_provider(mut self, provider: ShellEnvProviderFn) -> Self {
+        self.shell_env_provider = Some(provider);
+        self
+    }
+
+    /// Provide a branch model resolver used when `/rewind` restores a branch's recorded model.
+    pub fn with_branch_model_resolver(mut self, resolver: ModelResolver) -> Self {
+        self.branch_model_resolver = Some(resolver);
         self
     }
 
@@ -257,26 +281,34 @@ impl JimuHarness {
         }
         drop(gate);
         self.emit_context_snapshot();
+        self.emit_usage_snapshot();
         self.emit_queue_snapshot();
     }
 
     fn resolve_branch_model(&self, meta: Option<&SessionModelMetadata>) -> Option<Model> {
         let meta = meta?;
-        if let Some(model) = meta.to_full_model() {
-            return Some(model);
-        }
-        if let Some(resolver) = &self.model_resolver
-            && let Some(model) = resolver(
-                &format!("{}/{}", meta.provider, meta.model_id),
-                Some(&meta.provider),
-            )
+        if let Some(resolver) = &self.branch_model_resolver
+            && let Some(model) = resolver(meta)
         {
             return Some(model);
         }
-        self.models
-            .iter()
-            .find(|m| m.provider == meta.provider && m.id == meta.model_id)
-            .cloned()
+        let configured = self
+            .model_resolver
+            .as_ref()
+            .and_then(|resolver| {
+                resolver(
+                    &format!("{}/{}", meta.provider, meta.model_id),
+                    Some(&meta.provider),
+                )
+            })
+            .or_else(|| {
+                self.models
+                    .iter()
+                    .find(|m| m.provider == meta.provider && m.id == meta.model_id)
+                    .cloned()
+            })
+            .unwrap_or_else(|| self.session().model());
+        meta.resolve_model(Some(&configured))
     }
 
     /// Access the interaction sink for custom tools or middleware.
@@ -351,18 +383,13 @@ impl JimuHarness {
     }
 
     fn next_id(&self) -> String {
-        let n = self.serial.fetch_add(1, Ordering::Relaxed);
-        format!("jimu-tui-{n}")
+        next_serial_id(&self.serial)
     }
 
     fn emit_queue_snapshot(&self) {
-        let items: Vec<QueuedItem> = self
-            .session()
-            .pending_inputs()
-            .into_iter()
-            .map(queued_summary_to_item)
-            .collect();
-        self.sink.emit(TuiEvent::QueueChanged(items));
+        self.sink.emit(TuiEvent::QueueChanged(visible_queued_items(
+            &self.session(),
+        )));
     }
 
     fn emit_context_snapshot(&self) {
@@ -372,6 +399,12 @@ impl JimuHarness {
                     usage,
                 )));
         }
+    }
+
+    fn emit_usage_snapshot(&self) {
+        self.sink.emit(TuiEvent::UsageUpdate(usage_summary_to_stats(
+            &self.session().usage_summary(),
+        )));
     }
 
     fn active_process_manager(&self) -> Option<ProcessSessionManager> {
@@ -418,11 +451,13 @@ impl TuiHarness for JimuHarness {
             gate.cmd_tx = Some(cmd_tx);
         }
         self.emit_context_snapshot();
+        self.emit_usage_snapshot();
         self.emit_queue_snapshot();
         let session = self.session();
         let wake_rx = session.subscribe_background_wakeups();
         Box::pin(JimuEventStream {
             session,
+            serial: Arc::clone(&self.serial),
             event_tx,
             event_rx,
             turn_event_tx,
@@ -430,29 +465,38 @@ impl TuiHarness for JimuHarness {
             cmd_rx,
             wake_rx,
             active_turn: None,
-            pending_submits: VecDeque::new(),
         })
     }
 
     fn abort(&self) -> BoxFuture<'_, ()> {
         let session = self.session();
         Box::pin(async move {
+            let target_session_id = session.session_id();
+            {
+                let gate = self.submit_gate.lock().unwrap_or_else(|e| e.into_inner());
+                if let Some(tx) = gate.cmd_tx.clone() {
+                    let _ = tx.unbounded_send(DriverCommand::Abort { target_session_id });
+                }
+            }
+            session.clear_all_queues();
             session.abort().await;
+            session.clear_all_queues();
             self.emit_queue_snapshot();
             self.emit_context_snapshot();
+            self.emit_usage_snapshot();
         })
     }
 
     fn steer(&self, input: UserInput) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            let session = {
+            let (session, cmd_tx) = {
                 let gate = self.submit_gate.lock().unwrap_or_else(|e| e.into_inner());
                 if gate.switching {
                     return Err(
                         "Session switch in progress; retry after the switch completes".into(),
                     );
                 }
-                self.session()
+                (self.session(), gate.cmd_tx.clone())
             };
             let id = self.next_id();
             if input.images.is_empty() {
@@ -463,20 +507,23 @@ impl TuiHarness for JimuHarness {
                     .await;
             }
             self.emit_queue_snapshot();
+            if let Some(tx) = cmd_tx {
+                let _ = tx.unbounded_send(DriverCommand::WakeQueue);
+            }
             Ok(())
         })
     }
 
     fn follow_up(&self, input: UserInput) -> BoxFuture<'_, Result<(), String>> {
         Box::pin(async move {
-            let session = {
+            let (session, cmd_tx) = {
                 let gate = self.submit_gate.lock().unwrap_or_else(|e| e.into_inner());
                 if gate.switching {
                     return Err(
                         "Session switch in progress; retry after the switch completes".into(),
                     );
                 }
-                self.session()
+                (self.session(), gate.cmd_tx.clone())
             };
             let id = self.next_id();
             if input.images.is_empty() {
@@ -485,16 +532,36 @@ impl TuiHarness for JimuHarness {
                 session.follow_up_parts(id, user_input_to_parts(input), false);
             }
             self.emit_queue_snapshot();
+            if let Some(tx) = cmd_tx {
+                let _ = tx.unbounded_send(DriverCommand::WakeQueue);
+            }
             Ok(())
         })
     }
 
     fn initial_history(&self) -> Vec<HistoryMessage> {
-        restore_history(self.session().visible_messages()).0
+        restore_history(self.session().visible_messages())
     }
 
     fn initial_usage(&self) -> UsageStats {
-        restore_history(self.session().visible_messages()).1
+        usage_summary_to_stats(&self.session().usage_summary())
+    }
+
+    fn session_metadata(&self) -> SessionMetadata {
+        let session = self.session();
+        let model = session.model();
+        let session_id = self
+            .session_controller
+            .as_ref()
+            .and_then(|ctrl| ctrl.current_session_id())
+            .or_else(|| Some(session.session_id()));
+        SessionMetadata {
+            model_id: Some(model.id),
+            model_name: Some(model.name),
+            effort: Some(thinking_level_label(session.thinking_level())),
+            fast_mode: session.fast(),
+            session_id,
+        }
     }
 
     fn capabilities(&self) -> HarnessCapabilities<'_> {
@@ -536,13 +603,19 @@ impl ShellCap for JimuHarness {
             .shell_cwd
             .clone()
             .or_else(|| std::env::current_dir().ok());
+        let env_overlay = self.shell_env_provider.as_ref().map(|provider| provider());
         Box::pin(async move {
             let (tx, rx) = futures_channel::oneshot::channel();
             let cmd_clone = command.clone();
             std::thread::Builder::new()
                 .name("jimu-tui-bash".into())
                 .spawn(move || {
-                    let res = execute_local_shell(&cmd_clone, cwd.as_deref(), &cancel);
+                    let res = execute_local_shell(
+                        &cmd_clone,
+                        cwd.as_deref(),
+                        env_overlay.as_ref(),
+                        &cancel,
+                    );
                     let _ = tx.send(res);
                 })
                 .map_err(|err| format!("Failed to spawn shell worker: {err}"))?;
@@ -576,6 +649,7 @@ impl ShellCap for JimuHarness {
 fn execute_local_shell(
     command: &str,
     cwd: Option<&std::path::Path>,
+    env_overlay: Option<&ShellEnvOverlay>,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> Result<ShellCommandResult, String> {
     use std::io::Read;
@@ -596,6 +670,12 @@ fn execute_local_shell(
     };
     if let Some(dir) = cwd {
         cmd.current_dir(dir);
+    }
+    if let Some((set_vars, removed_vars)) = env_overlay {
+        for key in removed_vars {
+            cmd.env_remove(key);
+        }
+        cmd.envs(set_vars.iter().map(|(k, v)| (k.as_str(), v.as_str())));
     }
     cmd.env_remove(crate::engine::terminal::osc7577::OSC7577_TOKEN_ENV)
         .stdin(Stdio::null())
@@ -715,11 +795,7 @@ impl ContextMeterCap for JimuHarness {
 
 impl QueueCap for JimuHarness {
     fn pending_inputs(&self) -> Vec<QueuedItem> {
-        self.session()
-            .pending_inputs()
-            .into_iter()
-            .map(queued_summary_to_item)
-            .collect()
+        visible_queued_items(&self.session())
     }
 
     fn remove_queued(&self, id: &str) -> bool {
@@ -747,6 +823,7 @@ impl CompactionCap for JimuHarness {
         Box::pin(async move {
             let res = session.compact().await.map_err(|e| e.to_string())?;
             self.emit_context_snapshot();
+            self.emit_usage_snapshot();
             Ok(res.is_some())
         })
     }
@@ -771,16 +848,13 @@ impl SkillsCap for JimuHarness {
         self.session().reload_skills()
     }
 
-    fn invoke_skill(&self, name: &str, args: &str) -> Option<Result<String, String>> {
+    fn matches_invocation(&self, raw_input: &str) -> bool {
         let session = self.session();
         session.reload_skills();
-        let catalog = session.skills();
-        let skill = catalog.get(name)?;
-        Some(
-            skill
-                .render_invocation(args)
-                .map_err(|err| format!("Failed to load skill `{name}`: {err}")),
-        )
+        session
+            .skills()
+            .match_leading_invocation(raw_input)
+            .is_some()
     }
 }
 
@@ -901,6 +975,7 @@ impl RewindCap for JimuHarness {
                 .fork_with_model_resolver(&target, |meta| self.resolve_branch_model(meta))
                 .map_err(|e| e.to_string())?;
             self.emit_context_snapshot();
+            self.emit_usage_snapshot();
             self.emit_queue_snapshot();
             Ok(RewindOutcome::Rewound { draft: refill })
         })
@@ -1328,10 +1403,64 @@ fn build_rewind_points(tree: &[SessionTreeNode], leaf_id: Option<&str>) -> Vec<R
     out
 }
 
+fn next_serial_id(serial: &AtomicU64) -> String {
+    let n = serial.fetch_add(1, Ordering::Relaxed);
+    format!("jimu-tui-{n}")
+}
+
+fn visible_queued_items(session: &KitSession) -> Vec<QueuedItem> {
+    session
+        .pending_inputs()
+        .into_iter()
+        .filter(|q| !q.is_meta)
+        .map(queued_summary_to_item)
+        .collect()
+}
+
+fn emit_turn_telemetry(session: &KitSession, tx: &mpsc::UnboundedSender<TuiEvent>) {
+    if let Some(usage) = session.context_usage() {
+        let _ = tx.unbounded_send(TuiEvent::ContextUsageUpdate(context_usage_to_snapshot(
+            usage,
+        )));
+    }
+    let _ = tx.unbounded_send(TuiEvent::UsageUpdate(usage_summary_to_stats(
+        &session.usage_summary(),
+    )));
+    let _ = tx.unbounded_send(TuiEvent::QueueChanged(visible_queued_items(session)));
+}
+
+fn enqueue_steering_sync(session: &KitSession, id: String, input: UserInput) {
+    if input.images.is_empty() {
+        session.steer(id, input.text);
+    } else {
+        let _ = session
+            .steer_parts(id, user_input_to_parts(input), false)
+            .now_or_never();
+    }
+}
+
+async fn pump_kit_stream(
+    session: &KitSession,
+    mut stream: jimu_kit::KitEventStream<'_>,
+    tx: &mpsc::UnboundedSender<TuiEvent>,
+) {
+    let mut translator = KitEventTranslator::default();
+    let mut buf = Vec::new();
+    while let Some(ev) = stream.next().await {
+        translator.translate(ev, &mut buf);
+        for out in buf.drain(..) {
+            let _ = tx.unbounded_send(out);
+        }
+        emit_turn_telemetry(session, tx);
+    }
+    emit_turn_telemetry(session, tx);
+}
+
 /// Self-driving event stream that pumps `KitSession` turns inside `poll_next` without requiring
 /// `tokio::spawn`.
 struct JimuEventStream {
     session: Arc<KitSession>,
+    serial: Arc<AtomicU64>,
     event_tx: mpsc::UnboundedSender<TuiEvent>,
     event_rx: mpsc::UnboundedReceiver<TuiEvent>,
     turn_event_tx: mpsc::UnboundedSender<TuiEvent>,
@@ -1339,42 +1468,44 @@ struct JimuEventStream {
     cmd_rx: mpsc::UnboundedReceiver<DriverCommand>,
     wake_rx: mpsc::UnboundedReceiver<()>,
     active_turn: Option<BoxFuture<'static, ()>>,
-    pending_submits: VecDeque<UserInput>,
 }
 
 impl JimuEventStream {
-    fn start_foreground_turn(&mut self, input: UserInput) {
+    fn start_foreground_turn(&mut self, input: UserInput) -> bool {
         let session = self.session.clone();
         let tx = self.turn_event_tx.clone();
-        self.active_turn = Some(Box::pin(async move {
-            let parts = user_input_to_parts(input);
-            match session.prompt_parts_stream(parts) {
-                Ok(mut stream) => {
-                    let mut translator = KitEventTranslator::default();
-                    let mut buf = Vec::new();
-                    while let Some(ev) = stream.next().await {
-                        translator.translate(ev, &mut buf);
-                        for out in buf.drain(..) {
-                            let _ = tx.unbounded_send(out);
-                        }
-                        if let Some(usage) = session.context_usage() {
-                            let _ = tx.unbounded_send(TuiEvent::ContextUsageUpdate(
-                                context_usage_to_snapshot(usage),
-                            ));
-                        }
-                        let queue: Vec<QueuedItem> = session
-                            .pending_inputs()
-                            .into_iter()
-                            .map(queued_summary_to_item)
-                            .collect();
-                        let _ = tx.unbounded_send(TuiEvent::QueueChanged(queue));
-                    }
-                }
-                Err(err) => {
-                    let _ = tx.unbounded_send(TuiEvent::Error(err.to_string()));
-                }
+        let parts = user_input_to_parts(input);
+        match session.prompt_parts_stream_owned(parts, false) {
+            Ok(stream) => {
+                self.active_turn = Some(Box::pin(async move {
+                    pump_kit_stream(&session, stream, &tx).await;
+                }));
+                true
             }
-        }));
+            Err(err) => {
+                let _ = tx.unbounded_send(TuiEvent::Error(err.to_string()));
+                false
+            }
+        }
+    }
+
+    fn start_queued_turn(&mut self) -> bool {
+        let session = self.session.clone();
+        let tx = self.turn_event_tx.clone();
+        match session.run_queued_turn_stream_owned() {
+            Ok(Some(stream)) => {
+                let _ = tx.unbounded_send(TuiEvent::QueueChanged(visible_queued_items(&session)));
+                self.active_turn = Some(Box::pin(async move {
+                    pump_kit_stream(&session, stream, &tx).await;
+                }));
+                true
+            }
+            Ok(None) => false,
+            Err(err) => {
+                let _ = tx.unbounded_send(TuiEvent::Error(err.to_string()));
+                false
+            }
+        }
     }
 
     fn start_background_turn(&mut self) {
@@ -1382,20 +1513,8 @@ impl JimuEventStream {
         let tx = self.turn_event_tx.clone();
         self.active_turn = Some(Box::pin(async move {
             match session.run_background_turn() {
-                Ok(Some(mut stream)) => {
-                    let mut translator = KitEventTranslator::default();
-                    let mut buf = Vec::new();
-                    while let Some(ev) = stream.next().await {
-                        translator.translate(ev, &mut buf);
-                        for out in buf.drain(..) {
-                            let _ = tx.unbounded_send(out);
-                        }
-                        if let Some(usage) = session.context_usage() {
-                            let _ = tx.unbounded_send(TuiEvent::ContextUsageUpdate(
-                                context_usage_to_snapshot(usage),
-                            ));
-                        }
-                    }
+                Ok(Some(stream)) => {
+                    pump_kit_stream(&session, stream, &tx).await;
                 }
                 Ok(None) => {}
                 Err(err) => {
@@ -1412,7 +1531,8 @@ impl Stream for JimuEventStream {
     fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let this = self.get_mut();
         loop {
-            // 1. Drain any pending driver commands (foreground submits or session swaps).
+            // 1. Drain ready driver commands in order.
+            let mut ready_submits: Vec<UserInput> = Vec::new();
             while let Poll::Ready(Some(cmd)) = Pin::new(&mut this.cmd_rx).poll_next(cx) {
                 match cmd {
                     DriverCommand::Submit {
@@ -1420,13 +1540,25 @@ impl Stream for JimuEventStream {
                         input,
                     } => {
                         if target_session_id == this.session.session_id() {
-                            this.pending_submits.push_back(input);
+                            ready_submits.push(input);
                         } else {
                             let _ = this.event_tx.unbounded_send(TuiEvent::SessionNotice {
                                 level: NoticeLevel::Warning,
                                 message: "Message was not sent because the active session changed"
                                     .into(),
                             });
+                        }
+                    }
+                    DriverCommand::WakeQueue => {
+                        // Waking `poll_next` is sufficient; step 4 drains queued inputs when idle.
+                    }
+                    DriverCommand::Abort { target_session_id } => {
+                        if target_session_id == this.session.session_id() {
+                            ready_submits.clear();
+                            this.session.clear_all_queues();
+                            let _ = this.event_tx.unbounded_send(TuiEvent::QueueChanged(
+                                visible_queued_items(&this.session),
+                            ));
                         }
                     }
                     DriverCommand::ReplaceSession(next) => {
@@ -1436,8 +1568,8 @@ impl Stream for JimuEventStream {
                         let (turn_event_tx, turn_event_rx) = mpsc::unbounded();
                         this.turn_event_tx = turn_event_tx;
                         this.turn_event_rx = turn_event_rx;
-                        if !this.pending_submits.is_empty() {
-                            this.pending_submits.clear();
+                        if !ready_submits.is_empty() {
+                            ready_submits.clear();
                             let _ = this.event_tx.unbounded_send(TuiEvent::SessionNotice {
                                 level: NoticeLevel::Warning,
                                 message:
@@ -1458,10 +1590,30 @@ impl Stream for JimuEventStream {
                 this.active_turn = None;
             }
 
-            // 3. Start next foreground submit or background wakeup when idle.
+            // 3. Dispatch ready submits: run directly when completely idle, otherwise enqueue
+            //    as steering to preserve strict FIFO ordering with in-flight or queued inputs.
+            let mut started_turn = false;
+            for input in ready_submits {
+                if this.active_turn.is_none() && !this.session.has_queued_inputs() {
+                    if this.start_foreground_turn(input) {
+                        started_turn = true;
+                    }
+                } else {
+                    enqueue_steering_sync(&this.session, next_serial_id(&this.serial), input);
+                    let _ =
+                        this.event_tx
+                            .unbounded_send(TuiEvent::QueueChanged(visible_queued_items(
+                                &this.session,
+                            )));
+                }
+            }
+            if started_turn {
+                continue;
+            }
+
+            // 4. When idle, prioritize queued steering/follow-up turns before background wakeups.
             if this.active_turn.is_none() {
-                if let Some(input) = this.pending_submits.pop_front() {
-                    this.start_foreground_turn(input);
+                if this.session.has_queued_inputs() && this.start_queued_turn() {
                     continue;
                 }
                 if let Poll::Ready(Some(())) = Pin::new(&mut this.wake_rx).poll_next(cx) {
@@ -1470,7 +1622,7 @@ impl Stream for JimuEventStream {
                 }
             }
 
-            // 4. Deliver any queued turn events, then global/host events.
+            // 5. Deliver any queued turn events, then global/host events.
             match Pin::new(&mut this.turn_event_rx).poll_next(cx) {
                 Poll::Ready(Some(ev)) => return Poll::Ready(Some(ev)),
                 Poll::Ready(None) | Poll::Pending => {}

@@ -2238,6 +2238,7 @@ impl DurableEngine {
             api: model.api.clone(),
             provider: model.provider.clone(),
             model: model.id.clone(),
+            endpoint: Some(jimu_ai::endpoint_hash(&model.base_url)),
             response_id: None,
             thinking_level: Some(self.config.thinking_level),
             usage: Usage::default(),

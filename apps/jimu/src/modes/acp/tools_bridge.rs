@@ -1,9 +1,13 @@
-use crate::acp::{
-    edits::{self, Change},
-    rpc::{CLIENT_TIMEOUT, Peer},
-    schema::v1 as acp,
-    session::{Metadata, Mode},
-    turn::content_block,
+use crate::{
+    acp::{
+        edits::{self, Change},
+        rpc::{CLIENT_TIMEOUT, Peer},
+        schema::v1 as acp,
+        session::{Metadata, Mode},
+        turn::content_block,
+    },
+    hooks::{HookPermissionOverride, HookPermissionOverrides},
+    tools::{ToolPermissionClass, classify_tool_permission},
 };
 use jimu_agent::{
     AfterToolCallCtx, AfterToolCallResult, AgentMiddleware, AgentTool, AgentToolResult,
@@ -48,6 +52,7 @@ pub(crate) struct Bridge {
     roots: Vec<PathBuf>,
     skills: Mutex<SkillCatalog>,
     permissions: Mutex<HashMap<Permission, bool>>,
+    hook_overrides: HookPermissionOverrides,
     calls: Mutex<HashMap<String, Call>>,
     builtins: Mutex<HashSet<String>>,
     turn: Mutex<Option<CancelToken>>,
@@ -61,6 +66,7 @@ impl Bridge {
         capabilities: acp::ClientCapabilities,
         peer: Arc<Peer>,
         web_fetch: Option<Arc<WebFetchTool>>,
+        hook_overrides: HookPermissionOverrides,
     ) -> Self {
         let roots = std::iter::once(&meta.cwd)
             .chain(&meta.additional_directories)
@@ -77,6 +83,7 @@ impl Bridge {
             skills: Mutex::default(),
             mode: Mutex::new(meta.mode),
             permissions: Mutex::default(),
+            hook_overrides,
             calls: Mutex::default(),
             builtins: Mutex::default(),
             turn: Mutex::default(),
@@ -165,12 +172,12 @@ impl Bridge {
     }
 
     fn local_permission(&self, name: &str) -> Option<Permission> {
-        match name {
-            "tool_search" | "exec" | "call_tool" => None, // Their delegated tools pass through this middleware.
-            _ if !self.is_builtin(name) => Some(Permission::Tool(name.into())),
-            "read" | "find" | "grep" | "web_fetch" => None,
-            "write" | "edit" | "apply_patch" => Some(Permission::Files),
-            _ => Some(Permission::Execute),
+        match classify_tool_permission(name) {
+            ToolPermissionClass::Gateway => None, // Their delegated tools pass through this middleware.
+            ToolPermissionClass::ReadOnly if self.is_builtin(name) => None,
+            ToolPermissionClass::Edit if self.is_builtin(name) => Some(Permission::Files),
+            ToolPermissionClass::Execute if self.is_builtin(name) => Some(Permission::Execute),
+            _ => Some(Permission::Tool(name.into())),
         }
     }
 
@@ -180,13 +187,15 @@ impl Bridge {
         permission: &Permission,
         mode: Mode,
         inside: bool,
+        force_ask: bool,
         cancel: &CancelToken,
     ) -> Result<(), String> {
-        if mode == Mode::Plan && !matches!(permission, Permission::WebFetch(_)) {
+        if !force_ask && mode == Mode::Plan && !matches!(permission, Permission::WebFetch(_)) {
             return Err("Plan mode allows inspection only. Present a plan without changing files or running commands.".into());
         }
-        if mode == Mode::Bypass
-            || (mode == Mode::AcceptEdits && *permission == Permission::Files && inside)
+        if !force_ask
+            && (mode == Mode::Bypass
+                || (mode == Mode::AcceptEdits && *permission == Permission::Files && inside))
         {
             return Ok(());
         }
@@ -219,12 +228,13 @@ impl Bridge {
             }
             _ => permission.clone(),
         };
-        if let Some(allowed) = self
-            .permissions
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&scope)
-            .copied()
+        if !force_ask
+            && let Some(allowed) = self
+                .permissions
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&scope)
+                .copied()
         {
             return if allowed {
                 Ok(())
@@ -321,6 +331,7 @@ impl Bridge {
         args: &Value,
         cancel: &CancelToken,
     ) -> Result<(), String> {
+        let hook_override = self.hook_overrides.take(id);
         if matches!(name, "call_tool" | "exec") {
             return Ok(());
         }
@@ -348,8 +359,18 @@ impl Bridge {
         if let Some(failure) = failure {
             return Err(failure);
         }
-        if let Some(permission) = permission {
-            self.approve(id, &permission, mode, inside, cancel).await?;
+        match hook_override {
+            Some(HookPermissionOverride::Allow) => {}
+            Some(HookPermissionOverride::Ask) => {
+                let perm = permission.unwrap_or_else(|| Permission::Tool(name.into()));
+                self.approve(id, &perm, mode, inside, true, cancel).await?;
+            }
+            None => {
+                if let Some(permission) = permission {
+                    self.approve(id, &permission, mode, inside, false, cancel)
+                        .await?;
+                }
+            }
         }
         if let Some(web_fetch) = self.web_fetch.as_ref().filter(|_| name == "web_fetch") {
             let url = args["url"].as_str().ok_or("Enter an HTTP or HTTPS URL")?;
@@ -358,14 +379,17 @@ impl Bridge {
                 .await
                 .map_err(|error| error.to_string())?
             {
-                self.approve(
-                    id,
-                    &Permission::WebFetch(origin.clone()),
-                    mode,
-                    inside,
-                    cancel,
-                )
-                .await?;
+                if hook_override != Some(HookPermissionOverride::Allow) {
+                    self.approve(
+                        id,
+                        &Permission::WebFetch(origin.clone()),
+                        mode,
+                        inside,
+                        false,
+                        cancel,
+                    )
+                    .await?;
+                }
                 let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
                 let call = calls.get_mut(id).ok_or("Tool call state missing.")?;
                 call.private_origin = Some(origin);
@@ -878,7 +902,7 @@ impl AgentMiddleware for Bridge {
                 json!([request.endpoint, request.server_label, request.name])
             ));
             let decision = self
-                .approve(&request.id, &scope, mode, false, &cancel)
+                .approve(&request.id, &scope, mode, false, false, &cancel)
                 .await;
             self.finish(
                 &request.id,

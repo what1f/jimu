@@ -1519,7 +1519,7 @@ async fn rpc_skills_hot_reload_between_turns() {
     assert!(
         second.contains("# Skills changed")
             && second.contains("<name>hot-skill</name>")
-            && second.contains("<skill_mention name=\\\"hot-skill\\\""),
+            && second.contains("<skill name=\\\"hot-skill\\\""),
         "{second}"
     );
 }
@@ -2133,4 +2133,252 @@ async fn resume_and_session_resolve_ids_and_allow_concurrent_open() {
 
     assert!(first.close_stdin_and_wait().await.success());
     assert!(second.close_stdin_and_wait().await.success());
+}
+
+#[tokio::test]
+async fn rpc_resume_preserves_provider_metadata_cli_overrides_and_live_queue_truth() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let base_url = format!("http://{addr}/v1");
+    let recorded = Arc::new(Mutex::new(Vec::<Value>::new()));
+    let srv_rec = Arc::clone(&recorded);
+
+    let srv = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept");
+        let body = read_http_request_body(&mut socket).await;
+        if let Ok(json_body) = serde_json::from_str::<Value>(&body) {
+            srv_rec.lock().unwrap().push(json_body);
+        }
+        let sse = format!(
+            "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+            json!({
+                "id": "chatcmpl-meta",
+                "choices": [{
+                    "index": 0,
+                    "delta": { "content": "ok-1" },
+                    "finish_reason": Value::Null
+                }]
+            }),
+            json!({
+                "id": "chatcmpl-meta",
+                "choices": [{
+                    "index": 0,
+                    "delta": {},
+                    "finish_reason": "stop"
+                }],
+                "usage": { "prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12 }
+            })
+        );
+        write_sse_headers(&mut socket).await;
+        socket.write_all(sse.as_bytes()).await.expect("write sse");
+        socket.flush().await.expect("flush sse");
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let home = dir.path().join("home");
+    let cwd = dir.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    std::fs::write(
+        home.join("providers.json"),
+        json!({
+            "custom": {
+                "api": "openai-completions",
+                "base_url": base_url,
+                "models": [{
+                    "id": "custom-m1",
+                    "name": "Custom Display Name",
+                    "context_window": 64000,
+                    "max_output_tokens": 8192,
+                    "thinking_levels": ["low", "medium"],
+                    "cost": {
+                        "input": 1.5,
+                        "output": 3.0,
+                        "cache_read": 0.2,
+                        "cache_write": 0.4
+                    },
+                    "compat": {
+                        "max_tokens_field": "max_tokens"
+                    }
+                }]
+            }
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let session_path = home.join("sessions/resume-meta.jsonl");
+    let home_str = home.to_string_lossy().into_owned();
+    let cwd_str = cwd.to_string_lossy().into_owned();
+    let session_str = session_path.to_string_lossy().into_owned();
+
+    // 1. Open and persist a turn using providers.json model metadata.
+    {
+        let mut p1 = RpcClientProc::spawn(&[
+            "--mode",
+            "rpc",
+            "--cwd",
+            &cwd_str,
+            "--jimu-home",
+            &home_str,
+            "--no-tools",
+            "--provider",
+            "custom",
+            "--model",
+            "custom-m1",
+            "--thinking",
+            "low",
+            "--fast",
+            "off",
+            "--session",
+            &session_str,
+        ]);
+        p1.send_json(&json!({ "id": "p1", "type": "prompt", "message": "hello" }))
+            .await;
+        assert_eq!(p1.read_response_for("p1").await.0["success"], true);
+        while p1.next_record().await.get("type").and_then(Value::as_str) != Some("agent_settled") {}
+        assert!(p1.close_stdin_and_wait().await.success());
+    }
+    srv.await.unwrap();
+    {
+        let reqs = recorded.lock().unwrap();
+        assert_eq!(reqs.len(), 1);
+        assert_eq!(reqs[0]["model"], "custom-m1", "{}", reqs[0]);
+        assert_eq!(reqs[0]["reasoning_effort"], "low", "{}", reqs[0]);
+    }
+
+    // 2. Resume without --provider/--model, applying CLI --thinking/--fast/--max-output-tokens
+    //    and verifying display name, cost, compat, default steering_mode, and live queue truth.
+    {
+        let mut p2 = RpcClientProc::spawn(&[
+            "--mode",
+            "rpc",
+            "--cwd",
+            &cwd_str,
+            "--jimu-home",
+            &home_str,
+            "--no-tools",
+            "--thinking",
+            "medium",
+            "--fast",
+            "on",
+            "--max-output-tokens",
+            "2048",
+            "--session",
+            &session_str,
+        ]);
+        p2.send_json(&json!({ "id": "st1", "type": "get_state" }))
+            .await;
+        let (st1, _) = p2.read_response_for("st1").await;
+        assert_eq!(st1["success"], true, "{st1}");
+        let data = &st1["data"];
+        assert_eq!(data["model"]["name"], "Custom Display Name");
+        assert_eq!(data["model"]["cost"]["input"], 1.5);
+        assert_eq!(data["model"]["cost"]["output"], 3.0);
+        assert_eq!(data["model"]["compat"]["max_tokens_field"], "max_tokens");
+        assert_eq!(data["model"]["max_output_tokens"], 2048);
+        assert_eq!(data["thinking_level"], "medium");
+        assert_eq!(data["fast"], true);
+        assert_eq!(data["steering_mode"], "all");
+
+        // Verify queue counting & clear_queue read directly from KitSession (filtering is_meta).
+        p2.send_json(&json!({ "id": "q1", "type": "steer", "message": "steer-visible" }))
+            .await;
+        assert_eq!(p2.read_response_for("q1").await.0["success"], true);
+        p2.send_json(&json!({ "id": "q2", "type": "follow_up", "message": "follow-visible" }))
+            .await;
+        assert_eq!(p2.read_response_for("q2").await.0["success"], true);
+        p2.send_json(&json!({
+            "id": "q3",
+            "type": "follow_up",
+            "message": "follow-hidden",
+            "is_meta": true
+        }))
+        .await;
+        assert_eq!(p2.read_response_for("q3").await.0["success"], true);
+
+        p2.send_json(&json!({ "id": "st2", "type": "get_state" }))
+            .await;
+        let (st2, _) = p2.read_response_for("st2").await;
+        assert_eq!(st2["data"]["pending_message_count"], 2, "{st2}");
+
+        p2.send_json(&json!({ "id": "cq", "type": "clear_queue" }))
+            .await;
+        let (cq, _) = p2.read_response_for("cq").await;
+        assert_eq!(cq["data"]["steering"], json!(["steer-visible"]), "{cq}");
+        assert_eq!(cq["data"]["follow_up"], json!(["follow-visible"]), "{cq}");
+
+        p2.send_json(&json!({ "id": "st3", "type": "get_state" }))
+            .await;
+        let (st3, _) = p2.read_response_for("st3").await;
+        assert_eq!(st3["data"]["pending_message_count"], 0, "{st3}");
+
+        assert!(p2.close_stdin_and_wait().await.success());
+    }
+}
+
+#[test]
+fn continue_session_skips_archived_meta_and_orders_newest_first() {
+    use jimu_agent::AgentMessage;
+    use jimu_ai::Message;
+    use jimu_session::{
+        JsonlSessionStore, SessionEntry, SessionEntryPayload, SessionHeader, SessionStore,
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let sessions_dir = dir.path().join("sessions");
+    let cwd = dir.path().join("project");
+    std::fs::create_dir_all(&sessions_dir).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+
+    let write_session = |id: &str, ts: u64, text: &str, archived: bool| {
+        let path = sessions_dir.join(format!("{id}.jsonl"));
+        let store = JsonlSessionStore::new(&path);
+        store
+            .write_header(&SessionHeader {
+                version: 1,
+                id: id.to_owned(),
+                created_at: ts,
+                cwd: Some(cwd.display().to_string()),
+                parent_session: None,
+                initial_model: None,
+                initial_thinking: None,
+                initial_fast: None,
+            })
+            .unwrap();
+        store
+            .append_entry(&SessionEntry {
+                id: format!("e-{id}"),
+                parent_id: None,
+                timestamp: ts,
+                payload: SessionEntryPayload::Message {
+                    message: AgentMessage::Llm(Message::User(jimu_ai::UserMessage::text(text, ts))),
+                },
+            })
+            .unwrap();
+        if archived {
+            std::fs::write(
+                sessions_dir.join(format!("{id}.meta.json")),
+                json!({
+                    "session_id": id,
+                    "title": text,
+                    "archived": true,
+                    "updated_at": ts
+                })
+                .to_string(),
+            )
+            .unwrap();
+        }
+    };
+
+    write_session("older-active", 1_000, "still active", false);
+    write_session("newer-archived", 2_000, "archived session", true);
+
+    let latest = jimu::find_latest_session_for_cwd(&sessions_dir, &cwd).expect("latest");
+    assert_eq!(latest.0, "older-active");
+
+    let all = jimu::session::scan_session_records(&sessions_dir, Some(&cwd), true);
+    let ids: Vec<&str> = all.iter().map(|r| r.id.as_str()).collect();
+    assert_eq!(ids, vec!["newer-archived", "older-active"]);
+    assert!(all[0].archived);
+    assert!(!all[1].archived);
 }

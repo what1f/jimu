@@ -73,6 +73,17 @@ pub struct UsageStats {
     pub cost_usd: f64,
 }
 
+/// Read-only snapshot of active session metadata exposed independently of [`ModelPickerCap`]
+/// and [`SessionPickerCap`] so single-model hosts still populate status chrome accurately.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SessionMetadata {
+    pub model_id: Option<String>,
+    pub model_name: Option<String>,
+    pub effort: Option<String>,
+    pub fast_mode: bool,
+    pub session_id: Option<String>,
+}
+
 /// Severity for a system/session notification block.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum NoticeLevel {
@@ -277,6 +288,24 @@ pub trait TuiHarness: Send + Sync {
     /// Return initial cumulative usage (e.g. when restoring an existing session).
     fn initial_usage(&self) -> UsageStats {
         UsageStats::default()
+    }
+
+    /// Return read-only active session metadata (model, effort, fast mode, session id).
+    ///
+    /// Defaults to reading [`ModelPickerCap`] and [`SessionPickerCap`] when available so existing
+    /// custom harnesses continue working unchanged.
+    fn session_metadata(&self) -> SessionMetadata {
+        let caps = self.capabilities();
+        let model = caps.model_picker.map(|cap| cap.current_model());
+        SessionMetadata {
+            model_id: model.as_ref().map(|m| m.id.clone()),
+            model_name: model.map(|m| m.name),
+            effort: caps
+                .model_picker
+                .and_then(|cap| cap.current_thinking_level()),
+            fast_mode: caps.model_picker.is_some_and(|cap| cap.fast_mode()),
+            session_id: caps.session_picker.and_then(|cap| cap.current_session_id()),
+        }
     }
 
     /// Expose optional capabilities supported by this harness. Unimplemented capabilities

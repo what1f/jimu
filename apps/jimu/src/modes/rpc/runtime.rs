@@ -7,25 +7,28 @@ use crate::args::{CliArgs, CliMode};
 use futures_util::StreamExt;
 use jimu::hooks::{HookPermissionOverride, HookPermissionOverrides, HookRuntime};
 use jimu::mcp::{McpHub, McpServerEntry, has_cwd_dependent_stdio};
-use jimu::providers::ProviderStore;
+use jimu::providers::{CatalogRefresh, ProviderStore, clamp_thinking_level_for_model};
 use jimu::session::{
-    BuiltWorkspaceTools, HostConfig, apply_session_model_on_open, build_auth_provider,
-    build_http_transport, canonical_jsonl_path, has_existing_session_content, paths_same_dir,
+    BuiltWorkspaceTools, HostConfig, SessionOpenOverrides, apply_model_endpoint_overrides,
+    apply_session_model_on_open, build_auth_provider, build_http_transport, canonical_jsonl_path,
+    has_existing_session_content, paths_same_dir, reload_session_extensions,
     resolve_existing_session_cwd, resolve_model_metadata, set_model_atomic, validate_base_url,
 };
+use jimu::tools::{PermissionMode, tool_requires_approval};
 use jimu_agent::{
     AgentEvent, AgentMessage, AgentMiddleware, BeforeToolCallCtx, BeforeToolCallResult, QueueMode,
+    QueuedInputKind,
 };
 use jimu_ai::{
     ApiKind, AssistantMessageEvent, BoxFuture, CancelToken, ContentPart, HttpTransport,
     ImageContent, Message, Model, StopReason, StreamProvider, TextContent,
 };
-use jimu_kit::{CALL_TOOL_NAME, CODEMODE_EXEC_TOOL_NAME, KitError, KitEvent, KitSession};
+use jimu_kit::{KitError, KitEvent, KitSession};
 use jimu_session::{
     CompactionConfig, JsonlSessionStore, MemorySessionStore, SessionEvent, SessionStore,
 };
 use serde_json::{Value, json};
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -44,66 +47,14 @@ fn find_active_branch_model(
         .initial_model
         .filter(|m| m.provider == provider && m.model_id == model_id);
     for entry in session.active_branch() {
-        if let jimu_session::SessionEntryPayload::ModelChange {
-            provider: p,
-            model_id: id,
-            api,
-            base_url,
-            context_window,
-            max_output_tokens,
-            supports_images,
-            supports_reasoning,
-        } = entry.payload
-            && p == provider
-            && id == model_id
+        if let Some(meta) = entry.payload.model_change_metadata()
+            && meta.provider == provider
+            && meta.model_id == model_id
         {
-            matched = Some(jimu_session::SessionModelMetadata {
-                provider: p,
-                model_id: id,
-                api,
-                base_url,
-                context_window,
-                max_output_tokens,
-                supports_images,
-                supports_reasoning,
-            });
+            matched = Some(meta);
         }
     }
     resolve_model_metadata(matched.as_ref(), store)
-}
-
-#[allow(clippy::too_many_arguments)]
-fn build_model(
-    store: &ProviderStore,
-    provider: &str,
-    model_id: &str,
-    api_override: Option<ApiKind>,
-    base_url_override: Option<String>,
-    context_window: Option<u32>,
-    max_output_tokens: Option<u32>,
-    supports_images: Option<bool>,
-    supports_reasoning: Option<bool>,
-) -> Model {
-    let mut model = store.model(provider, model_id);
-    if let Some(api) = api_override {
-        model.api = api;
-    }
-    if let Some(url) = base_url_override {
-        model.base_url = url;
-    }
-    if let Some(cw) = context_window {
-        model.context_window = cw;
-    }
-    if let Some(mo) = max_output_tokens {
-        model.max_output_tokens = mo;
-    }
-    if let Some(si) = supports_images {
-        model.supports_images = si;
-    }
-    if let Some(sr) = supports_reasoning {
-        model.supports_reasoning = sr;
-    }
-    model
 }
 
 fn build_content_parts(message: String, images: Option<Vec<RpcImageInput>>) -> Vec<ContentPart> {
@@ -134,16 +85,17 @@ struct PendingApprovalResolution {
 
 struct RpcApprovalController {
     enabled: AtomicBool,
-    permission_mode: Mutex<String>,
+    permission_mode: Mutex<PermissionMode>,
     pending: Mutex<HashMap<String, oneshot::Sender<PendingApprovalResolution>>>,
     writer: JsonlWriter,
 }
 
 impl RpcApprovalController {
-    fn new(initial_mode: String, writer: JsonlWriter) -> Self {
+    fn new(initial_mode: &str, writer: JsonlWriter) -> Self {
+        let mode = PermissionMode::parse(initial_mode).unwrap_or(PermissionMode::Default);
         Self {
             enabled: AtomicBool::new(false),
-            permission_mode: Mutex::new(initial_mode),
+            permission_mode: Mutex::new(mode),
             pending: Mutex::new(HashMap::new()),
             writer,
         }
@@ -157,23 +109,23 @@ impl RpcApprovalController {
         self.enabled.store(enabled, Ordering::Release);
     }
 
-    fn permission_mode(&self) -> String {
-        self.permission_mode
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone()
-    }
-
-    fn set_permission_mode(&self, mode: &str) -> Result<(), String> {
-        if !matches!(mode, "default" | "acceptEdits" | "bypassPermissions") {
-            return Err(format!(
-                "unsupported permission mode `{mode}` (expected default, acceptEdits, or bypassPermissions)"
-            ));
-        }
+    fn permission_mode_enum(&self) -> PermissionMode {
         *self
             .permission_mode
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = mode.to_owned();
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn permission_mode(&self) -> String {
+        self.permission_mode_enum().as_str().to_owned()
+    }
+
+    fn set_permission_mode(&self, mode: &str) -> Result<(), String> {
+        let parsed = PermissionMode::parse(mode)?;
+        *self
+            .permission_mode
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = parsed;
         Ok(())
     }
 
@@ -229,36 +181,8 @@ impl RpcApprovalController {
     }
 }
 
-fn rpc_tool_requires_approval(
-    mode: &str,
-    tool_name: &str,
-    enabled_builtins: &HashSet<String>,
-) -> bool {
-    if mode == "bypassPermissions" {
-        return false;
-    }
-    let is_builtin = enabled_builtins.contains(tool_name);
-    if is_builtin
-        && matches!(
-            tool_name,
-            "read" | "find" | "grep" | "sleep" | "web_fetch" | "exec"
-        )
-    {
-        return false;
-    }
-    if matches!(tool_name, "tool_search" | "call_tool") {
-        return false;
-    }
-    if mode == "acceptEdits" && is_builtin && matches!(tool_name, "write" | "edit" | "apply_patch")
-    {
-        return false;
-    }
-    true
-}
-
 struct RpcApprovalMiddleware {
     controller: Arc<RpcApprovalController>,
-    enabled_builtins: Arc<HashSet<String>>,
     hook_overrides: HookPermissionOverrides,
 }
 
@@ -301,10 +225,10 @@ impl AgentMiddleware for RpcApprovalMiddleware {
             let needs_approval = match hook_override {
                 Some(HookPermissionOverride::Allow) => false,
                 Some(HookPermissionOverride::Ask) => true,
-                None => {
-                    let mode = self.controller.permission_mode();
-                    rpc_tool_requires_approval(&mode, &ctx.tool_call.name, &self.enabled_builtins)
-                }
+                None => tool_requires_approval(
+                    &ctx.tool_call.name,
+                    self.controller.permission_mode_enum(),
+                ),
             };
             if !needs_approval {
                 return None;
@@ -368,6 +292,7 @@ struct SessionRuntimeState {
 }
 
 struct RpcWorkspace {
+    _catalog: CatalogRefresh,
     host: HostConfig,
     transport: Arc<dyn HttpTransport>,
     provider_store: Arc<ProviderStore>,
@@ -380,6 +305,7 @@ impl RpcWorkspace {
     fn open(host: HostConfig) -> Result<Self, String> {
         let transport = build_http_transport(host.transport_override.clone(), &host.env);
         let provider_store = Arc::new(ProviderStore::new(host.provider_store_config()));
+        let _catalog = provider_store.refresh_in_background(Arc::clone(&transport));
         for warning in provider_store.warnings() {
             eprintln!("warning: {warning}");
         }
@@ -388,7 +314,7 @@ impl RpcWorkspace {
             Arc::clone(&provider_store),
             Arc::clone(&transport),
             host.provider_override.clone(),
-            true,
+            host.provider_override.is_some(),
             true,
         );
 
@@ -401,6 +327,7 @@ impl RpcWorkspace {
         ));
 
         Ok(Self {
+            _catalog,
             host,
             transport,
             provider_store,
@@ -425,7 +352,17 @@ impl RpcWorkspace {
                 model = self.provider_store.startup_model();
             }
             if let Some(model) = model {
-                set_model_atomic(session, model)?;
+                set_model_atomic(session, model.clone())?;
+                let clamped = clamp_thinking_level_for_model(
+                    &self.provider_store,
+                    &model,
+                    session.thinking_level(),
+                );
+                if clamped != session.thinking_level() {
+                    session
+                        .set_thinking_level(clamped)
+                        .map_err(|e| e.to_string())?;
+                }
             }
         }
         Ok(())
@@ -440,8 +377,6 @@ pub struct RpcRuntime {
     no_session: bool,
     compaction_config: Mutex<CompactionConfig>,
     state: Mutex<SessionRuntimeState>,
-    queued_steering: Arc<Mutex<VecDeque<(String, String)>>>,
-    queued_follow_up: Arc<Mutex<VecDeque<(String, String)>>>,
     active_run: AsyncMutex<Option<ActiveRunTask>>,
     active_compaction: AsyncMutex<Option<ActiveCompactionTask>>,
     writer: JsonlWriter,
@@ -498,10 +433,11 @@ impl RpcRuntime {
         }
 
         let approval = Arc::new(RpcApprovalController::new(
-            host.initial_mode.clone(),
+            &host.initial_mode,
             writer.clone(),
         ));
         let explicit_model_override = host.provider.is_some() || host.explicit_model.is_some();
+        let open_overrides = host.open_overrides();
         let (session, built_tools, command_tool_names) = match build_kit_session(
             host,
             &session_cwd,
@@ -515,12 +451,10 @@ impl RpcRuntime {
             compaction.clone(),
             initial_model,
             !explicit_model_override,
-            host.api.clone(),
-            host.base_url.clone(),
-            host.context_window,
+            &open_overrides,
             host.thinking,
             host.fast,
-            QueueMode::OneAtATime,
+            QueueMode::All,
             QueueMode::OneAtATime,
             None,
             startup_cancel.clone(),
@@ -558,8 +492,6 @@ impl RpcRuntime {
                 session_file,
                 cwd: session_cwd,
             }),
-            queued_steering: Arc::new(Mutex::new(VecDeque::new())),
-            queued_follow_up: Arc::new(Mutex::new(VecDeque::new())),
             active_run: AsyncMutex::new(None),
             active_compaction: AsyncMutex::new(None),
             writer,
@@ -640,21 +572,15 @@ impl RpcRuntime {
                     .send_json(&RpcResponse::ok(id, command_name, None));
             }
             RpcCommand::ClearQueue => {
-                self.current_session().clear_all_queues();
-                let steering: Vec<String> = self
-                    .queued_steering
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .drain(..)
-                    .map(|(_, text)| text)
-                    .collect();
-                let follow_up: Vec<String> = self
-                    .queued_follow_up
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .drain(..)
-                    .map(|(_, text)| text)
-                    .collect();
+                let cleared = self.current_session().clear_all_queues();
+                let mut steering = Vec::new();
+                let mut follow_up = Vec::new();
+                for item in cleared.into_iter().filter(|item| !item.is_meta) {
+                    match item.kind {
+                        QueuedInputKind::Steering => steering.push(item.text),
+                        QueuedInputKind::FollowUp => follow_up.push(item.text),
+                    }
+                }
                 self.writer.send_json(&RpcResponse::ok(
                     id,
                     command_name,
@@ -953,13 +879,7 @@ impl RpcRuntime {
         is_meta: bool,
     ) {
         let queue_id = Uuid::now_v7().to_string();
-        let parts = build_content_parts(message.clone(), images);
-        if !is_meta {
-            self.queued_steering
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back((queue_id.clone(), message));
-        }
+        let parts = build_content_parts(message, images);
         let _ = self
             .current_session()
             .steer_parts(queue_id, parts, is_meta)
@@ -968,13 +888,7 @@ impl RpcRuntime {
 
     fn queue_follow_up(&self, message: String, images: Option<Vec<RpcImageInput>>, is_meta: bool) {
         let queue_id = Uuid::now_v7().to_string();
-        let parts = build_content_parts(message.clone(), images);
-        if !is_meta {
-            self.queued_follow_up
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .push_back((queue_id.clone(), message));
-        }
+        let parts = build_content_parts(message, images);
         self.current_session()
             .follow_up_parts(queue_id, parts, is_meta);
     }
@@ -1066,8 +980,6 @@ impl RpcRuntime {
         let running = Arc::new(AtomicBool::new(true));
         let aborted = Arc::new(AtomicBool::new(false));
         let task_hooks = Arc::clone(&self.workspace.hook_runtime);
-        let task_steering = Arc::clone(&self.queued_steering);
-        let task_follow_up = Arc::clone(&self.queued_follow_up);
         let task_running = Arc::clone(&running);
         let task_aborted = Arc::clone(&aborted);
         let task_writer = self.writer.clone();
@@ -1082,38 +994,12 @@ impl RpcRuntime {
                         task_writer.send_json(&session_ev);
                     }
                     KitEvent::Agent(agent_ev) => {
-                        match &agent_ev {
-                            AgentEvent::Steered { id: steer_id, .. } => {
-                                let mut q = task_steering.lock().unwrap_or_else(|e| e.into_inner());
-                                if let Some(pos) = q.iter().position(|(qid, _)| qid == steer_id) {
-                                    q.remove(pos);
-                                }
-                            }
-                            AgentEvent::MessageStart {
-                                message: AgentMessage::Llm(Message::User(user)),
-                            } => {
-                                if let Some(uid) = &user.id {
-                                    let mut q =
-                                        task_follow_up.lock().unwrap_or_else(|e| e.into_inner());
-                                    if let Some(pos) = q.iter().position(|(qid, _)| qid == uid) {
-                                        q.remove(pos);
-                                    }
-                                }
-                            }
-                            AgentEvent::MessageEnd {
-                                message: AgentMessage::Llm(Message::Assistant(assistant)),
-                            } => {
-                                if assistant.stop_reason == StopReason::Aborted {
-                                    saw_abort = true;
-                                }
-                            }
-                            AgentEvent::AgentEnd { .. } => {
-                                task_steering
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner())
-                                    .clear();
-                            }
-                            _ => {}
+                        if let AgentEvent::MessageEnd {
+                            message: AgentMessage::Llm(Message::Assistant(assistant)),
+                        } = &agent_ev
+                            && assistant.stop_reason == StopReason::Aborted
+                        {
+                            saw_abort = true;
                         }
                         task_writer.send_json(&agent_ev);
                         flush_hook_errors(&task_hooks, &task_writer);
@@ -1131,13 +1017,6 @@ impl RpcRuntime {
             } else {
                 saw_abort || task_aborted.load(Ordering::Acquire)
             };
-            // Always clear tracked steering once the stream settles (normal end, error such as
-            // failed auto-compaction, or abort) so `pending_message_count` matches Kit's drained
-            // agent queue and stale steering never leaks into the next turn.
-            task_steering
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .clear();
             task_running.store(false, Ordering::Release);
             task_writer.send_json(&AgentSettledEvent::with_error(final_aborted, stream_error));
         });
@@ -1174,10 +1053,6 @@ impl RpcRuntime {
         }
         session.abort().await;
         let _ = session.drain_steering();
-        self.queued_steering
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
     }
 
     pub async fn wait_for_active_run(&self) {
@@ -1226,32 +1101,11 @@ impl RpcRuntime {
             upsert(&mut models, hdr_model);
         }
         for entry in session.active_branch() {
-            if let jimu_session::SessionEntryPayload::ModelChange {
-                provider,
-                model_id,
-                api,
-                base_url,
-                context_window,
-                max_output_tokens,
-                supports_images,
-                supports_reasoning,
-            } = entry.payload
-            {
-                let meta = jimu_session::SessionModelMetadata {
-                    provider,
-                    model_id,
-                    api,
-                    base_url,
-                    context_window,
-                    max_output_tokens,
-                    supports_images,
-                    supports_reasoning,
-                };
-                if let Some(branch_model) =
+            if let Some(meta) = entry.payload.model_change_metadata()
+                && let Some(branch_model) =
                     resolve_model_metadata(Some(&meta), &self.workspace.provider_store)
-                {
-                    upsert(&mut models, branch_model);
-                }
+            {
+                upsert(&mut models, branch_model);
             }
         }
         let current = session.model();
@@ -1281,19 +1135,12 @@ impl RpcRuntime {
 
         let catalog = self.workspace.provider_store.models();
         let apply_overrides = |mut base: Model| {
-            if api.as_ref().is_some_and(|a| *a != base.api)
-                || base_url
-                    .as_deref()
-                    .is_some_and(|url| !jimu::providers::same_origin(&base.base_url, url))
-            {
-                base.server_tools.clear();
-            }
-            if let Some(a) = api.clone() {
-                base.api = a;
-            }
-            if let Some(u) = base_url.clone() {
-                base.base_url = u;
-            }
+            apply_model_endpoint_overrides(
+                &mut base,
+                &self.workspace.provider_store,
+                api.as_ref(),
+                base_url.as_deref(),
+            );
             if let Some(cw) = context_window {
                 base.context_window = cw;
             }
@@ -1329,20 +1176,20 @@ impl RpcRuntime {
             model.name = model_id.clone();
             apply_overrides(model)
         } else {
-            build_model(
-                &self.workspace.provider_store,
-                &provider,
-                &model_id,
-                api,
-                base_url,
-                context_window,
-                max_output_tokens,
-                supports_images,
-                supports_reasoning,
-            )
+            apply_overrides(self.workspace.provider_store.model(&provider, &model_id))
         };
 
         set_model_atomic(&session, resolved.clone())?;
+        let clamped = clamp_thinking_level_for_model(
+            &self.workspace.provider_store,
+            &resolved,
+            session.thinking_level(),
+        );
+        if clamped != session.thinking_level() {
+            session
+                .set_thinking_level(clamped)
+                .map_err(|e| e.to_string())?;
+        }
 
         serde_json::to_value(resolved).map_err(|e| e.to_string())
     }
@@ -1355,60 +1202,53 @@ impl RpcRuntime {
             .unwrap_or_else(|e| e.into_inner())
             .cwd
             .clone();
-        let old_names: Vec<String> = self
-            .command_tool_names
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let old_name_set: HashSet<&str> = old_names.iter().map(String::as_str).collect();
-
-        let mut existing_names: HashSet<String> = session
-            .resident_tool_definitions()
-            .into_iter()
-            .map(|def| def.name)
-            .collect();
-        for def in session.deferred_tools() {
-            if !old_name_set.contains(def.name.as_str()) {
-                existing_names.insert(def.name);
-            }
-        }
 
         let mut next_host = self.workspace.host.clone();
         next_host.resolve();
-        let new_tools = next_host.build_command_tools(&cwd, &existing_names)?;
-        let old_refs: Vec<&str> = old_names.iter().map(String::as_str).collect();
-        if !old_refs.is_empty() {
-            session.remove_tools(&old_refs).map_err(|e| e.to_string())?;
+        let next_mcp_entries = next_host.resolve_mcp_entries(&[])?;
+        let next_transport =
+            build_http_transport(next_host.transport_override.clone(), &next_host.env);
+        let next_provider_store = Arc::new(ProviderStore::new(next_host.provider_store_config()));
+        for warning in next_provider_store.warnings() {
+            eprintln!("warning: {warning}");
+        }
+        let next_provider = build_auth_provider(
+            Arc::clone(&next_provider_store),
+            Arc::clone(&next_transport),
+            next_host.provider_override.clone(),
+            next_host.provider_override.is_some(),
+            true,
+        );
+
+        let result = {
+            let mut tracked = self
+                .command_tool_names
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            reload_session_extensions(
+                &session,
+                &next_host,
+                &cwd,
+                &mut tracked,
+                Some(&self.workspace.hook_runtime),
+                None,
+            )?
+        };
+        for warning in &result.warnings {
+            eprintln!("warning: {warning}");
         }
 
-        let has_gateway = session
-            .resident_tool_definitions()
-            .into_iter()
-            .any(|def| def.name == CALL_TOOL_NAME || def.name == CODEMODE_EXEC_TOOL_NAME);
-        let next_names = if new_tools.is_empty() {
-            Vec::new()
-        } else if has_gateway {
-            let names: Vec<String> = new_tools.iter().map(|t| t.definition().name).collect();
-            session.upsert_tools(new_tools).map_err(|e| e.to_string())?;
-            names
-        } else {
-            Vec::new()
-        };
-
-        self.workspace
-            .hook_runtime
-            .replace_config(next_host.hooks.clone(), next_host.env.clone());
-        let hook_count = self.workspace.hook_runtime.handler_count();
+        let next_catalog = next_provider_store.refresh_in_background(Arc::clone(&next_transport));
         self.workspace.host = next_host;
-        *self
-            .command_tool_names
-            .lock()
-            .unwrap_or_else(|e| e.into_inner()) = next_names.clone();
-        let _ = session.reload_skills();
+        self.workspace.mcp_entries = next_mcp_entries;
+        self.workspace.transport = next_transport;
+        self.workspace.provider_store = next_provider_store;
+        self.workspace.provider = next_provider;
+        self.workspace._catalog = next_catalog;
 
         Ok(json!({
-            "command_tools": next_names,
-            "hook_count": hook_count,
+            "command_tools": result.command_tool_names,
+            "hook_count": result.hook_count,
         }))
     }
 
@@ -1578,6 +1418,7 @@ impl RpcRuntime {
         } else {
             (current_model, current_thinking, current_fast)
         };
+        let no_overrides = SessionOpenOverrides::default();
         let (next_session, next_tools, next_command_tools) = match build_kit_session(
             &workspace.host,
             &next_cwd,
@@ -1591,9 +1432,7 @@ impl RpcRuntime {
             compaction.clone(),
             current_model,
             has_existing,
-            None,
-            None,
-            None,
+            &no_overrides,
             current_thinking,
             current_fast,
             steer_mode,
@@ -1641,15 +1480,6 @@ impl RpcRuntime {
             prev_hub.shutdown().await;
         }
 
-        self.queued_steering
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-        self.queued_follow_up
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clear();
-
         Ok(json!({
             "cancelled": false,
             "session_id": next_session.session_id(),
@@ -1669,11 +1499,7 @@ impl RpcRuntime {
     fn handle_fork(&self, entry_id: &str) -> Result<serde_json::Value, String> {
         let session = self.current_session();
         let from_leaf_id = session.leaf_id();
-        session
-            .fork_with_model_resolver(entry_id, |meta| {
-                resolve_model_metadata(meta, &self.workspace.provider_store)
-            })
-            .map_err(|e| e.to_string())?;
+        session.fork(entry_id).map_err(|e| e.to_string())?;
         self.writer.send_json(&SessionEvent::Forked {
             from_leaf_id,
             to_leaf_id: entry_id.to_string(),
@@ -1693,16 +1519,11 @@ impl RpcRuntime {
                 guard.cwd.clone(),
             )
         };
-        let pending_message_count = self
-            .queued_steering
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
-            + self
-                .queued_follow_up
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .len();
+        let pending_message_count = session
+            .pending_inputs()
+            .into_iter()
+            .filter(|item| !item.is_meta)
+            .count();
         let tools = session
             .resident_tool_definitions()
             .into_iter()
@@ -1883,7 +1704,7 @@ async fn build_kit_session(
     host: &HostConfig,
     cwd: &std::path::Path,
     transport: &Arc<dyn HttpTransport>,
-    provider_store: &ProviderStore,
+    provider_store: &Arc<ProviderStore>,
     provider: Arc<dyn StreamProvider>,
     hook_runtime: &Arc<HookRuntime>,
     approval: &Arc<RpcApprovalController>,
@@ -1892,9 +1713,7 @@ async fn build_kit_session(
     compaction: CompactionConfig,
     fallback_model: Model,
     should_restore_model: bool,
-    cli_api_override: Option<ApiKind>,
-    cli_base_url_override: Option<String>,
-    cli_context_window_override: Option<u32>,
+    open_overrides: &SessionOpenOverrides,
     thinking_level: jimu_ai::ThinkingLevel,
     fast: bool,
     steering_mode: QueueMode,
@@ -1911,16 +1730,8 @@ async fn build_kit_session(
     cfg.compaction = compaction;
     cfg.steering_mode = steering_mode;
     cfg.follow_up_mode = follow_up_mode;
-    let enabled_builtins = Arc::new(
-        jimu::tools::ALL_BUILTIN_TOOL_NAMES
-            .iter()
-            .filter(|name| host.tools.is_enabled(name))
-            .map(|s| (*s).to_owned())
-            .collect(),
-    );
     cfg.middlewares.push(Arc::new(RpcApprovalMiddleware {
         controller: Arc::clone(approval),
-        enabled_builtins,
         hook_overrides: hook_runtime.permission_overrides(),
     }));
     let opened = host.open_session(
@@ -1929,6 +1740,7 @@ async fn build_kit_session(
         jimu::session::SessionResources {
             cwd,
             transport,
+            provider_store: Some(Arc::clone(provider_store)),
             hook_runtime: Some(Arc::clone(hook_runtime)),
             has_mcp: !mcp_hub.is_empty(),
             additional_directories: &[],
@@ -1936,29 +1748,16 @@ async fn build_kit_session(
             web_fetch: None,
         },
     )?;
-    let session = Arc::new(opened.session);
+    let session = opened.session;
     let built_tools = opened.built_tools;
     let command_tool_names = opened.command_tool_names;
-    {
-        let weak = Arc::downgrade(&session);
-        hook_runtime.bind_session(
-            session.session_id(),
-            Arc::new(move |reason| {
-                if let Some(s) = weak.upgrade() {
-                    s.follow_up_meta(format!("stop_hook_{}", Uuid::now_v7()), reason);
-                }
-            }),
-        );
-    }
 
     if let Err(err) = apply_session_model_on_open(
         &session,
         provider_store,
         &requested_model,
         should_restore_model,
-        cli_api_override,
-        cli_base_url_override,
-        cli_context_window_override,
+        open_overrides,
     ) {
         built_tools.shutdown().await;
         return Err(err);

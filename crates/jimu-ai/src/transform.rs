@@ -2,15 +2,23 @@
 
 use crate::{
     ApiKind, AssistantBlock, AssistantMessage, ContentPart, ImageContent, Message, Model,
-    ResolvedTranscript, StopReason, TextContent, ToolCall, ToolResultMessage,
+    ResolvedTranscript, StopReason, TextContent, ToolCall, ToolDefinition, ToolResultMessage,
 };
+use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 
 const CONTEXT_SAFETY_TOKENS: u64 = 4_096;
 const CONTEXT_SAFETY_RATIO_PCT: u64 = 15;
 const MIN_OUTPUT_WITH_RATIO_MARGIN: u64 = 32_768;
-const IMAGE_INPUT_TOKEN_ESTIMATE: u64 = 1_200;
+
+/// Fixed token estimate per image content part (excludes raw base64 bytes).
+pub const IMAGE_INPUT_TOKEN_ESTIMATE: u64 = 1_200;
+
+/// Deterministic hash of an endpoint `base_url` (trailing slashes normalized).
+pub fn endpoint_hash(base_url: &str) -> String {
+    short_hash(base_url.trim_end_matches('/'))
+}
 
 /// Return `true` when an upstream provider error message indicates the request exceeded the
 /// model's context window / input token limit (excluding rate-limit / TPM / quota errors).
@@ -74,13 +82,7 @@ pub fn clamp_max_tokens_to_context(
     if model.context_window == 0 {
         return max_tokens.max(1);
     }
-    let declarations: u64 = model
-        .server_tools
-        .iter()
-        .flat_map(|tool| tool.iter())
-        .map(|(key, value)| key.len() as u64 + provider_bytes(value))
-        .sum();
-    let input = estimate_resolved_input_tokens(resolved).saturating_add(declarations.div_ceil(4));
+    let input = estimate_resolved_input_tokens(resolved, &model.server_tools);
     let ratio_margin = input.saturating_mul(CONTEXT_SAFETY_RATIO_PCT).div_ceil(100);
     let margin = CONTEXT_SAFETY_TOKENS.max(ratio_margin);
     let cw = u64::from(model.context_window);
@@ -96,10 +98,10 @@ pub fn clamp_max_tokens_to_context(
 }
 
 /// Estimate JSON text without charging for embedded base64 image/file payloads.
-pub fn provider_bytes(value: &serde_json::Value) -> u64 {
+pub fn provider_bytes(value: &Value) -> u64 {
     match value {
-        serde_json::Value::Array(items) => items.iter().map(provider_bytes).sum(),
-        serde_json::Value::Object(fields) => fields
+        Value::Array(items) => items.iter().map(provider_bytes).sum(),
+        Value::Object(fields) => fields
             .iter()
             .map(|(key, value)| {
                 if matches!(
@@ -116,15 +118,26 @@ pub fn provider_bytes(value: &serde_json::Value) -> u64 {
                 }
             })
             .sum(),
-        serde_json::Value::String(s) => s.len() as u64,
+        Value::String(s) => s.len() as u64,
         _ => 8,
     }
 }
 
-fn estimate_resolved_input_tokens(resolved: &ResolvedTranscript) -> u64 {
-    let mut bytes = resolved.system_prompt.len() as u64;
+fn content_parts_bytes_and_images(parts: &[ContentPart]) -> (u64, u64) {
+    let mut bytes = 0u64;
     let mut images = 0u64;
-    for tool in &resolved.tools {
+    for part in parts {
+        match part {
+            ContentPart::Text(t) => bytes = bytes.saturating_add(t.text.len() as u64),
+            ContentPart::Image(_) => images = images.saturating_add(1),
+        }
+    }
+    (bytes, images)
+}
+
+fn tools_bytes(tools: &[ToolDefinition]) -> u64 {
+    let mut bytes = 0u64;
+    for tool in tools {
         bytes = bytes
             .saturating_add(tool.name.len() as u64)
             .saturating_add(tool.description.len() as u64)
@@ -134,50 +147,91 @@ fn estimate_resolved_input_tokens(resolved: &ResolvedTranscript) -> u64 {
                     .unwrap_or(64),
             );
     }
-    for msg in &resolved.messages {
-        match msg {
-            Message::System(s) => {
-                bytes = bytes.saturating_add(crate::render_system_message_text(s).len() as u64);
-            }
-            Message::User(u) => {
-                for part in &u.content {
-                    match part {
-                        ContentPart::Text(t) => bytes = bytes.saturating_add(t.text.len() as u64),
-                        ContentPart::Image(_) => images = images.saturating_add(1),
+    bytes
+}
+
+fn server_tools_bytes(server_tools: &[Map<String, Value>]) -> u64 {
+    server_tools
+        .iter()
+        .flat_map(|tool| tool.iter())
+        .map(|(key, value)| (key.len() as u64).saturating_add(provider_bytes(value)))
+        .fold(0u64, u64::saturating_add)
+}
+
+fn message_bytes_and_images(msg: &Message) -> (u64, u64) {
+    match msg {
+        Message::System(s) => (
+            (crate::render_system_message_text(s).len() as u64)
+                .saturating_add(tools_bytes(&s.tools_added)),
+            0,
+        ),
+        Message::User(u) => content_parts_bytes_and_images(&u.content),
+        Message::Assistant(a) => {
+            let mut bytes = 0u64;
+            for block in &a.content {
+                match block {
+                    AssistantBlock::Provider(p) => {
+                        bytes = bytes.saturating_add(provider_bytes(&p.data))
+                    }
+                    AssistantBlock::Text(t) => bytes = bytes.saturating_add(t.text.len() as u64),
+                    AssistantBlock::Thinking(th) => {
+                        bytes = bytes.saturating_add(th.thinking.len() as u64)
+                    }
+                    AssistantBlock::ToolCall(tc) => {
+                        bytes = bytes.saturating_add(tc.name.len() as u64).saturating_add(
+                            serde_json::to_string(&tc.arguments)
+                                .map(|s| s.len() as u64)
+                                .unwrap_or(32),
+                        );
                     }
                 }
             }
-            Message::Assistant(a) => {
-                for block in &a.content {
-                    match block {
-                        AssistantBlock::Provider(p) => {
-                            bytes = bytes.saturating_add(provider_bytes(&p.data))
-                        }
-                        AssistantBlock::Text(t) => {
-                            bytes = bytes.saturating_add(t.text.len() as u64)
-                        }
-                        AssistantBlock::Thinking(th) => {
-                            bytes = bytes.saturating_add(th.thinking.len() as u64)
-                        }
-                        AssistantBlock::ToolCall(tc) => {
-                            bytes = bytes.saturating_add(tc.name.len() as u64).saturating_add(
-                                serde_json::to_string(&tc.arguments)
-                                    .map(|s| s.len() as u64)
-                                    .unwrap_or(32),
-                            );
-                        }
-                    }
-                }
-            }
-            Message::ToolResult(tr) => {
-                for part in &tr.content {
-                    match part {
-                        ContentPart::Text(t) => bytes = bytes.saturating_add(t.text.len() as u64),
-                        ContentPart::Image(_) => images = images.saturating_add(1),
-                    }
-                }
-            }
+            (bytes, 0)
         }
+        Message::ToolResult(tr) => content_parts_bytes_and_images(&tr.content),
+    }
+}
+
+/// Estimate tokens for a slice of [`ContentPart`]s, counting each image as
+/// [`IMAGE_INPUT_TOKEN_ESTIMATE`] (`1_200`) and excluding raw base64 `ImageContent.data`.
+pub fn estimate_content_parts_tokens(parts: &[ContentPart]) -> u64 {
+    let (bytes, images) = content_parts_bytes_and_images(parts);
+    bytes
+        .div_ceil(4)
+        .saturating_add(images.saturating_mul(IMAGE_INPUT_TOKEN_ESTIMATE))
+}
+
+/// Estimate tokens for a single [`Message`] (`bytes / 4`, excluding base64 image data).
+pub fn estimate_message_tokens(msg: &Message) -> u64 {
+    let (bytes, images) = message_bytes_and_images(msg);
+    bytes
+        .div_ceil(4)
+        .saturating_add(images.saturating_mul(IMAGE_INPUT_TOKEN_ESTIMATE))
+}
+
+/// Estimate tokens for a slice of function [`ToolDefinition`]s.
+pub fn estimate_tools_tokens(tools: &[ToolDefinition]) -> u64 {
+    tools_bytes(tools).div_ceil(4)
+}
+
+/// Estimate tokens for provider-hosted `server_tools` JSON declarations.
+pub fn estimate_server_tools_tokens(server_tools: &[Map<String, Value>]) -> u64 {
+    server_tools_bytes(server_tools).div_ceil(4)
+}
+
+/// Estimate total input tokens for a [`ResolvedTranscript`] plus optional `server_tools`.
+pub fn estimate_resolved_input_tokens(
+    resolved: &ResolvedTranscript,
+    server_tools: &[Map<String, Value>],
+) -> u64 {
+    let mut bytes = (resolved.system_prompt.len() as u64)
+        .saturating_add(tools_bytes(&resolved.tools))
+        .saturating_add(server_tools_bytes(server_tools));
+    let mut images = 0u64;
+    for msg in &resolved.messages {
+        let (msg_bytes, msg_images) = message_bytes_and_images(msg);
+        bytes = bytes.saturating_add(msg_bytes);
+        images = images.saturating_add(msg_images);
     }
     bytes
         .div_ceil(4)
@@ -332,8 +386,9 @@ pub fn normalize_tool_call_id_openai_responses(id: &str, _same_provider_api: boo
 
 /// Transform conversation messages for a target `model`:
 /// - Downgrades images when `!model.supports_images`
-/// - Preserves thinking blocks, signatures, and redacted payloads only for the exact same
-///   `(provider, api, model)`; drops foreign thinking blocks and strips foreign signatures
+/// - Preserves thinking blocks, signatures, annotations, provider blocks, and redacted payloads
+///   only for the exact same `(provider, api, id, endpoint == endpoint_hash(base_url))`; drops
+///   foreign thinking/provider blocks and strips foreign signatures/annotations
 /// - Normalizes foreign `tool_call_id`s and remaps matching `ToolResultMessage.tool_call_id`s
 /// - Drops errored/aborted assistant turns and synthesizes error results for orphaned tool calls
 pub fn transform_messages<F>(
@@ -344,6 +399,7 @@ pub fn transform_messages<F>(
 where
     F: FnMut(&str, &Model, &AssistantMessage) -> String,
 {
+    let target_endpoint = endpoint_hash(&model.base_url);
     let mut tool_call_id_map: HashMap<String, String> = HashMap::new();
     let mut first_pass: Vec<Message> = Vec::with_capacity(messages.len());
 
@@ -372,15 +428,14 @@ where
             Message::Assistant(assistant) => {
                 let is_same_model = assistant.provider == model.provider
                     && assistant.api == model.api
-                    && assistant.model == model.id;
+                    && assistant.model == model.id
+                    && assistant.endpoint.as_deref() == Some(target_endpoint.as_str());
 
                 let mut transformed_content = Vec::with_capacity(assistant.content.len());
                 for block in &assistant.content {
                     match block {
                         AssistantBlock::Provider(p) => {
-                            if is_same_model
-                                && p.endpoint == short_hash(model.base_url.trim_end_matches('/'))
-                            {
+                            if is_same_model && p.endpoint == target_endpoint {
                                 transformed_content.push(block.clone());
                             }
                         }
@@ -397,12 +452,7 @@ where
                             }
                         }
                         AssistantBlock::Text(text) => {
-                            if is_same_model
-                                && (text.annotations.is_empty()
-                                    || text.annotation_endpoint.as_ref().is_some_and(|e| {
-                                        *e == short_hash(model.base_url.trim_end_matches('/'))
-                                    }))
-                            {
+                            if is_same_model {
                                 transformed_content.push(AssistantBlock::Text(text.clone()));
                             } else {
                                 transformed_content.push(AssistantBlock::Text(TextContent::plain(

@@ -690,7 +690,11 @@ public struct JimuConfiguration: Sendable {
         headers: [(String, String?)] = [],
         samplingParams: [String: JSONValue] = [:],
         skillRoots: [URL] = [],
+        skillDiscovery: JimuSkillDiscovery.Configuration? = nil,
         autoReloadSkills: Bool = true,
+        instructionDiscovery: JimuInstructionDiscovery.Configuration? = nil,
+        autoDeferThresholdBytes: UInt? = nil,
+        workspaceEnvironment: JimuWorkspaceEnvironment? = nil,
         enableDeferredGateway: Bool = true,
         enableCodemode: Bool = false,
         codemodeOptions: JimuCodemodeOptions? = nil,
@@ -717,7 +721,11 @@ public struct JimuConfiguration: Sendable {
         self.headers = headers
         self.samplingParams = samplingParams
         self.skillRoots = skillRoots
+        self.skillDiscovery = skillDiscovery
         self.autoReloadSkills = autoReloadSkills
+        self.instructionDiscovery = instructionDiscovery
+        self.autoDeferThresholdBytes = autoDeferThresholdBytes
+        self.workspaceEnvironment = workspaceEnvironment
         self.enableDeferredGateway = enableDeferredGateway
         self.enableCodemode = enableCodemode
         self.codemodeOptions = codemodeOptions

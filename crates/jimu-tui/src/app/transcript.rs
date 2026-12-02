@@ -47,38 +47,35 @@ impl Transcript {
                     error,
                 } => {
                     if let Some(thinking) = thinking {
-                        self.delta(true, 0, &thinking);
+                        let trimmed = strip_leading_blank_lines(thinking.trim_end());
+                        if !trimmed.is_empty() {
+                            self.state.push_block(RenderBlock::thinking(trimmed));
+                        }
                     }
-                    if !text.is_empty() {
-                        self.delta(false, 1, &text);
+                    let trimmed_text = strip_leading_blank_lines(text.trim_end());
+                    if !trimmed_text.is_empty() {
+                        self.state.add_agent(trimmed_text);
                     }
-                    self.finish_message(error);
+                    if let Some(error) = error {
+                        self.notice(NoticeLevel::Error, error);
+                    }
                 }
                 HistoryMessage::Tool {
-                    call_id,
+                    call_id: _,
                     name,
                     effective_name,
                     args,
                     output,
                 } => {
-                    self.event(
-                        TuiEvent::ToolStart {
-                            call_id: call_id.clone(),
-                            name: name.clone(),
-                            effective_name: effective_name.clone(),
-                            args,
-                        },
-                        renderers,
+                    let (resolved_name, resolved_args, delegated) =
+                        unwrap_tool_call(&name, effective_name, args);
+                    let data = tool_data_with_delegation(
+                        resolved_name,
+                        resolved_args,
+                        Some(output),
+                        delegated,
                     );
-                    self.event(
-                        TuiEvent::ToolEnd {
-                            call_id,
-                            name,
-                            effective_name,
-                            output,
-                        },
-                        renderers,
-                    );
+                    self.state.add_tool(data, renderers);
                 }
                 HistoryMessage::Notice { level, message } => self.notice(level, message),
             }
@@ -287,18 +284,9 @@ impl Transcript {
                 args,
             } => {
                 self.finish_active_messages();
-                let mut args = args;
-                let effective = effective_name.or_else(|| {
-                    (name == "call_tool")
-                        .then(|| args["name"].as_str().map(str::to_owned))
-                        .flatten()
-                });
-                if name == "call_tool"
-                    && let Some(inner) = args.get_mut("arguments")
-                {
-                    args = inner.take();
-                }
-                let data = tool_data(effective.unwrap_or(name), args, None);
+                let (resolved_name, resolved_args, delegated) =
+                    unwrap_tool_call(&name, effective_name, args);
+                let data = tool_data_with_delegation(resolved_name, resolved_args, None, delegated);
                 let id = self.state.start_tool(data.clone(), renderers);
                 self.tools.insert(call_id, (id, data));
             }
@@ -310,7 +298,13 @@ impl Transcript {
                     if matches!(data.block, ToolCallBlock::Execute(_)) {
                         accumulate_output(data, &mut output);
                     }
-                    *data = tool_data(data.name.clone(), data.args.clone(), Some(output));
+                    let delegated = matches!(data.block, ToolCallBlock::UseTool(_));
+                    *data = tool_data_with_delegation(
+                        data.name.clone(),
+                        data.args.clone(),
+                        Some(output),
+                        delegated,
+                    );
                     self.state.update_tool(*id, data.clone(), renderers, false);
                 }
             }
@@ -321,7 +315,10 @@ impl Transcript {
                 mut output,
             } => {
                 let (id, previous) = self.tools.remove(&call_id).unwrap_or_else(|| {
-                    let data = tool_data(effective_name.clone().unwrap_or(name), Value::Null, None);
+                    let (resolved_name, resolved_args, delegated) =
+                        unwrap_tool_call(&name, effective_name.clone(), Value::Null);
+                    let data =
+                        tool_data_with_delegation(resolved_name, resolved_args, None, delegated);
                     (self.state.start_tool(data.clone(), renderers), data)
                 });
                 if matches!(previous.block, ToolCallBlock::Execute(_)) {
@@ -338,10 +335,13 @@ impl Transcript {
                     }
                 }
                 let is_local_bash = effective_name.as_deref() == Some("!");
-                let data = tool_data(
+                let delegated =
+                    name == "call_tool" || matches!(previous.block, ToolCallBlock::UseTool(_));
+                let data = tool_data_with_delegation(
                     effective_name.unwrap_or(previous.name),
                     previous.args,
                     Some(output),
+                    delegated,
                 );
                 self.state.update_tool(id, data, renderers, true);
                 if is_local_bash && let Some(entry) = self.state.get_by_id_mut(id) {
@@ -440,16 +440,188 @@ fn edit_hunks(args: &Value, details: Option<&Value>) -> Vec<DiffHunk> {
         .collect()
 }
 
+fn unwrap_tool_call(
+    name: &str,
+    effective_name: Option<String>,
+    mut args: Value,
+) -> (String, Value, bool) {
+    let delegated = name == "call_tool";
+    let effective = effective_name.or_else(|| {
+        delegated
+            .then(|| args["name"].as_str().map(str::to_owned))
+            .flatten()
+    });
+    if delegated && let Some(inner) = args.get_mut("arguments") {
+        args = inner.take();
+    }
+    (
+        effective.unwrap_or_else(|| name.to_owned()),
+        args,
+        delegated,
+    )
+}
+
+fn json_arg_pairs(args: &Value) -> Vec<(String, String)> {
+    let source = args
+        .get("arguments")
+        .filter(|v| v.is_object())
+        .unwrap_or(args);
+    let Some(obj) = source.as_object() else {
+        return Vec::new();
+    };
+    obj.iter()
+        .map(|(k, v)| {
+            let formatted = match v {
+                Value::String(s) => s.clone(),
+                other => other.to_string(),
+            };
+            (k.clone(), formatted)
+        })
+        .collect()
+}
+
+fn build_search_block(
+    name: &str,
+    args: &Value,
+    output: Option<&ToolOutput>,
+) -> SearchToolCallBlock {
+    let lower = name.to_ascii_lowercase();
+    let is_find = matches!(lower.as_str(), "find" | "glob");
+    let raw_pattern = args["pattern"]
+        .as_str()
+        .or_else(|| args["query"].as_str())
+        .unwrap_or_default();
+    let mut block = if is_find {
+        SearchToolCallBlock::new("")
+    } else {
+        SearchToolCallBlock::new(raw_pattern)
+    };
+    block.meta.path = args["path"]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if is_find {
+        block.meta.glob = args["glob"]
+            .as_str()
+            .or_else(|| (!raw_pattern.is_empty()).then_some(raw_pattern))
+            .map(str::to_owned);
+        block.meta.output_mode = SearchOutputMode::FilesWithMatches;
+    } else {
+        block.meta.glob = args["glob"]
+            .as_str()
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        block.meta.file_type = args["type"]
+            .as_str()
+            .or_else(|| args["file_type"].as_str())
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        block.meta.case_insensitive = args["ignore_case"]
+            .as_bool()
+            .or_else(|| args["-i"].as_bool())
+            .unwrap_or(false);
+        block.meta.multiline = args["multiline"].as_bool().unwrap_or(false);
+        block.meta.output_mode = SearchOutputMode::from_str_opt(args["output_mode"].as_str());
+    }
+
+    if let Some(out) = output
+        && !out.is_error
+    {
+        let details_matches = out.details["matches"].as_u64().map(|n| n as usize);
+        match block.meta.output_mode {
+            SearchOutputMode::FilesWithMatches => {
+                for line in out.text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty()
+                        || trimmed.starts_with("... (")
+                        || trimmed.eq_ignore_ascii_case("no matches found")
+                        || trimmed.eq_ignore_ascii_case("no files found")
+                    {
+                        continue;
+                    }
+                    block.file_paths.push(trimmed.to_owned());
+                }
+                block.match_count = details_matches.unwrap_or(block.file_paths.len());
+            }
+            SearchOutputMode::Count => {
+                let mut total = 0usize;
+                for line in out.text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty() || trimmed.starts_with("... (") {
+                        continue;
+                    }
+                    if let Some((path, count_str)) = trimmed.rsplit_once(':')
+                        && let Ok(count) = count_str.trim().parse::<usize>()
+                    {
+                        block.file_paths.push(path.to_owned());
+                        total += count;
+                    }
+                }
+                block.match_count = details_matches.unwrap_or(total);
+            }
+            SearchOutputMode::Content => {
+                let mut total = 0usize;
+                let mut file_indices: HashMap<String, usize> = HashMap::new();
+                for line in out.text.lines() {
+                    let trimmed = line.trim();
+                    if trimmed.is_empty()
+                        || trimmed.starts_with("... (")
+                        || trimmed.eq_ignore_ascii_case("no matches found")
+                    {
+                        continue;
+                    }
+                    if let Some((path, rest)) = line.split_once(':')
+                        && let Some((line_no_str, content)) = rest.split_once(':')
+                        && let Ok(line_number) = line_no_str.trim().parse::<usize>()
+                    {
+                        let idx = match file_indices.get(path) {
+                            Some(&idx) => idx,
+                            None => {
+                                let idx = block.file_matches.len();
+                                block.file_matches.push(SearchFileMatch {
+                                    path: path.to_owned(),
+                                    matches: Vec::new(),
+                                });
+                                file_indices.insert(path.to_owned(), idx);
+                                idx
+                            }
+                        };
+                        block.file_matches[idx].matches.push(SearchLineMatch {
+                            line_number,
+                            content: content.to_owned(),
+                        });
+                        total += 1;
+                    }
+                }
+                block.match_count = details_matches.unwrap_or(total);
+            }
+        }
+    }
+    block
+}
+
 pub(super) fn tool_data(name: String, args: Value, output: Option<ToolOutput>) -> ToolBlockData {
+    tool_data_with_delegation(name, args, output, false)
+}
+
+fn tool_data_with_delegation(
+    name: String,
+    args: Value,
+    output: Option<ToolOutput>,
+    delegated: bool,
+) -> ToolBlockData {
     let field = |key: &str| args[key].as_str().unwrap_or_default();
     let path = field("path");
-    let block = match name.as_str() {
-        "exec_command" | "execute" => {
+    let category = ToolCategory::classify(&name);
+    let block = match category {
+        ToolCategory::Execute => {
             let command = args["cmd"].as_str().unwrap_or_else(|| field("command"));
             ToolCallBlock::Execute(ExecuteToolCallBlock::new(command))
         }
-        "write_stdin" => ToolCallBlock::Execute(ExecuteToolCallBlock::new(field("chars"))),
-        "read" => {
+        ToolCategory::WriteStdin => {
+            ToolCallBlock::Execute(ExecuteToolCallBlock::new(field("chars")))
+        }
+        ToolCategory::Read => {
             let mut read = ReadToolCallBlock::new(path);
             if let Some(output) = output.as_ref() {
                 let offset = output.details["offset"]
@@ -466,17 +638,67 @@ pub(super) fn tool_data(name: String, args: Value, output: Option<ToolOutput>) -
             }
             ToolCallBlock::Read(read)
         }
-        "edit" => ToolCallBlock::Edit(EditToolCallBlock::new(
+        ToolCategory::Edit => ToolCallBlock::Edit(EditToolCallBlock::new(
             path,
             edit_hunks(&args, output.as_ref().map(|o| &o.details)),
         )),
-        "write" if args["content"].is_string() => ToolCallBlock::Edit(EditToolCallBlock::new(
-            path,
-            diff_hunks_from_strings("", field("content"), 1),
-        )),
-        "list_dir" => ToolCallBlock::ListDir(ListDirToolCallBlock::new(path)),
-        "web_fetch" => ToolCallBlock::WebFetch(WebFetchToolCallBlock::new(field("url"))),
-        "apply_patch" => {
+        ToolCategory::Write => {
+            if args["content"].is_string() {
+                ToolCallBlock::Edit(EditToolCallBlock::new(
+                    path,
+                    diff_hunks_from_strings("", field("content"), 1),
+                ))
+            } else {
+                ToolCallBlock::Edit(EditToolCallBlock::new(path, Vec::new()))
+            }
+        }
+        ToolCategory::ListDir => ToolCallBlock::ListDir(ListDirToolCallBlock::new(path)),
+        ToolCategory::Search => {
+            ToolCallBlock::Search(build_search_block(&name, &args, output.as_ref()))
+        }
+        ToolCategory::WebFetch => ToolCallBlock::WebFetch(WebFetchToolCallBlock::new(field("url"))),
+        ToolCategory::WebSearch => {
+            let mut ws = WebSearchToolCallBlock::new(field("query"));
+            if let Some(out) = output.as_ref()
+                && !out.is_error
+                && !out.text.is_empty()
+            {
+                ws.content = Some(out.text.clone());
+            }
+            ToolCallBlock::WebSearch(ws)
+        }
+        ToolCategory::IntegrationSearch => {
+            let mut search = IntegrationSearchToolCallBlock::new(field("query"));
+            search.limit = args["limit"].as_u64().and_then(|n| u8::try_from(n).ok());
+            if let Some(out) = output.as_ref()
+                && !out.is_error
+                && !out.text.is_empty()
+            {
+                search.content = Some(out.text.clone());
+                if let Some(count) = out.details["count"]
+                    .as_u64()
+                    .or_else(|| out.details["matches"].as_u64())
+                {
+                    search.result_count = count as usize;
+                }
+            }
+            ToolCallBlock::IntegrationSearch(search)
+        }
+        ToolCategory::UseTool => {
+            let target = args["name"].as_str().unwrap_or(&name);
+            let mut use_tool = UseToolCallBlock::new(target);
+            use_tool.input_args = json_arg_pairs(&args);
+            ToolCallBlock::UseTool(use_tool)
+        }
+        ToolCategory::Skill => {
+            let summary = args["name"]
+                .as_str()
+                .or_else(|| args["skill"].as_str())
+                .or_else(|| args["path"].as_str())
+                .unwrap_or_default();
+            ToolCallBlock::Skill(OtherToolCallBlock::new("Skill", summary))
+        }
+        ToolCategory::ApplyPatch => {
             let (mut hunks, _) = output
                 .as_ref()
                 .map(|o| extract_edit_hunks(&o.details))
@@ -494,7 +716,12 @@ pub(super) fn tool_data(name: String, args: Value, output: Option<ToolOutput>) -
             }
             ToolCallBlock::Edit(EditToolCallBlock::new(path, hunks))
         }
-        _ => {
+        ToolCategory::Other if delegated => {
+            let mut use_tool = UseToolCallBlock::new(&name);
+            use_tool.input_args = json_arg_pairs(&args);
+            ToolCallBlock::UseTool(use_tool)
+        }
+        ToolCategory::Other => {
             let summary = ["path", "pattern", "query", "command", "url", "reason"]
                 .into_iter()
                 .find_map(|key| args[key].as_str())

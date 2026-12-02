@@ -821,6 +821,7 @@ impl StreamProvider for BlockingStreamProvider {
                 api: model.api.clone(),
                 provider: model.provider.clone(),
                 model: model.id.clone(),
+                endpoint: Some(jimu_ai::endpoint_hash(&model.base_url)),
                 response_id: Some("resp_blocking".into()),
                 thinking_level: None,
                 usage: Usage::default(),

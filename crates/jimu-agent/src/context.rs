@@ -58,6 +58,7 @@ pub(crate) fn convert_to_llm_with_overrides(
                     id: id.clone(),
                     content: content.clone(),
                     is_meta: !display,
+                    steered: false,
                     timestamp: *timestamp,
                 }));
             }

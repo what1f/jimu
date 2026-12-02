@@ -329,6 +329,24 @@ impl SkillCatalog {
         self.skills.iter().find(|skill| skill.name == name)
     }
 
+    /// Match a leading `/<name> [args]` or `/skill:<name> [args]` invocation (with no leading
+    /// whitespace) against discovered skills, including manual-only skills.
+    pub fn match_leading_invocation<'a>(&self, text: &'a str) -> Option<(&Skill, &'a str)> {
+        let tail = text.strip_prefix('/')?;
+        let token_end = tail.find(char::is_whitespace).unwrap_or(tail.len());
+        let raw = &tail[..token_end];
+        if raw.is_empty() || raw.contains('/') || raw.contains('.') {
+            return None;
+        }
+        let name = raw.strip_prefix("skill:").unwrap_or(raw);
+        if name.is_empty() {
+            return None;
+        }
+        let skill = self.get(name)?;
+        let args = tail[token_end..].trim();
+        Some((skill, args))
+    }
+
     /// Find enabled skills in mention order, including manual-only skills.
     pub fn resolve_explicit_mentions(&self, text: &str) -> Vec<Skill> {
         let mut seen = HashSet::new();
@@ -459,7 +477,7 @@ impl SkillCatalog {
         self.format_visible(|_| true)
     }
 
-    pub(crate) fn empty_context(&self) -> &'static str {
+    pub(crate) fn empty_context() -> &'static str {
         "<available_skills>\n</available_skills>"
     }
 

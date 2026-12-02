@@ -8,12 +8,14 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod builtin_tools;
+mod oauth;
 mod session;
 mod tools;
 mod transport;
 mod types;
 
 pub use builtin_tools::*;
+pub use oauth::*;
 pub use session::{JimuEventFn, JimuResultDoneFn, JimuSession, JimuStreamDoneFn, JimuVoidDoneFn};
 pub use tools::{JimuToolCallbacks, JimuToolCancelFn, JimuToolCompletion, JimuToolExecuteFn};
 pub use transport::{JimuHttpCallbacks, JimuHttpCancelFn, JimuHttpStartFn, JimuHttpStream};
@@ -1035,6 +1037,34 @@ pub unsafe extern "C" fn jimu_discover_skills_with_config(
                 &jimu_kit::SkillCatalog::discover_with_config(&config),
                 out_error,
             ),
+            Err(error) => {
+                unsafe { write_out_string(out_error, error) };
+                std::ptr::null_mut()
+            }
+        }
+    }))
+    .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jimu_collect_skill_watch_dirs(
+    config_json: *const c_char,
+    out_error: *mut *mut c_char,
+) -> *mut c_char {
+    catch_unwind(AssertUnwindSafe(|| {
+        let collect = || {
+            let json = unsafe { read_cstr(config_json, "config_json") }?;
+            let config: jimu_kit::SkillDiscoveryConfig =
+                serde_json::from_str(json).map_err(|e| e.to_string())?;
+            let dirs: Vec<String> = jimu_kit::collect_skill_watch_dirs(&config)
+                .into_iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            let encoded = serde_json::to_string(&dirs).map_err(|e| e.to_string())?;
+            CString::new(encoded).map_err(|e| e.to_string())
+        };
+        match collect() {
+            Ok(json) => json.into_raw(),
             Err(error) => {
                 unsafe { write_out_string(out_error, error) };
                 std::ptr::null_mut()

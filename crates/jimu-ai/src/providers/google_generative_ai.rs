@@ -85,9 +85,6 @@ fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value> {
                 i += 1;
             }
             Message::Assistant(assistant) => {
-                let is_same_model = assistant.provider == model.provider
-                    && assistant.api == model.api
-                    && assistant.model == model.id;
                 let mut parts = Vec::new();
 
                 for block in &assistant.content {
@@ -98,11 +95,7 @@ fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value> {
                             }
                         }
                         AssistantBlock::Text(t) => {
-                            let sig = if is_same_model {
-                                t.text_signature.as_deref()
-                            } else {
-                                None
-                            };
+                            let sig = t.text_signature.as_deref();
                             if t.text.trim().is_empty() && sig.is_none() {
                                 continue;
                             }
@@ -114,9 +107,6 @@ fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value> {
                             parts.push(Value::Object(part));
                         }
                         AssistantBlock::Thinking(th) => {
-                            if !is_same_model {
-                                continue;
-                            }
                             let sig = th.thinking_signature.as_deref();
                             if th.thinking.trim().is_empty() && sig.is_none() {
                                 continue;
@@ -138,7 +128,7 @@ fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value> {
                             }
                             let mut part = Map::new();
                             part.insert("functionCall".into(), Value::Object(fc));
-                            if is_same_model && let Some(sig) = &tc.thought_signature {
+                            if let Some(sig) = &tc.thought_signature {
                                 part.insert("thoughtSignature".into(), Value::String(sig.clone()));
                             }
                             parts.push(Value::Object(part));
@@ -170,22 +160,19 @@ fn convert_messages(model: &Model, messages: &[Message]) -> Vec<Value> {
                         })
                         .collect::<Vec<_>>()
                         .join("\n");
-                    let image_parts: Vec<Value> = if model.supports_images {
-                        tr.content
-                            .iter()
-                            .filter_map(|p| match p {
-                                ContentPart::Image(img) => Some(json!({
-                                    "inlineData": {
-                                        "mimeType": img.mime_type,
-                                        "data": img.data,
-                                    }
-                                })),
-                                ContentPart::Text(_) => None,
-                            })
-                            .collect()
-                    } else {
-                        Vec::new()
-                    };
+                    let image_parts: Vec<Value> = tr
+                        .content
+                        .iter()
+                        .filter_map(|p| match p {
+                            ContentPart::Image(img) => Some(json!({
+                                "inlineData": {
+                                    "mimeType": img.mime_type,
+                                    "data": img.data,
+                                }
+                            })),
+                            ContentPart::Text(_) => None,
+                        })
+                        .collect();
 
                     let response_str = if !text_result.trim().is_empty() {
                         text_result

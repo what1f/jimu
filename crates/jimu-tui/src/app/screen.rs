@@ -32,7 +32,7 @@ use crate::{
         },
         views::{
             completion_dropdown::{DropdownChrome, render_floating_dropdown},
-            context_bar::context_bar_line_for_session,
+            context_bar::context_bar_line_for_snapshot,
             header::{HeaderButton, HeaderConfig, HeaderHits, render_header},
             location::location_parts,
             prompt_widget::{PromptFlag, PromptInfo, PromptPostFlush, PromptStyle},
@@ -258,15 +258,10 @@ impl TuiApp {
         } else {
             if chrome.show_header && header.is_empty() {
                 let header = take_top(&mut body, 1);
-                let context = self.context.as_ref().map(|c| {
-                    (
-                        Some(c.tokens.unwrap_or(c.estimated_tokens)),
-                        Some(u64::from(c.context_window)),
-                    )
-                });
-                let context_line = context.and_then(|(used, cap)| {
-                    context_bar_line_for_session(used, cap, false, theme, false)
-                });
+                let context_line = self
+                    .context
+                    .as_ref()
+                    .and_then(|c| context_bar_line_for_snapshot(c, false, theme));
                 let context_label = context_line.as_ref().map(ToString::to_string);
                 let mut buttons = Vec::new();
                 if let Some(label) = &context_label {
@@ -297,14 +292,12 @@ impl TuiApp {
                         suppress_hits: false,
                     },
                 );
-                if let Some((used, cap)) = context
+                if let Some(snapshot) = self.context.as_ref()
                     && let Some(&rect) = self.hits.header.buttons.get("context")
-                    && let Some(line) = context_bar_line_for_session(
-                        used,
-                        cap,
+                    && let Some(line) = context_bar_line_for_snapshot(
+                        snapshot,
                         mouse.is_some_and(|pos| rect.contains(pos.into())),
                         theme,
-                        false,
                     )
                 {
                     buf.set_line_safe(rect.x, rect.y, &line, rect.width);
@@ -891,14 +884,12 @@ struct ChromeSnapshot {
 impl ChromeSnapshot {
     fn capture(app: &TuiApp, cwd: &Path) -> Self {
         let caps = app.harness.capabilities();
-        let model_picker = caps.model_picker;
-        let model = model_picker.map(|cap| cap.current_model().name);
-        let effort = model_picker
-            .and_then(|cap| cap.current_thinking_level())
-            .filter(|lvl| !lvl.is_empty() && lvl != "off");
-        let fast_mode = model_picker.is_some_and(|cap| cap.fast_mode());
+        let meta = app.harness.session_metadata();
+        let model = meta.model_name.or(meta.model_id);
+        let effort = meta.effort.filter(|lvl| !lvl.is_empty() && lvl != "off");
+        let fast_mode = meta.fast_mode;
         let permission_mode = caps.permission_mode.map(|cap| cap.current_mode());
-        let session_id = caps.session_picker.and_then(|cap| cap.current_session_id());
+        let session_id = meta.session_id;
         // Pure in-memory cached lookup; never spawns `git` on the draw hot path.
         let git_branch = location_parts(cwd).branch;
         Self {

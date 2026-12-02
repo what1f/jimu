@@ -385,7 +385,6 @@ fn anthropic_tool_result_merging_error_image_splitting_cache_control_and_cross_p
                 AssistantBlock::Text(TextContent {
                     text: "Calling both tools".into(),
                     annotations: Vec::new(),
-                    annotation_endpoint: None,
                     text_signature: Some(
                         "{\"v\":1,\"id\":\"msg_oa\",\"phase\":\"commentary\"}".into(),
                     ),
@@ -412,6 +411,7 @@ fn anthropic_tool_result_merging_error_image_splitting_cache_control_and_cross_p
             api: ApiKind::OpenaiResponses,
             provider: "openai".into(),
             model: "gpt-5.4".into(),
+            endpoint: Some(jimu_ai::endpoint_hash("https://api.openai.com/v1")),
             response_id: Some("resp_oa".into()),
             thinking_level: Some(ThinkingLevel::High),
             usage: Default::default(),
@@ -449,6 +449,7 @@ fn anthropic_tool_result_merging_error_image_splitting_cache_control_and_cross_p
             vec![
                 Message::User(UserMessage {
                     is_meta: false,
+                    steered: false,
                     id: None,
                     content: vec![
                         ContentPart::Text(TextContent::plain("Check this")),
@@ -826,6 +827,7 @@ fn thinking_level_none_vs_off_compat_and_item_id_handoff() {
         api: ApiKind::OpenaiResponses,
         provider: "openai".into(),
         model: "gpt-5.4".into(),
+        endpoint: Some(jimu_ai::endpoint_hash("https://api.openai.com/v1")),
         response_id: None,
         thinking_level: None,
         usage: Default::default(),
@@ -1220,6 +1222,7 @@ fn anthropic_thinking_modes_budget_floor_root_schema_and_completions_tool_images
         api: ApiKind::OpenaiCompletions,
         provider: vision_comp.provider.clone(),
         model: vision_comp.id.clone(),
+        endpoint: Some(jimu_ai::endpoint_hash(&vision_comp.base_url)),
         response_id: None,
         thinking_level: None,
         usage: Default::default(),
@@ -1366,6 +1369,7 @@ fn consecutive_user_and_tool_result_messages_merge_across_strict_providers() {
         api: ApiKind::AnthropicMessages,
         provider: "anthropic".into(),
         model: "claude-sonnet-4-6".into(),
+        endpoint: Some(jimu_ai::endpoint_hash("https://api.anthropic.com")),
         response_id: None,
         thinking_level: None,
         usage: Default::default(),
@@ -1563,4 +1567,186 @@ fn openai_responses_function_tools_set_strict_false() {
             assert_eq!(tool["strict"], false);
         }
     }
+}
+
+#[test]
+fn handoff_endpoint_isolation_responses_fc_item_id_temperature_and_token_estimation() {
+    // 1. Same (provider, api, id) with a DIFFERENT base_url endpoint must strip thinking,
+    //    text_signature, annotations, thought_signature, namespace, and item_id.
+    let origin_model = openai_responses_model();
+    let mut other_endpoint = origin_model.clone();
+    other_endpoint.base_url = "https://proxy.example.com/v1".into();
+
+    let assistant_from_origin = Message::Assistant(AssistantMessage {
+        content: vec![
+            AssistantBlock::Thinking(ThinkingContent {
+                thinking: "private thought".into(),
+                thinking_signature: Some(
+                    "{\"type\":\"reasoning\",\"encrypted_content\":\"enc\"}".into(),
+                ),
+                redacted: false,
+            }),
+            AssistantBlock::Text(TextContent {
+                text: "Hello".into(),
+                text_signature: Some("{\"v\":1,\"id\":\"msg_orig\",\"phase\":\"final\"}".into()),
+                annotations: vec![json!({"type": "url_citation"})],
+            }),
+            AssistantBlock::ToolCall(ToolCall {
+                id: "call_1".into(),
+                name: "read_file".into(),
+                arguments: Map::new(),
+                item_id: Some("fc_orig_1".into()),
+                thought_signature: Some("sig_1".into()),
+                namespace: Some("ns_1".into()),
+                arguments_error: None,
+            }),
+        ],
+        api: origin_model.api.clone(),
+        provider: origin_model.provider.clone(),
+        model: origin_model.id.clone(),
+        endpoint: Some(jimu_ai::endpoint_hash(&origin_model.base_url)),
+        response_id: Some("resp_1".into()),
+        thinking_level: Some(ThinkingLevel::High),
+        usage: Default::default(),
+        stop_reason: StopReason::ToolUse,
+        error_message: None,
+        diagnostics: Vec::new(),
+        timestamp: 1,
+        duration_ms: None,
+    });
+    let tr = Message::ToolResult(ToolResultMessage {
+        tool_call_id: "call_1".into(),
+        tool_name: "read_file".into(),
+        content: vec![ContentPart::Text(TextContent::plain("ok"))],
+        is_error: false,
+        timestamp: 2,
+    });
+
+    // Same endpoint preserves all native blocks and signatures.
+    let same_tx = transform_messages(
+        &[assistant_from_origin.clone(), tr.clone()],
+        &origin_model,
+        |id, _, _| id.to_string(),
+    );
+    let Message::Assistant(same_a) = &same_tx[0] else {
+        panic!("expected assistant");
+    };
+    assert_eq!(same_a.content.len(), 3);
+    assert!(matches!(&same_a.content[0], AssistantBlock::Thinking(_)));
+    assert!(
+        matches!(&same_a.content[1], AssistantBlock::Text(t) if t.text_signature.is_some() && t.annotations.len() == 1)
+    );
+    assert_eq!(same_a.tool_calls()[0].item_id.as_deref(), Some("fc_orig_1"));
+    assert_eq!(same_a.tool_calls()[0].namespace.as_deref(), Some("ns_1"));
+
+    // Different endpoint strips thinking, text_signature, annotations, thought_signature, namespace, and item_id.
+    let diff_tx = transform_messages(
+        &[assistant_from_origin.clone(), tr.clone()],
+        &other_endpoint,
+        |id, _, _| id.to_string(),
+    );
+    let Message::Assistant(diff_a) = &diff_tx[0] else {
+        panic!("expected assistant");
+    };
+    assert_eq!(diff_a.content.len(), 2);
+    assert!(
+        matches!(&diff_a.content[0], AssistantBlock::Text(t) if t.text_signature.is_none() && t.annotations.is_empty())
+    );
+    assert_eq!(diff_a.tool_calls()[0].item_id, None);
+    assert_eq!(diff_a.tool_calls()[0].thought_signature, None);
+    assert_eq!(diff_a.tool_calls()[0].namespace, None);
+
+    // 2. Cross-protocol foreign ToolCall with item_id targeting openai_responses emits synthesized
+    //    `fc_{short_hash}` in the serialized request body (not dropped by provider).
+    let mut foreign_anthropic_assistant = match assistant_from_origin {
+        Message::Assistant(a) => a,
+        _ => unreachable!(),
+    };
+    foreign_anthropic_assistant.api = ApiKind::AnthropicMessages;
+    foreign_anthropic_assistant.provider = "anthropic".into();
+    foreign_anthropic_assistant.model = "claude-sonnet-4-6".into();
+    foreign_anthropic_assistant.endpoint =
+        Some(jimu_ai::endpoint_hash("https://api.anthropic.com"));
+
+    let handoff_ctx = TranscriptContext::new(
+        "sys",
+        sample_tools(),
+        vec![Message::Assistant(foreign_anthropic_assistant), tr],
+    );
+    let responses_body =
+        openai_responses::build_request_body(&origin_model, &handoff_ctx, &Default::default());
+    let fc_item = responses_body["input"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["type"] == "function_call")
+        .expect("function_call item");
+    let expected_fc_id = format!("fc_{}", jimu_ai::short_hash("fc_orig_1"));
+    assert_eq!(fc_item["id"], expected_fc_id);
+    assert!(fc_item.get("namespace").is_none());
+
+    // 3. openai_responses suppresses `temperature` when `supports_reasoning == true`, and sends it when false.
+    let opts = SimpleStreamOptions {
+        temperature: Some(0.3),
+        ..Default::default()
+    };
+    let mut reasoning_model = origin_model.clone();
+    reasoning_model.supports_reasoning = true;
+    let body_reasoning =
+        openai_responses::build_request_body(&reasoning_model, &handoff_ctx, &opts);
+    assert!(body_reasoning.get("temperature").is_none());
+
+    let mut non_reasoning_model = origin_model.clone();
+    non_reasoning_model.supports_reasoning = false;
+    let body_non_reasoning =
+        openai_responses::build_request_body(&non_reasoning_model, &handoff_ctx, &opts);
+    assert_eq!(body_non_reasoning["temperature"], json!(0.3));
+
+    // 4. UserMessage.steered persists cleanly in JSON and does not alter provider wire bytes.
+    let plain_user = UserMessage::text("ping", 10);
+    let steered_user = UserMessage::text("ping", 10).with_steered(true);
+    let plain_json = serde_json::to_value(&plain_user).unwrap();
+    let steered_json = serde_json::to_value(&steered_user).unwrap();
+    assert!(plain_json.get("steered").is_none());
+    assert_eq!(steered_json["steered"], json!(true));
+    let body_a = openai_responses::build_request_body(
+        &origin_model,
+        &TranscriptContext::new("sys", vec![], vec![Message::User(plain_user)]),
+        &Default::default(),
+    );
+    let body_b = openai_responses::build_request_body(
+        &origin_model,
+        &TranscriptContext::new("sys", vec![], vec![Message::User(steered_user)]),
+        &Default::default(),
+    );
+    assert_eq!(body_a, body_b);
+
+    // 5. Unified token estimation accounts for server_tools and images consistently.
+    let mut model_with_server = origin_model;
+    model_with_server.server_tools.push(
+        json!({"type": "web_search_preview", "search_context_size": "high"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let resolved = TranscriptContext::new(
+        "system prompt",
+        sample_tools(),
+        vec![Message::User(UserMessage::parts(
+            vec![
+                ContentPart::Text(TextContent::plain("look")),
+                ContentPart::Image(ImageContent {
+                    data: "A".repeat(8_000),
+                    mime_type: "image/png".into(),
+                }),
+            ],
+            1,
+        ))],
+    )
+    .resolve();
+    let with_server =
+        jimu_ai::estimate_resolved_input_tokens(&resolved, &model_with_server.server_tools);
+    let without_server = jimu_ai::estimate_resolved_input_tokens(&resolved, &[]);
+    assert!(with_server > without_server);
+    assert!(without_server >= jimu_ai::IMAGE_INPUT_TOKEN_ESTIMATE);
 }

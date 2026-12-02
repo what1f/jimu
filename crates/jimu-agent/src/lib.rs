@@ -12,8 +12,8 @@ pub use agent::{
 pub use context::{ConvertToLlmFn, default_convert_to_llm};
 pub use error::AgentError;
 pub use loop_runner::{
-    AgentLoopConfig, AgentLoopOutcome, ApiKeyResolver, QueueSource, QueuedInput, agent_loop,
-    agent_loop_continue,
+    AgentLoopConfig, AgentLoopOutcome, ApiKeyResolver, PauseReason, QueueSource, QueuedInput,
+    agent_loop, agent_loop_continue,
 };
 pub use tool::{ClosureTool, DEFAULT_MAX_TOOL_RESULT_BYTES, run_tool_call};
 

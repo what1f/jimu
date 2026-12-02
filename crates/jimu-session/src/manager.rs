@@ -2,15 +2,15 @@ use crate::compaction::{
     CompactionConfig, CompactionInput, CompactionOutput, CompactionResult, CompactionStrategy,
     ContextTokenEstimate, ContextUsage, DefaultCompactionStrategy, cap_summary_length,
     compaction_threshold, effective_reserve_tokens, estimate_context_tokens,
-    select_first_kept_entry_id, should_compact,
+    estimate_context_tokens_for_model, select_first_kept_entry_id, should_compact,
 };
 use crate::error::SessionError;
 use crate::store::{MemorySessionStore, SessionStore};
 use crate::types::{
-    CURRENT_SESSION_VERSION, CompactionCheckpoint, ReconstructedContext, SessionEntry,
-    SessionEntryPayload, SessionEvent, SessionHeader, SessionModelMetadata, SessionTreeNode,
-    baseline_to_system_message, compaction_summary_to_agent_message,
-    context_block_to_agent_message, now_ms,
+    CURRENT_SESSION_VERSION, CompactionCheckpoint, ModelUsageSummary, ReconstructedContext,
+    SessionEntry, SessionEntryPayload, SessionEvent, SessionHeader, SessionModelMetadata,
+    SessionTreeNode, SessionUsageSummary, baseline_to_system_message,
+    compaction_summary_to_agent_message, context_block_to_agent_message, now_ms,
 };
 use jimu_agent::AgentMessage;
 use jimu_ai::{
@@ -292,15 +292,19 @@ impl SessionManager {
         provider: impl Into<String>,
         model_id: impl Into<String>,
     ) -> Result<SessionEntry, SessionError> {
-        self.append_payload(SessionEntryPayload::ModelChange {
+        self.append_model_metadata(SessionModelMetadata {
             provider: provider.into(),
             model_id: model_id.into(),
+            name: None,
             api: None,
             base_url: None,
             context_window: None,
             max_output_tokens: None,
             supports_images: None,
             supports_reasoning: None,
+            cost: None,
+            server_tools: Vec::new(),
+            compat: None,
         })
     }
 
@@ -308,16 +312,7 @@ impl SessionManager {
         &mut self,
         metadata: SessionModelMetadata,
     ) -> Result<SessionEntry, SessionError> {
-        self.append_payload(SessionEntryPayload::ModelChange {
-            provider: metadata.provider,
-            model_id: metadata.model_id,
-            api: metadata.api,
-            base_url: metadata.base_url,
-            context_window: metadata.context_window,
-            max_output_tokens: metadata.max_output_tokens,
-            supports_images: metadata.supports_images,
-            supports_reasoning: metadata.supports_reasoning,
-        })
+        self.append_payload(SessionEntryPayload::model_change(metadata))
     }
 
     pub fn append_thinking_change(
@@ -568,27 +563,11 @@ impl SessionManager {
                     tools = t.clone();
                     baseline_timestamp = entry.timestamp;
                 }
-                SessionEntryPayload::ModelChange {
-                    provider,
-                    model_id,
-                    api,
-                    base_url,
-                    context_window,
-                    max_output_tokens,
-                    supports_images,
-                    supports_reasoning,
-                } => {
-                    model = Some((provider.clone(), model_id.clone()));
-                    model_metadata = Some(SessionModelMetadata {
-                        provider: provider.clone(),
-                        model_id: model_id.clone(),
-                        api: api.clone(),
-                        base_url: base_url.clone(),
-                        context_window: *context_window,
-                        max_output_tokens: *max_output_tokens,
-                        supports_images: *supports_images,
-                        supports_reasoning: *supports_reasoning,
-                    });
+                SessionEntryPayload::ModelChange { .. } => {
+                    if let Some(meta) = entry.payload.model_change_metadata() {
+                        model = Some((meta.provider.clone(), meta.model_id.clone()));
+                        model_metadata = Some(meta);
+                    }
                 }
                 SessionEntryPayload::ThinkingChange { level, fast } => {
                     thinking = Some((*level, *fast));
@@ -710,6 +689,130 @@ impl SessionManager {
         estimate_context_tokens(&ctx.messages)
     }
 
+    /// Estimate current context tokens from the reconstructed branch under `model`, charging for
+    /// `model.server_tools` when no provider-reported usage anchors the branch yet.
+    pub fn estimate_tokens_for_model(&self, model: &Model) -> ContextTokenEstimate {
+        let ctx = self.reconstruct_context();
+        estimate_context_tokens_for_model(&ctx.messages, model)
+    }
+
+    /// Aggregate session token and cost usage:
+    /// - `total_*_tokens`, `total_cost_usd`, and `by_model` span the entire session tree
+    ///   (all branches and pre-compaction turns), attributing each entry to its branch's effective
+    ///   model along its ancestor chain.
+    /// - `last_*_tokens` and `active_model` strictly reflect the active branch (`root -> leaf_id`)
+    ///   so sibling branches never pollute latest-turn stats after a fork.
+    pub fn usage_summary(&self) -> SessionUsageSummary {
+        let mut summary = SessionUsageSummary::default();
+        let mut by_model: BTreeMap<String, ModelUsageSummary> = BTreeMap::new();
+        let initial_model = self
+            .header
+            .initial_model
+            .as_ref()
+            .map(|m| m.model_id.clone())
+            .filter(|m| !m.is_empty());
+
+        let mut effective_model_by_id: HashMap<&str, String> =
+            HashMap::with_capacity(self.entries.len());
+
+        let record_usage = |summary: &mut SessionUsageSummary,
+                            by_model: &mut BTreeMap<String, ModelUsageSummary>,
+                            u: &jimu_ai::Usage,
+                            model_key: &str| {
+            summary.total_input_tokens = summary.total_input_tokens.saturating_add(u.input);
+            summary.total_output_tokens = summary.total_output_tokens.saturating_add(u.output);
+            summary.total_cache_read_input_tokens = summary
+                .total_cache_read_input_tokens
+                .saturating_add(u.cache_read);
+            summary.total_cache_creation_input_tokens = summary
+                .total_cache_creation_input_tokens
+                .saturating_add(u.cache_write);
+            summary.total_cost_usd += u.cost_total;
+
+            if !model_key.is_empty()
+                && (u.input > 0 || u.output > 0 || u.cache_read > 0 || u.cache_write > 0)
+            {
+                let bucket =
+                    by_model
+                        .entry(model_key.to_owned())
+                        .or_insert_with(|| ModelUsageSummary {
+                            model_id: model_key.to_owned(),
+                            ..ModelUsageSummary::default()
+                        });
+                bucket.input_tokens = bucket.input_tokens.saturating_add(u.input);
+                bucket.output_tokens = bucket.output_tokens.saturating_add(u.output);
+                bucket.cache_read_input_tokens =
+                    bucket.cache_read_input_tokens.saturating_add(u.cache_read);
+                bucket.cache_creation_input_tokens = bucket
+                    .cache_creation_input_tokens
+                    .saturating_add(u.cache_write);
+                bucket.cost_usd += u.cost_total;
+            }
+        };
+
+        for entry in &self.entries {
+            let parent_model = entry
+                .parent_id
+                .as_deref()
+                .and_then(|pid| effective_model_by_id.get(pid))
+                .cloned()
+                .or_else(|| initial_model.clone())
+                .unwrap_or_default();
+
+            let current_model = match &entry.payload {
+                SessionEntryPayload::ModelChange { model_id, .. } if !model_id.is_empty() => {
+                    model_id.clone()
+                }
+                SessionEntryPayload::Message {
+                    message: AgentMessage::Llm(Message::Assistant(a)),
+                } => {
+                    let model_key = if a.model.is_empty() {
+                        parent_model
+                    } else {
+                        a.model.clone()
+                    };
+                    record_usage(&mut summary, &mut by_model, &a.usage, &model_key);
+                    model_key
+                }
+                SessionEntryPayload::Compaction { usage: Some(u), .. } => {
+                    record_usage(&mut summary, &mut by_model, u, &parent_model);
+                    parent_model
+                }
+                _ => parent_model,
+            };
+
+            effective_model_by_id.insert(entry.id.as_str(), current_model);
+        }
+
+        let mut active_model = initial_model;
+        for entry in self.active_branch() {
+            match &entry.payload {
+                SessionEntryPayload::ModelChange { model_id, .. } if !model_id.is_empty() => {
+                    active_model = Some(model_id.clone());
+                }
+                SessionEntryPayload::Message {
+                    message: AgentMessage::Llm(Message::Assistant(a)),
+                } => {
+                    if !a.model.is_empty() {
+                        active_model = Some(a.model.clone());
+                    }
+                    let u = &a.usage;
+                    if u.input > 0 || u.output > 0 || u.cache_read > 0 || u.cache_write > 0 {
+                        summary.last_input_tokens = u.input;
+                        summary.last_output_tokens = u.output;
+                        summary.last_cache_read_input_tokens = u.cache_read;
+                        summary.last_cache_creation_input_tokens = u.cache_write;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        summary.active_model = active_model;
+        summary.by_model = by_model.into_values().collect();
+        summary
+    }
+
     /// Snapshot current context-window utilization for `model`.
     ///
     /// Returns `None` when `model.context_window == 0`.
@@ -718,7 +821,7 @@ impl SessionManager {
             return None;
         }
         let ctx = self.reconstruct_context();
-        let est = estimate_context_tokens(&ctx.messages);
+        let est = estimate_context_tokens_for_model(&ctx.messages, model);
         let tokens = if ctx.latest_compaction.is_some() && est.reported_tokens == 0 {
             None
         } else if est.reported_tokens > 0 || !ctx.messages.is_empty() {
@@ -748,7 +851,7 @@ impl SessionManager {
     /// Returns `true` when auto-compaction should run for `model` after accounting for
     /// `extra_tokens` (such as an incoming user prompt not yet appended to the branch).
     pub fn needs_compaction_with_extra(&self, model: &Model, extra_tokens: u64) -> bool {
-        let est = self.estimate_tokens();
+        let est = self.estimate_tokens_for_model(model);
         should_compact(
             est.total_tokens.saturating_add(extra_tokens),
             model,
@@ -781,7 +884,8 @@ impl SessionManager {
             return None;
         }
 
-        let tokens_before = estimate_context_tokens(&reconstructed.messages).total_tokens;
+        let tokens_before =
+            estimate_context_tokens_for_model(&reconstructed.messages, model).total_tokens;
         let first_kept_entry_id =
             select_first_kept_entry_id(&branch, self.compaction_config.keep_recent_tokens);
         let previous_summary = reconstructed

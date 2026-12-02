@@ -70,6 +70,12 @@ impl ScrollbackState {
         self.push(ScrollbackEntry::running(RenderBlock::ToolCall(block)))
     }
 
+    /// Append an already-completed historical tool block without starting a live timer.
+    pub fn add_tool(&mut self, tool: ToolBlockData, renderers: &ToolRendererRegistry) -> EntryId {
+        let block = tool.into_block(renderers);
+        self.push_block(RenderBlock::ToolCall(block))
+    }
+
     /// Replace the tool's current presentation snapshot while preserving entry identity and folds.
     pub fn update_tool(
         &mut self,

@@ -51,8 +51,8 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
 | `jimu-tools` | 模块化内置工具箱（`fs`、`patch`、`search`、`shell`、`monitor`、`sleep`、`web-fetch` + Schema 覆盖） | 子进程工具（`exec_command`、`write_stdin`、`monitor`）必须用 `#[cfg(not(target_os = "ios"))]` 隔离，确保全仓库可通过 `aarch64-apple-ios` 编译 |
 | `jimu-kit` | 高阶无头会话组装（可扩展 `SkillCatalog` + 回合前自动刷新与可选跨平台 `SkillWatcher`、增量 Diff、BM25 `tool_search`、MCP、后台唤醒收件箱） | 默认关 `stdio` 时零 `tokio`；`watch` feature 仅在非 Wasm / 非 iOS 平台引入 `notify` |
 | `jimu-tui` | 源自 Grok Build 原版引擎的 Inline / Fullscreen 双屏终端 UI 框架（默认零 `jimu-*` 依赖，含 `[Image #N]` 图片粘贴、默认隐藏顶栏 + 底部默认状态栏、`ThemeOverrides`、`ChromeSlots` 装饰钩子；可选 `jimu` feature 原生直连 `KitSession`） | 默认不含 `jimu-*` 依赖；重型媒体能力（`clipboard-image`/`inline-image`/`mermaid`）按 feature 可选；`syntect` 走纯 Rust `default-fancy`；隔离 iOS，严禁被 `jimu-ffi` 引用，在 `apps/jimu` 中仅允许通过可选 `tui` feature 引入 |
-| `jimu-ffi` | C-ABI 桥接层（供 Swift `JimuKit` 等原生 SDK 链接） | **严禁**引入 `jimu-http` / `reqwest` / `rustls` / `jimu-tui` |
-| `apps/jimu` (`jimu`) | `src/core/` 负责配置、信任、环境、认证、工具、MCP 与会话装配。`src/modes/` 提供 TUI、ACP、RPC 和单次执行入口。四个模式共用工具选择与 `KitSession`。 | RPC/ACP 的 `stdout` 只输出协议 JSON；`--no-default-features` 无头构建保持零 `jimu-tui` 依赖。 |
+| `jimu-ffi` | C-ABI 桥接层（薄包装 `KitSession`、复用 `jimu-ai::oauth` 与 `jimu-kit::collect_skill_watch_dirs`，供 Swift `JimuKit` 等原生 SDK 链接） | **严禁**引入 `jimu-http` / `reqwest` / `rustls` / `jimu-tui` |
+| `apps/jimu` (`jimu`) | `src/core/` 负责配置、信任、环境、认证、工具权限分类、MCP、热重载、模型恢复、会话扫描与会话装配。`src/modes/` 提供 TUI、ACP、RPC 和单次执行入口。四个模式共用工具选择、`HookRuntime`、`AuthStreamProvider` 与 `KitSession`。 | RPC/ACP 的 `stdout` 只输出协议 JSON；`--no-default-features` 无头构建保持零 `jimu-tui` 依赖。 |
 
 ---
 
@@ -63,7 +63,7 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
 - 配置按用户 `settings.json`、项目 `.jimu/settings.json`、项目 `.jimu/settings.local.json`、各次 `--settings <file|json>`、专用 CLI 参数的顺序合并。`--setting-sources` 只筛选前三个来源。文件中的资源路径相对文件目录，内联配置和 CLI 资源路径相对 CLI 工作目录。`--fast <on|off>` 必须显式指定值，映射到布尔配置 `fast`。
 - 项目配置与本地配置（含其中的 `command_tools`、`hooks`、`mcp_servers`、`env`）需要项目信任。TUI 同意后保存规范路径，`--trust-project` 仅对本次运行生效。未信任时跳过这些来源并提示。项目共享配置中的整个 `tui` 对象始终忽略并提示。TUI 偏好每次只修改用户文件中的对应字段。
 - 四个模式默认开启 11 个工具，包括 `exec`、`sleep`、`monitor`，默认关闭 `apply_patch`。配置 `tools` 和可重复的 `--tools` 共用规则，普通名称替换集合，`+name` / `-name` 增删，空数组或 `--no-tools` 清空内置集合。`command_tools` 注册一次性外部命令工具（延迟加载），`hooks` 对标 Claude Code 协议支持 `PreToolUse` / `PostToolUse` / `Stop`（`command` / `http`）。
-- `ResolvedEnv` 依次应用进程环境、各层 `env`、`-e/--env`。`null` 删除变量，子进程始终剥离 `OSC7577_TOKEN`。模型密钥、代理、Shell、stdio MCP、`command_tools`、`hooks` 与 `tui.status_line` 使用同一份会话配置。代理设置通过库中立的 `jimu_http::ProxyConfig` 和 `ReqwestTransport::with_proxy_config` 传入。
+- `ResolvedEnv` 依次应用进程环境、各层 `env`、`-e/--env`。`null` 删除变量，子进程始终剥离 `OSC7577_TOKEN`。模型密钥、代理、Shell、TUI `!cmd`、stdio MCP、`command_tools`、`hooks` 与 `tui.status_line` 使用同一份会话配置。代理设置通过库中立的 `jimu_http::ProxyConfig` 和 `ReqwestTransport::with_proxy_config` 传入。
 
 ## 4. Prompt Cache 前缀稳定与核心不变量（铁律）
 
@@ -74,18 +74,19 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
    - 动态工具增减一律走延迟网关（`deferred_tools` 上下文块 + `tool_search` + `call_tool`），绝不改写顶层 `tools` 数组。
 2. **动态上下文与 Skills 增量更新**：
    - `set_context(name, text)` 同名同值严格去重，变化时只在两轮之间以 `<system-reminder>` 追加在对话末尾，绝不回改头部系统指令。
-   - **Skills 增量 Diff 与自动热加载**：仅在新开会话和压缩后发送一次完整 `<available_skills>`（全量渲染所有可见 Skills，不做预算截断或路径别名压缩）；默认在每轮 `prompt` 前自动重扫 Skills（可由 `auto_reload_skills` 关闭），并在非 iOS / 非 Wasm 平台提供可选 `SkillWatcher` 实时感知目录变更（支持尚未创建的 root 祖先目录与防环软链）。会话中途增删、移动或重指向软链 Skill 只在末尾追加 `# Skills changed` 增量，单纯原地修改已有 `SKILL.md` 正文静默不刷屏（模型通过 `read` 直接读最新磁盘文件）。
+   - **Skills 增量 Diff、自动热加载与统一 `is_meta` 展开**：仅在新开会话和压缩后发送一次完整 `<available_skills>`（全量渲染所有可见 Skills，不做预算截断或路径别名压缩）；默认在每轮 `prompt` 与 `steer`/`follow_up` 准入前自动重扫 Skills（可由 `auto_reload_skills` 关闭），并在非 iOS / 非 Wasm 平台提供可选 `SkillWatcher` 实时感知目录变更（目录收集规则由 `collect_skill_watch_dirs` 跨平台共享）。显式 Skill 引用（行首 `/<skill> [args]`、`/skill:<name>`、句中 `/<skill>` 与 `$<skill>`，含普通消息与插话）统一在 `jimu-kit` 内核以 `is_meta = true` 隐藏上下文展开 `SKILL.md` 正文，**严禁前端改写 `UserMessage` 原文**，确保输入框、队列、已发送记录与 `resume` 回放始终只展示用户原始输入。会话中途增删、移动或重指向软链 Skill 只在末尾追加 `# Skills changed` 增量，单纯原地修改已有 `SKILL.md` 正文静默不刷屏。
 3. **压缩（Compaction）与 Token 估算**：
-   - 自动压缩在**每次调用 LLM 前**触发（含新回合发请求前的 Pre-Turn 检查与工具调用循环内的 Mid-Turn 暂停压缩），默认不做回合结束后的 Post-Turn 强制压缩（保护 Prompt Cache、避免闲置浪费）；若上游返回上下文超限错误（`is_context_overflow_error`），触发每步至多 1 次反应式压缩重试（摘要请求超限时自动对副本渐进裁剪后重试），并由连续失败熔断器（`MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3`）防死循环。
+   - 自动压缩在**每次调用 LLM 前**触发（含新回合发请求前的 Pre-Turn 检查、工具调用循环内的 Mid-Turn 暂停压缩，以及 `steer`/`follow_up` 经 `PauseReason` 统一准入时的 Pre-Turn 检查），默认不做回合结束后的 Post-Turn 强制压缩（保护 Prompt Cache、避免闲置浪费）；若上游返回上下文超限错误（`is_context_overflow_error`），触发每步至多 1 次反应式压缩重试（摘要请求超限时自动对副本渐进裁剪后重试），并由连续失败熔断器（`MAX_CONSECUTIVE_AUTOCOMPACT_FAILURES = 3`）防死循环。
    - 自动压缩生成摘要时，优先原样复用父请求完整前缀并在末尾追加摘要指令，最大化命中服务端缓存读取。
-   - Token 估算必须排除图片原始 base64 字节（单图按固定常量如 `1_200` tokens 计），默认预留采用双段安全垫 `min(max_output_tokens, 20_000) + 13_000`（如 200k 窗口 167k 触发、1M 窗口 967k 触发，同时受 `context_window / 2` 下限保护，可由 `compaction_reserve_tokens` / `--compact-tokens` 显式覆盖）。
+   - Token 估算统一以 `jimu-ai` 为单一真源（计入 `model.server_tools`、排除图片原始 base64 字节，单图按 `1_200` tokens 计），默认预留采用双段安全垫 `min(max_output_tokens, 20_000) + 13_000`（如 200k 窗口 167k 触发、1M 窗口 967k 触发，同时受 `context_window / 2` 下限保护，可由 `compaction_reserve_tokens` / `--compact-tokens` 显式覆盖）。
 4. **线协议与模型兼容硬约束**：
+   - **单一跨模型与端点 Handoff 真源**：同源同模型判定 `(provider, api, id, endpoint)`、加密推理签名/`item_id`/`thought_signature`/图片降级统一由 `jimu-ai::transform_messages` 完成，各 provider 直接序列化其输出。
    - **Anthropic Messages / Google Gemini / OpenAI Completions**：相邻的 `role: "user"` 消息（如多条 `<system-reminder>`、用户发言、`tool_result`/`functionResponse` 后紧跟的提醒或插话）在传输序列化层自动合并为单条 `user` 消息，避免触发上游或兼容网关的 `roles must alternate` 400 报错；Anthropic `is_error: true` 结果里的图片拆成后续独立图片块；Claude 4.7+/5.x 自动走 `adaptive` 思考模式，旧模型手动 `budget_tokens` 在 `max_tokens <= 1024` 时自动跳过思考块防 400 报错；保留根级 `$ref`/组合器工具 Schema。
-   - **OpenAI Responses / Completions**：同模型保留 `item_id` 与加密推理签名，跨模型切换时自动剥离私有签名降级为纯文本；Completions 工具结果中的图片拆为紧随的用户多模态消息块保留视觉上下文。
+   - **OpenAI Responses / Completions**：Responses 与 Codex Responses 共用公共请求构建与流驱动（reasoning 模型自动屏蔽 `temperature`）；同模型同端点保留 `item_id` 与加密推理签名，跨模型切换时自动剥离私有签名降级为纯文本并按需合成合法 `fc_` `item_id`；Completions 工具结果中的图片拆为紧随的用户多模态消息块保留视觉上下文。
    - **助手正文纯净**：严禁往助手 `text` 块拼接长度截断等系统提示，截断一律通过 `StopReason::Length` 表达。
 5. **进程、安全与取消收尾**：
    - **零孤儿进程与控制终端隔离**：所有子进程（`exec_command`、`monitor`、stdio MCP、`command_tools`、`hooks`、`status_line`、TUI `!cmd`）在 Unix 非 PTY 模式下必须通过 `setsid()`（`EPERM` 时回退 `setpgid(0, 0)`）脱离宿主控制终端 `/dev/tty` 并独立成进程组，防止交互式子 shell 抢占前台进程组触发 `SIGTTIN` 挂起宿主 TUI；超时、取消或会话关闭时对整个负进程组发送 `SIGKILL` 并回收句柄。
-   - **取消收尾义务**：`abort()` 即使在事件流未被外部轮询时也必须推进底层取消收尾，清理未消费的 `steer` 队列，确保紧接着的下一轮调用绝不误报 `Busy`。
+   - **取消收尾义务**：`Agent` 非流式与流式运行统一走 `SharedRunDriver`；`abort()` 即使在事件流未被外部轮询时也必须推进底层取消收尾，清理未消费的 `steer` 队列，确保紧接着的下一轮调用绝不误报 `Busy`。
    - **网络与文件安全**：Swift `URLSession` 必须使用无痕会话（`ephemeral`、`urlCache = nil`）。`web_fetch` 逐跳检查目标，默认限制为公网访问，仅对域名解析结果放行 `198.18.0.0/15` TUN Fake-IP。ACP 的本地访问许可只覆盖同一协议、主机和端口。IPv4 和 IPv6 链路本地地址始终拦截。本地主机名的解析结果可丢弃 IPv6 链路本地地址，再用剩余地址执行审批和访问。`write`/`edit`/`apply_patch` 遇到软链接时写入真实目标文件而非破坏软链接本身。
 
 ---

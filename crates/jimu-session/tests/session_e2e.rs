@@ -11,10 +11,10 @@ use jimu_ai::{
 };
 use jimu_schema::{obj_schema, str_schema};
 use jimu_session::{
-    CompactionConfig, CompactionInput, CompactionOutput, CompactionStrategy, IMAGE_TOKEN_ESTIMATE,
-    JsonlSessionStore, SessionConfig, SessionEntryPayload, SessionError, SessionEvent,
-    SessionManager, compaction_threshold, effective_reserve_tokens, estimate_context_tokens,
-    should_compact,
+    CompactionConfig, CompactionInput, CompactionOutput, CompactionStrategy,
+    IMAGE_INPUT_TOKEN_ESTIMATE, JsonlSessionStore, SessionConfig, SessionEntryPayload,
+    SessionError, SessionEvent, SessionManager, compaction_threshold, effective_reserve_tokens,
+    estimate_context_tokens, should_compact,
 };
 use jimu_testkit::{FauxTransport, assert_prompt_prefix_identical};
 use std::sync::{Arc, Mutex};
@@ -108,6 +108,7 @@ fn jsonl_persistence_reopen_fork_and_context_deduplication() {
             api: ApiKind::OpenaiResponses,
             provider: "openai".into(),
             model: "gpt-5.4".into(),
+            endpoint: None,
             response_id: None,
             thinking_level: None,
             usage: Usage::default(),
@@ -248,6 +249,7 @@ fn base64_image_exclusion_and_compaction_threshold_math() {
     let two_mb_base64 = "A".repeat(2 * 1024 * 1024);
     let messages = vec![AgentMessage::Llm(Message::User(UserMessage {
         is_meta: false,
+        steered: false,
         id: None,
         content: vec![
             ContentPart::Text(TextContent::plain("Analyze this screenshot")),
@@ -260,7 +262,7 @@ fn base64_image_exclusion_and_compaction_threshold_math() {
     }))];
 
     let est = estimate_context_tokens(&messages);
-    assert_eq!(est.total_tokens, IMAGE_TOKEN_ESTIMATE + 6);
+    assert_eq!(est.total_tokens, IMAGE_INPUT_TOKEN_ESTIMATE + 6);
     assert!(!should_compact(
         est.total_tokens,
         &huge_out_model,
@@ -566,6 +568,7 @@ fn review_regressions_baseline_update_flush_retry_output_tokens_and_oversized_tu
         api: ApiKind::OpenaiResponses,
         provider: "openai".into(),
         model: "gpt-5.4".into(),
+        endpoint: None,
         response_id: None,
         thinking_level: None,
         usage: Usage {
@@ -593,6 +596,7 @@ fn review_regressions_baseline_update_flush_retry_output_tokens_and_oversized_tu
         api: ApiKind::OpenaiResponses,
         provider: "openai".into(),
         model: "gpt-5.4".into(),
+        endpoint: None,
         response_id: None,
         thinking_level: None,
         usage: Usage {
@@ -634,6 +638,7 @@ fn review_regressions_baseline_update_flush_retry_output_tokens_and_oversized_tu
             api: ApiKind::OpenaiResponses,
             provider: "openai".into(),
             model: "gpt-5.4".into(),
+            endpoint: None,
             response_id: None,
             thinking_level: None,
             usage: Usage::default(),
@@ -656,6 +661,7 @@ fn review_regressions_baseline_update_flush_retry_output_tokens_and_oversized_tu
             api: ApiKind::OpenaiResponses,
             provider: "openai".into(),
             model: "gpt-5.4".into(),
+            endpoint: None,
             response_id: None,
             thinking_level: None,
             usage: Usage::default(),
@@ -738,4 +744,194 @@ fn review_batch2_named_context_dedup_and_ephemeral_ordering() {
         !reopened.set_context("context", "persistent-v1"),
         "forked branch with persistent 'context' must deduplicate"
     );
+}
+
+#[test]
+fn model_metadata_full_roundtrip_merge_server_tools_and_branch_usage_summary() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("meta-usage.jsonl");
+    let store = Arc::new(JsonlSessionStore::new(&path));
+
+    let mut initial_model = Model::new(
+        "claude-sonnet-4-6",
+        "anthropic",
+        ApiKind::AnthropicMessages,
+        "https://api.anthropic.com",
+    );
+    initial_model.name = "Claude Sonnet 4.6".into();
+    initial_model.context_window = 200_000;
+    initial_model.max_output_tokens = 16_000;
+    initial_model.supports_images = true;
+    initial_model.supports_reasoning = true;
+    initial_model.cost = jimu_ai::ModelCost {
+        input: 3.0,
+        output: 15.0,
+        cache_read: 0.3,
+        cache_write: 3.75,
+    };
+    initial_model.compat = Some(jimu_ai::ModelCompat {
+        max_tokens_field: None,
+        anthropic_thinking: Some(jimu_ai::AnthropicThinkingMode::Adaptive),
+    });
+    initial_model.server_tools.push(
+        serde_json::json!({"type": "web_search_20250305", "name": "web_search"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    initial_model.headers = vec![("x-secret".into(), "must-not-persist".into())];
+
+    let mut cfg = SessionConfig::new("Base system", vec![]);
+    cfg.initial_model = Some(jimu_session::SessionModelMetadata::from_model(
+        &initial_model,
+    ));
+
+    let mut mgr = SessionManager::open(store.clone(), cfg).unwrap();
+
+    // 1. Estimate tokens with `model.server_tools` counted before first provider usage.
+    let without_server_est = mgr.estimate_tokens();
+    let with_server_est = mgr.estimate_tokens_for_model(&initial_model);
+    assert!(with_server_est.total_tokens > without_server_est.total_tokens);
+
+    // 2. Branch A turn on initial_model (100 in / 20 out).
+    let u1 = mgr
+        .append_message(AgentMessage::Llm(Message::User(UserMessage::text("hi", 1))))
+        .unwrap();
+    let a_leaf = mgr
+        .append_message(AgentMessage::Llm(Message::Assistant(AssistantMessage {
+            content: vec![AssistantBlock::Text(TextContent::plain("reply A"))],
+            api: ApiKind::AnthropicMessages,
+            provider: "anthropic".into(),
+            model: "claude-sonnet-4-6".into(),
+            endpoint: Some(jimu_ai::endpoint_hash("https://api.anthropic.com")),
+            response_id: None,
+            thinking_level: None,
+            usage: Usage {
+                input: 100,
+                output: 20,
+                cache_read: 10,
+                cache_write: 5,
+                total_tokens: 135,
+                cost_total: 0.01,
+                ..Usage::default()
+            },
+            stop_reason: StopReason::Stop,
+            error_message: None,
+            diagnostics: Vec::new(),
+            timestamp: 2,
+            duration_ms: None,
+        })))
+        .unwrap();
+
+    // Fork at u1 into Branch B, switch model, append assistant turn + compaction usage.
+    mgr.fork(&u1.id).unwrap();
+    let mut model_b = Model::new(
+        "gpt-5.4",
+        "openai",
+        ApiKind::OpenaiResponses,
+        "https://proxy.example.com/v1",
+    );
+    model_b.context_window = 128_000;
+    model_b.max_output_tokens = 8_192;
+    mgr.append_model_metadata(jimu_session::SessionModelMetadata::from_model(&model_b))
+        .unwrap();
+    mgr.append_message(AgentMessage::Llm(Message::Assistant(AssistantMessage {
+        content: vec![AssistantBlock::Text(TextContent::plain("reply B"))],
+        api: ApiKind::OpenaiResponses,
+        provider: "openai".into(),
+        model: "gpt-5.4".into(),
+        endpoint: Some(jimu_ai::endpoint_hash("https://proxy.example.com/v1")),
+        response_id: None,
+        thinking_level: None,
+        usage: Usage {
+            input: 500,
+            output: 80,
+            cache_read: 50,
+            cache_write: 0,
+            total_tokens: 630,
+            cost_total: 0.05,
+            ..Usage::default()
+        },
+        stop_reason: StopReason::Stop,
+        error_message: None,
+        diagnostics: Vec::new(),
+        timestamp: 3,
+        duration_ms: None,
+    })))
+    .unwrap();
+    mgr.commit_compaction(
+        CompactionOutput {
+            summary: "summary B".into(),
+            first_kept_entry_id: String::new(),
+            usage: Some(Usage {
+                input: 40,
+                output: 10,
+                total_tokens: 50,
+                cost_total: 0.002,
+                ..Usage::default()
+            }),
+        },
+        630,
+    )
+    .unwrap();
+
+    // Fork back to Branch A and verify branch-isolated `last_*` + `active_model` vs tree-wide totals.
+    mgr.fork(&a_leaf.id).unwrap();
+    let usage = mgr.usage_summary();
+    assert_eq!(usage.active_model.as_deref(), Some("claude-sonnet-4-6"));
+    assert_eq!(usage.last_input_tokens, 100);
+    assert_eq!(usage.last_output_tokens, 20);
+    assert_eq!(usage.last_cache_read_input_tokens, 10);
+    assert_eq!(usage.last_cache_creation_input_tokens, 5);
+    assert_eq!(usage.total_input_tokens, 100 + 500 + 40);
+    assert_eq!(usage.total_output_tokens, 20 + 80 + 10);
+    assert_eq!(usage.by_model.len(), 2);
+    let b_bucket = usage
+        .by_model
+        .iter()
+        .find(|m| m.model_id == "gpt-5.4")
+        .unwrap();
+    assert_eq!(b_bucket.input_tokens, 540);
+    assert_eq!(b_bucket.output_tokens, 90);
+
+    // 3. Reopen from JSONL and verify full metadata roundtrip + `merge_with_configured`.
+    let reopened = SessionManager::open(store, SessionConfig::new("Base system", vec![])).unwrap();
+    let meta = reopened.header().initial_model.as_ref().unwrap();
+    assert_eq!(meta.name.as_deref(), Some("Claude Sonnet 4.6"));
+    assert_eq!(meta.cost.as_ref(), Some(&initial_model.cost));
+    assert_eq!(meta.compat, initial_model.compat);
+    assert_eq!(meta.server_tools, initial_model.server_tools);
+
+    // Same origin configured model preserves host headers while applying session overrides.
+    let mut configured_same = initial_model.clone();
+    configured_same.context_window = 100_000;
+    configured_same.headers = vec![("x-auth".into(), "live-token".into())];
+    let merged_same = meta.merge_with_configured(&configured_same);
+    assert_eq!(merged_same.headers, configured_same.headers);
+    assert_eq!(merged_same.context_window, 200_000);
+    assert_eq!(merged_same.name, "Claude Sonnet 4.6");
+    assert_eq!(merged_same.server_tools, initial_model.server_tools);
+
+    // Different origin configured model must NOT leak headers or server_tools, and keeps
+    // configured.name when session stored no custom name.
+    let mut configured_other = Model::new(
+        "gpt-5.4",
+        "openai",
+        ApiKind::OpenaiResponses,
+        "https://api.openai.com/v1",
+    );
+    configured_other.name = "GPT-5.4 Official".into();
+    configured_other.headers = vec![("authorization".into(), "Bearer secret".into())];
+    configured_other.server_tools.push(
+        serde_json::json!({"type": "web_search"})
+            .as_object()
+            .unwrap()
+            .clone(),
+    );
+    let b_meta = jimu_session::SessionModelMetadata::from_model(&model_b);
+    let merged_other = b_meta.merge_with_configured(&configured_other);
+    assert_eq!(merged_other.base_url, "https://proxy.example.com/v1");
+    assert!(merged_other.headers.is_empty());
+    assert!(merged_other.server_tools.is_empty());
+    assert_eq!(merged_other.name, "GPT-5.4 Official");
 }

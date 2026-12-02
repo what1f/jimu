@@ -1,6 +1,6 @@
 use crate::error::SessionError;
 use crate::manager::SessionManager;
-use crate::types::{SessionEntry, SessionEntryPayload, now_ms};
+use crate::types::{SessionEntry, SessionEntryPayload, format_context_block, now_ms};
 use jimu_agent::{AgentMessage, AgentMiddleware, FinishTurnCtx, TurnDecision};
 use jimu_ai::{
     AssistantBlock, BoxFuture, CancelToken, ContentPart, Message, Model, SimpleStreamOptions,
@@ -11,8 +11,10 @@ use serde::{Deserialize, Serialize};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 
-/// Fixed token estimate per image content part (excludes raw base64 bytes).
-pub const IMAGE_TOKEN_ESTIMATE: u64 = 1_200;
+pub use jimu_ai::{
+    IMAGE_INPUT_TOKEN_ESTIMATE, estimate_content_parts_tokens, estimate_message_tokens,
+    estimate_server_tools_tokens, estimate_tools_tokens,
+};
 
 /// Default maximum character length for a persisted compaction summary.
 pub const DEFAULT_MAX_SUMMARY_CHARS: usize = 24_000;
@@ -129,69 +131,7 @@ pub struct ContextTokenEstimate {
     pub last_usage_index: Option<usize>,
 }
 
-fn chars_to_tokens(chars: usize) -> u64 {
-    (chars as u64).div_ceil(4)
-}
-
-/// Estimate tokens for a slice of [`ContentPart`]s, counting each image as a fixed
-/// [`IMAGE_TOKEN_ESTIMATE`] (`1_200`) and excluding raw base64 `ImageContent.data`.
-pub fn estimate_content_parts_tokens(parts: &[ContentPart]) -> u64 {
-    let mut text_chars: usize = 0;
-    let mut image_tokens: u64 = 0;
-    for part in parts {
-        match part {
-            ContentPart::Text(t) => text_chars = text_chars.saturating_add(t.text.len()),
-            ContentPart::Image(_) => {
-                image_tokens = image_tokens.saturating_add(IMAGE_TOKEN_ESTIMATE)
-            }
-        }
-    }
-    chars_to_tokens(text_chars).saturating_add(image_tokens)
-}
-
-/// Estimate tokens for a single [`Message`] (`chars / 4`, excluding base64 image data).
-pub fn estimate_message_tokens(msg: &Message) -> u64 {
-    match msg {
-        Message::System(sys) => {
-            let mut chars = sys.content.len();
-            for (_, sec) in &sys.sections {
-                if let Some(text) = sec {
-                    chars = chars.saturating_add(text.len());
-                }
-            }
-            if !sys.tools_added.is_empty()
-                && let Ok(serialized) = serde_json::to_string(&sys.tools_added)
-            {
-                chars = chars.saturating_add(serialized.len());
-            }
-            chars_to_tokens(chars)
-        }
-        Message::User(user) => estimate_content_parts_tokens(&user.content),
-        Message::Assistant(assistant) => {
-            let mut chars: usize = 0;
-            for block in &assistant.content {
-                match block {
-                    AssistantBlock::Provider(p) => {
-                        chars = chars
-                            .saturating_add(jimu_ai::transform::provider_bytes(&p.data) as usize)
-                    }
-                    AssistantBlock::Text(t) => chars = chars.saturating_add(t.text.len()),
-                    AssistantBlock::Thinking(th) => chars = chars.saturating_add(th.thinking.len()),
-                    AssistantBlock::ToolCall(tc) => {
-                        chars = chars.saturating_add(tc.name.len());
-                        if let Ok(args_json) = serde_json::to_string(&tc.arguments) {
-                            chars = chars.saturating_add(args_json.len());
-                        }
-                    }
-                }
-            }
-            chars_to_tokens(chars)
-        }
-        Message::ToolResult(tr) => estimate_content_parts_tokens(&tr.content),
-    }
-}
-
-/// Estimate tokens for an [`AgentMessage`].
+/// Estimate tokens for an [`AgentMessage`] using `jimu-ai`'s canonical token estimator.
 pub fn estimate_agent_message_tokens(msg: &AgentMessage) -> u64 {
     match msg {
         AgentMessage::Llm(m) => estimate_message_tokens(m),
@@ -262,6 +202,21 @@ pub fn estimate_context_tokens(messages: &[AgentMessage]) -> ContextTokenEstimat
         trailing_tokens: estimated,
         last_usage_index: None,
     }
+}
+
+/// Estimate context tokens for a message list under `model`, additionally charging for
+/// `model.server_tools` declarations when no provider-reported prompt usage anchors the branch yet.
+pub fn estimate_context_tokens_for_model(
+    messages: &[AgentMessage],
+    model: &Model,
+) -> ContextTokenEstimate {
+    let mut est = estimate_context_tokens(messages);
+    if est.last_usage_index.is_none() && !model.server_tools.is_empty() {
+        let server_tools_tokens = estimate_server_tools_tokens(&model.server_tools);
+        est.total_tokens = est.total_tokens.saturating_add(server_tools_tokens);
+        est.trailing_tokens = est.trailing_tokens.saturating_add(server_tools_tokens);
+    }
+    est
 }
 
 /// Snapshot of current context-window usage for UI meters and diagnostics.
@@ -397,7 +352,7 @@ pub(crate) fn select_first_kept_entry_id(
         let entry_tokens = match &slice[rel_idx].payload {
             SessionEntryPayload::Message { message } => estimate_agent_message_tokens(message),
             SessionEntryPayload::ContextBlock { name, text, .. } => {
-                chars_to_tokens(name.len() + text.len() + 40)
+                (format_context_block(name, text).len() as u64).div_ceil(4)
             }
             _ => 0,
         };
@@ -538,7 +493,8 @@ impl AgentMiddleware for MidTurnCompactionMiddleware {
                 let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
                 session.compaction_config().clone()
             };
-            let est = estimate_context_tokens(&ctx.snapshot.messages);
+            let est =
+                estimate_context_tokens_for_model(&ctx.snapshot.messages, &ctx.snapshot.model);
             if should_compact(est.total_tokens, &ctx.snapshot.model, &config) {
                 Some(TurnDecision::Pause)
             } else {

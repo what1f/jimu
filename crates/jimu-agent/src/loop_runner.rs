@@ -73,14 +73,36 @@ impl QueuedInput {
         self
     }
 
-    pub(crate) fn into_agent_message(self) -> AgentMessage {
+    pub fn into_agent_message(self) -> AgentMessage {
+        self.into_agent_message_with_steered(false)
+    }
+
+    /// Convert into an [`AgentMessage`] marked as steered (for non-meta steering messages).
+    pub fn into_steered_agent_message(self) -> AgentMessage {
+        let steered = !self.is_meta;
+        self.into_agent_message_with_steered(steered)
+    }
+
+    fn into_agent_message_with_steered(self, steered: bool) -> AgentMessage {
         AgentMessage::Llm(Message::User(UserMessage {
             id: Some(self.id),
             content: self.content,
             is_meta: self.is_meta,
+            steered,
             timestamp: now_ms(),
         }))
     }
+}
+
+/// Why the most recent completed run paused cleanly before finishing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PauseReason {
+    /// A middleware requested [`TurnDecision::Pause`] (e.g. mid-turn compaction).
+    Middleware,
+    /// Queued steering input is waiting to be admitted before the next step.
+    Steering,
+    /// Queued follow-up input is waiting to be admitted after the turn settled.
+    FollowUp,
 }
 
 /// Queue provider for steering and follow-up messages during a loop invocation.
@@ -88,8 +110,14 @@ pub trait QueueSource: Send + Sync {
     fn drain_steering(&self) -> Vec<QueuedInput>;
     fn drain_follow_up(&self) -> Vec<QueuedInput>;
     fn discard_steering(&self);
-    fn has_pending(&self) -> bool {
+    fn has_steering(&self) -> bool {
         false
+    }
+    fn has_follow_up(&self) -> bool {
+        false
+    }
+    fn has_pending(&self) -> bool {
+        self.has_steering() || self.has_follow_up()
     }
 }
 
@@ -126,6 +154,11 @@ pub struct AgentLoopConfig {
     pub sampling_params: Map<String, Value>,
     pub max_tool_result_bytes: Option<usize>,
     pub rollback_first_turn_on_failure: bool,
+    /// When `true`, the loop pauses with [`PauseReason::Steering`] / [`PauseReason::FollowUp`]
+    /// instead of draining queued inputs inline, letting a host (e.g. `KitSession`) run its
+    /// unified turn-admission pipeline (skill reload/expansion, context flush, compaction) before
+    /// resuming.
+    pub pause_before_queued_input: bool,
     pub system_prompt_updated: bool,
     pub tools_updated: bool,
 }
@@ -151,6 +184,7 @@ impl AgentLoopConfig {
             sampling_params: Map::new(),
             max_tool_result_bytes: Some(crate::DEFAULT_MAX_TOOL_RESULT_BYTES),
             rollback_first_turn_on_failure: false,
+            pause_before_queued_input: false,
             system_prompt_updated: false,
             tools_updated: false,
         }
@@ -168,8 +202,10 @@ pub struct AgentLoopOutcome {
     pub user_message_kept: bool,
     /// Error message from the last failed/aborted assistant turn, if any.
     pub last_error: Option<String>,
-    /// Whether the loop paused cleanly before the next model step via [`TurnDecision::Pause`].
+    /// Whether the loop paused cleanly before the next model step.
     pub paused: bool,
+    /// Specific reason the loop paused cleanly, if any.
+    pub pause_reason: Option<PauseReason>,
 }
 
 /// Run an agent loop starting with one or more new prompt messages.
@@ -241,7 +277,19 @@ pub(crate) fn validate_continuable(messages: &[AgentMessage]) -> Result<(), Agen
     Ok(())
 }
 
-pub(crate) type BeforeAgentEndHook = Box<dyn FnOnce(&[AgentMessage], bool, bool, bool) + Send>;
+pub(crate) type BeforeAgentEndHook =
+    Box<dyn FnOnce(&[AgentMessage], bool, Option<PauseReason>, bool) + Send>;
+
+fn extract_user_text(content: &[ContentPart]) -> String {
+    content
+        .iter()
+        .filter_map(|part| match part {
+            ContentPart::Text(t) => Some(t.text.as_str()),
+            ContentPart::Image(_) => None,
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
 
 #[allow(clippy::too_many_arguments)]
 pub(crate) async fn agent_loop_with_queues(
@@ -269,6 +317,15 @@ pub(crate) async fn agent_loop_with_queues(
     emit(AgentEvent::TurnStart);
 
     for prompt_msg in prompts {
+        if let AgentMessage::Llm(Message::User(user)) = &prompt_msg
+            && user.steered
+            && !user.is_meta
+        {
+            emit(AgentEvent::Steered {
+                id: user.id.clone().unwrap_or_default(),
+                text: extract_user_text(&user.content),
+            });
+        }
         current_messages.push(prompt_msg.clone());
         new_messages.push(prompt_msg.clone());
         emit(AgentEvent::MessageStart {
@@ -280,7 +337,7 @@ pub(crate) async fn agent_loop_with_queues(
     }
 
     let mut pending_steers = initial_steers;
-    if !skip_initial_steering && !cancel.is_cancelled() {
+    if !skip_initial_steering && !config.pause_before_queued_input && !cancel.is_cancelled() {
         pending_steers.extend(queues.drain_steering());
     }
     let mut pending_follow_ups: Vec<QueuedInput> = Vec::new();
@@ -291,7 +348,7 @@ pub(crate) async fn agent_loop_with_queues(
     let mut last_error: Option<String> = None;
     let mut explicit_continuation = false;
     let mut first_turn_failed_cleanly = false;
-    let mut paused = false;
+    let mut pause_reason: Option<PauseReason> = None;
     let mut paused_explicit_continuation = false;
 
     let tool_defs: Vec<ToolDefinition> = config.tools.iter().map(|t| t.definition()).collect();
@@ -316,7 +373,7 @@ pub(crate) async fn agent_loop_with_queues(
                         text: steer.text.clone(),
                     });
                 }
-                let msg = steer.into_agent_message();
+                let msg = steer.into_steered_agent_message();
                 current_messages.push(msg.clone());
                 new_messages.push(msg.clone());
                 emit(AgentEvent::MessageStart {
@@ -616,16 +673,24 @@ pub(crate) async fn agent_loop_with_queues(
 
             explicit_continuation = decisions.continue_requested;
 
+            if config.pause_before_queued_input && queues.has_steering() {
+                pause_reason = Some(PauseReason::Steering);
+                paused_explicit_continuation = false;
+                break 'outer;
+            }
+
             if decisions.pause
                 && (has_more_tool_calls || explicit_continuation || queues.has_pending())
             {
-                paused = true;
+                pause_reason = Some(PauseReason::Middleware);
                 paused_explicit_continuation =
                     !has_more_tool_calls && !queues.has_pending() && explicit_continuation;
                 break 'outer;
             }
 
-            pending_steers = queues.drain_steering();
+            if !config.pause_before_queued_input {
+                pending_steers = queues.drain_steering();
+            }
             if has_more_tool_calls || !pending_steers.is_empty() {
                 explicit_continuation = false;
             }
@@ -639,11 +704,24 @@ pub(crate) async fn agent_loop_with_queues(
             break 'outer;
         }
 
-        let follow_ups = queues.drain_follow_up();
-        if !follow_ups.is_empty() {
-            explicit_continuation = false;
-            pending_follow_ups = follow_ups;
-            continue 'outer;
+        if config.pause_before_queued_input {
+            if queues.has_steering() {
+                pause_reason = Some(PauseReason::Steering);
+                paused_explicit_continuation = false;
+                break 'outer;
+            }
+            if queues.has_follow_up() {
+                pause_reason = Some(PauseReason::FollowUp);
+                paused_explicit_continuation = false;
+                break 'outer;
+            }
+        } else {
+            let follow_ups = queues.drain_follow_up();
+            if !follow_ups.is_empty() {
+                explicit_continuation = false;
+                pending_follow_ups = follow_ups;
+                continue 'outer;
+            }
         }
 
         if explicit_continuation {
@@ -655,8 +733,10 @@ pub(crate) async fn agent_loop_with_queues(
         break 'outer;
     }
 
+    let paused = pause_reason.is_some();
+
     // Settling invariant: discard any remaining unread steering items so they never ambush the
-    // next independent turn, EXCEPT when pausing cleanly mid-turn for host maintenance.
+    // next independent turn, EXCEPT when pausing cleanly mid-turn for host maintenance/admission.
     if !paused {
         queues.discard_steering();
     }
@@ -682,7 +762,7 @@ pub(crate) async fn agent_loop_with_queues(
         hook(
             &current_messages,
             rolled_back,
-            paused,
+            pause_reason,
             paused_explicit_continuation,
         );
     }
@@ -698,6 +778,7 @@ pub(crate) async fn agent_loop_with_queues(
         user_message_kept,
         last_error,
         paused,
+        pause_reason,
     }
 }
 
@@ -750,6 +831,7 @@ fn empty_assistant(
         api: model.api.clone(),
         provider: model.provider.clone(),
         model: model.id.clone(),
+        endpoint: Some(jimu_ai::endpoint_hash(&model.base_url)),
         response_id: None,
         thinking_level: Some(thinking_level),
         usage: Usage::default(),

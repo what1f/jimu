@@ -16,7 +16,8 @@ use futures_core::Stream;
 use futures_util::StreamExt;
 use jimu_agent::{
     Agent, AgentConfig, AgentEvent, AgentMessage, AgentMiddleware, AgentTool, AgentToolResult,
-    ApiKeyResolver, QueueMode, QueuedInputSummary, ToolExecutionMode, ToolProgressCallback,
+    ApiKeyResolver, PauseReason, QueueMode, QueuedInput, QueuedInputSummary, ToolExecutionMode,
+    ToolProgressCallback,
 };
 use jimu_ai::{
     BoxFuture, CacheRetention, CancelToken, ContentPart, Message, Model, SimpleStreamOptions,
@@ -28,11 +29,11 @@ use jimu_session::{
     AutoCompactionGuard, CompactionConfig, CompactionResult, CompactionStrategy, ContextUsage,
     MemorySessionStore, MidTurnCompactionMiddleware, SessionConfig, SessionEntry,
     SessionEntryPayload, SessionEvent, SessionHeader, SessionManager, SessionModelMetadata,
-    SessionStore, SessionTreeNode, baseline_to_system_message, estimate_agent_message_tokens,
-    prepare_flushed_prompt,
+    SessionStore, SessionTreeNode, SessionUsageSummary, baseline_to_system_message,
+    context_block_to_agent_message, estimate_agent_message_tokens,
 };
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -60,30 +61,61 @@ fn now_ms() -> u64 {
     }
 }
 
-/// Cumulative token and cost usage attributed to a single model within a session.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct ModelUsageSummary {
-    pub model_id: String,
-    pub input_tokens: u64,
-    pub output_tokens: u64,
-    pub cache_read_input_tokens: u64,
-    pub cache_creation_input_tokens: u64,
-    pub cost_usd: f64,
+/// Optional host callback resolving persisted [`SessionModelMetadata`] into a full [`Model`]
+/// (e.g. enriching with host catalog headers or credentials) on session open and fork.
+pub type ModelResolver = Arc<dyn Fn(&SessionModelMetadata) -> Option<Model> + Send + Sync>;
+
+fn resolve_session_model(
+    meta: &SessionModelMetadata,
+    fallback_model: &Model,
+    resolver: Option<&ModelResolver>,
+) -> Model {
+    if let Some(resolver) = resolver
+        && let Some(resolved) = resolver(meta)
+    {
+        return resolved;
+    }
+    meta.resolve_model(Some(fallback_model))
+        .unwrap_or_else(|| fallback_model.clone())
 }
 
-/// Aggregated token and cost usage across an entire session, plus the latest assistant turn.
-#[derive(Debug, Clone, PartialEq, Default)]
-pub struct SessionUsageSummary {
-    pub total_input_tokens: u64,
-    pub total_output_tokens: u64,
-    pub total_cache_read_input_tokens: u64,
-    pub total_cache_creation_input_tokens: u64,
-    pub total_cost_usd: f64,
-    pub last_input_tokens: u64,
-    pub last_output_tokens: u64,
-    pub last_cache_read_input_tokens: u64,
-    pub last_cache_creation_input_tokens: u64,
-    pub by_model: Vec<ModelUsageSummary>,
+fn drain_next_queued_batch(agent: &Agent) -> Vec<AgentMessage> {
+    let steering = agent.drain_next_steering();
+    if !steering.is_empty() {
+        return steering
+            .into_iter()
+            .map(QueuedInput::into_steered_agent_message)
+            .collect();
+    }
+    agent
+        .drain_next_follow_up()
+        .into_iter()
+        .map(QueuedInput::into_agent_message)
+        .collect()
+}
+
+fn extract_user_texts(messages: &[AgentMessage], origin: KitTurnOrigin) -> Vec<String> {
+    if origin != KitTurnOrigin::Foreground {
+        return Vec::new();
+    }
+    messages
+        .iter()
+        .filter_map(|msg| match msg {
+            AgentMessage::Llm(Message::User(user)) if !user.is_meta => {
+                let text = user
+                    .content
+                    .iter()
+                    .filter_map(|part| match part {
+                        ContentPart::Text(t) => Some(t.text.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (!text.is_empty()).then_some(text)
+            }
+            _ => None,
+        })
+        .collect()
 }
 
 /// Controls how a tool is exposed to the model.
@@ -166,6 +198,11 @@ pub struct KitSessionConfig {
     /// Global byte ceiling applied to each LLM-facing tool result message.
     /// Defaults to `Some(jimu_agent::DEFAULT_MAX_TOOL_RESULT_BYTES)` (64 KiB).
     pub max_tool_result_bytes: Option<usize>,
+    /// Optional host callback resolving persisted model metadata on open and fork.
+    pub model_resolver: Option<ModelResolver>,
+    /// Roll back the initial user message if the first model turn fails before executing any tool
+    /// (forwarded to [`AgentConfig::with_rollback_first_turn_on_failure`]; default: `false`).
+    pub rollback_first_turn_on_failure: bool,
 }
 
 impl KitSessionConfig {
@@ -202,6 +239,8 @@ impl KitSessionConfig {
             headers: Vec::new(),
             sampling_params: Map::new(),
             max_tool_result_bytes: Some(jimu_agent::DEFAULT_MAX_TOOL_RESULT_BYTES),
+            model_resolver: None,
+            rollback_first_turn_on_failure: false,
         }
     }
 
@@ -262,6 +301,16 @@ impl KitSessionConfig {
 
     pub fn with_compaction_strategy(mut self, strategy: Arc<dyn CompactionStrategy>) -> Self {
         self.compaction_strategy = Some(strategy);
+        self
+    }
+
+    pub fn with_model_resolver(mut self, resolver: ModelResolver) -> Self {
+        self.model_resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_rollback_first_turn_on_failure(mut self, rollback: bool) -> Self {
+        self.rollback_first_turn_on_failure = rollback;
         self
     }
 }
@@ -416,9 +465,10 @@ pub struct KitSession {
     auto_compact_guard: Arc<AutoCompactionGuard>,
     had_deferred_catalog: Mutex<bool>,
     initial_model: Model,
+    model_resolver: Option<ModelResolver>,
     initial_thinking_level: ThinkingLevel,
     initial_fast: bool,
-    api_key: Option<String>,
+    api_key: Arc<Mutex<Option<String>>>,
     get_api_key: Option<ApiKeyResolver>,
     cache_retention: CacheRetention,
     headers: Vec<(String, Option<String>)>,
@@ -436,7 +486,7 @@ struct KitRuntime {
     known_skills: Arc<Mutex<SkillContextState>>,
     compacting: Arc<AtomicBool>,
     auto_compact_guard: Arc<AutoCompactionGuard>,
-    api_key: Option<String>,
+    api_key: Arc<Mutex<Option<String>>>,
     get_api_key: Option<ApiKeyResolver>,
     cache_retention: CacheRetention,
     headers: Vec<(String, Option<String>)>,
@@ -652,37 +702,17 @@ impl KitSession {
             (resident, codemode_exec_tool)
         };
 
-        let same_model_routing = |a: &Model, b: &Model| {
-            a.provider == b.provider
-                && a.id == b.id
-                && a.api == b.api
-                && a.base_url == b.base_url
-                && a.context_window == b.context_window
-                && a.max_output_tokens == b.max_output_tokens
-                && a.supports_images == b.supports_images
-                && a.supports_reasoning == b.supports_reasoning
-        };
-        let resolve_meta_model = |meta: &SessionModelMetadata| {
-            meta.to_full_model()
-                .or_else(|| meta.to_model_with_fallback_base_url(String::new()))
-        };
-        let header_model = session_manager
+        let initial_model = session_manager
             .header()
             .initial_model
             .as_ref()
-            .and_then(resolve_meta_model);
-        let initial_model = match header_model {
-            Some(ref hdr) if !same_model_routing(hdr, &config.model) => hdr.clone(),
-            _ => config.model.clone(),
-        };
-        let branch_model = reconstructed
+            .map(|meta| resolve_session_model(meta, &config.model, config.model_resolver.as_ref()))
+            .unwrap_or_else(|| config.model.clone());
+        let effective_model = reconstructed
             .model_metadata
             .as_ref()
-            .and_then(resolve_meta_model);
-        let effective_model = match branch_model {
-            Some(ref restored) if !same_model_routing(restored, &config.model) => restored.clone(),
-            _ => config.model.clone(),
-        };
+            .map(|meta| resolve_session_model(meta, &config.model, config.model_resolver.as_ref()))
+            .unwrap_or_else(|| initial_model.clone());
         let initial_thinking_level = session_manager
             .header()
             .initial_thinking
@@ -725,7 +755,9 @@ impl KitSession {
             .with_fast(effective_fast)
             .with_tool_execution_mode(config.tool_execution_mode)
             .with_steering_mode(config.steering_mode)
-            .with_follow_up_mode(config.follow_up_mode);
+            .with_follow_up_mode(config.follow_up_mode)
+            .with_rollback_first_turn_on_failure(config.rollback_first_turn_on_failure)
+            .with_pause_before_queued_input(true);
         agent_cfg.middlewares = config.middlewares;
         agent_cfg
             .middlewares
@@ -766,9 +798,10 @@ impl KitSession {
             auto_compact_guard,
             had_deferred_catalog: Mutex::new(had_deferred_catalog),
             initial_model,
+            model_resolver: config.model_resolver,
             initial_thinking_level,
             initial_fast,
-            api_key: config.api_key,
+            api_key: Arc::new(Mutex::new(config.api_key)),
             get_api_key: config.get_api_key,
             cache_retention: config.cache_retention,
             headers: config.headers,
@@ -810,109 +843,12 @@ impl KitSession {
     }
 
     /// Aggregate token and cost usage across all entries in the session (including pre-compaction
-    /// turns), grouped by model, alongside the most recent assistant turn's usage.
+    /// turns), grouped by model, alongside active-branch latest-turn usage and active model.
     pub fn usage_summary(&self) -> SessionUsageSummary {
-        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
-        let mut summary = SessionUsageSummary::default();
-        let mut by_model: BTreeMap<String, ModelUsageSummary> = BTreeMap::new();
-        let mut active_model = String::new();
-
-        for entry in guard.entries() {
-            match &entry.payload {
-                SessionEntryPayload::ModelChange { model_id, .. } => {
-                    active_model.clone_from(model_id);
-                }
-                SessionEntryPayload::Message {
-                    message: AgentMessage::Llm(Message::Assistant(a)),
-                } => {
-                    if !a.model.is_empty() {
-                        active_model.clone_from(&a.model);
-                    }
-                    let u = &a.usage;
-                    summary.total_input_tokens = summary.total_input_tokens.saturating_add(u.input);
-                    summary.total_output_tokens =
-                        summary.total_output_tokens.saturating_add(u.output);
-                    summary.total_cache_read_input_tokens = summary
-                        .total_cache_read_input_tokens
-                        .saturating_add(u.cache_read);
-                    summary.total_cache_creation_input_tokens = summary
-                        .total_cache_creation_input_tokens
-                        .saturating_add(u.cache_write);
-                    summary.total_cost_usd += u.cost_total;
-
-                    let model_key = if a.model.is_empty() {
-                        active_model.as_str()
-                    } else {
-                        a.model.as_str()
-                    };
-                    if !model_key.is_empty()
-                        && (u.input > 0
-                            || u.output > 0
-                            || u.cache_read > 0
-                            || u.cache_write > 0)
-                    {
-                        let bucket = by_model
-                            .entry(model_key.to_owned())
-                            .or_insert_with(|| ModelUsageSummary {
-                                model_id: model_key.to_owned(),
-                                ..ModelUsageSummary::default()
-                            });
-                        bucket.input_tokens = bucket.input_tokens.saturating_add(u.input);
-                        bucket.output_tokens = bucket.output_tokens.saturating_add(u.output);
-                        bucket.cache_read_input_tokens =
-                            bucket.cache_read_input_tokens.saturating_add(u.cache_read);
-                        bucket.cache_creation_input_tokens = bucket
-                            .cache_creation_input_tokens
-                            .saturating_add(u.cache_write);
-                        bucket.cost_usd += u.cost_total;
-                    }
-
-                    if u.input > 0 || u.output > 0 || u.cache_read > 0 || u.cache_write > 0 {
-                        summary.last_input_tokens = u.input;
-                        summary.last_output_tokens = u.output;
-                        summary.last_cache_read_input_tokens = u.cache_read;
-                        summary.last_cache_creation_input_tokens = u.cache_write;
-                    }
-                }
-                SessionEntryPayload::Compaction { usage: Some(u), .. } => {
-                    summary.total_input_tokens = summary.total_input_tokens.saturating_add(u.input);
-                    summary.total_output_tokens =
-                        summary.total_output_tokens.saturating_add(u.output);
-                    summary.total_cache_read_input_tokens = summary
-                        .total_cache_read_input_tokens
-                        .saturating_add(u.cache_read);
-                    summary.total_cache_creation_input_tokens = summary
-                        .total_cache_creation_input_tokens
-                        .saturating_add(u.cache_write);
-                    summary.total_cost_usd += u.cost_total;
-                    if !active_model.is_empty()
-                        && (u.input > 0
-                            || u.output > 0
-                            || u.cache_read > 0
-                            || u.cache_write > 0)
-                    {
-                        let bucket = by_model
-                            .entry(active_model.clone())
-                            .or_insert_with(|| ModelUsageSummary {
-                                model_id: active_model.clone(),
-                                ..ModelUsageSummary::default()
-                            });
-                        bucket.input_tokens = bucket.input_tokens.saturating_add(u.input);
-                        bucket.output_tokens = bucket.output_tokens.saturating_add(u.output);
-                        bucket.cache_read_input_tokens =
-                            bucket.cache_read_input_tokens.saturating_add(u.cache_read);
-                        bucket.cache_creation_input_tokens = bucket
-                            .cache_creation_input_tokens
-                            .saturating_add(u.cache_write);
-                        bucket.cost_usd += u.cost_total;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        summary.by_model = by_model.into_values().collect();
-        summary
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .usage_summary()
     }
 
     pub fn active_branch(&self) -> Vec<SessionEntry> {
@@ -977,6 +913,14 @@ impl KitSession {
             .clone()
     }
 
+    pub fn set_compaction_config(&self, config: CompactionConfig) {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_compaction_config(config);
+        self.auto_compact_guard.reset();
+    }
+
     pub fn set_auto_compaction(&self, enabled: bool) {
         let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let mut cfg = session.compaction_config().clone();
@@ -1005,6 +949,11 @@ impl KitSession {
     /// Snapshot pending steering and follow-up inputs in FIFO order.
     pub fn pending_inputs(&self) -> Vec<QueuedInputSummary> {
         self.agent.pending_inputs()
+    }
+
+    /// Returns `true` if any steering or follow-up input is currently queued.
+    pub fn has_queued_inputs(&self) -> bool {
+        self.agent.has_queued_messages()
     }
 
     /// Remove a pending steering or follow-up item by id.
@@ -1184,24 +1133,33 @@ impl KitSession {
 
     pub fn set_thinking_level(&self, level: ThinkingLevel) -> Result<(), KitError> {
         self.with_idle_mutation(|| {
-            self.agent.set_thinking_level(level)?;
             let fast = self.agent.fast();
             self.session
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .append_thinking_change(level, fast)?;
+            self.agent.set_thinking_level(level)?;
             Ok(())
         })
     }
 
     pub fn set_fast(&self, fast: bool) -> Result<(), KitError> {
         self.with_idle_mutation(|| {
-            self.agent.set_fast(fast)?;
             let level = self.agent.thinking_level();
             self.session
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .append_thinking_change(level, fast)?;
+            self.agent.set_fast(fast)?;
+            Ok(())
+        })
+    }
+
+    /// Update the static API key used for subsequent turns and compactions while idle.
+    pub fn set_api_key(&self, api_key: Option<String>) -> Result<(), KitError> {
+        self.with_idle_mutation(|| {
+            self.agent.set_api_key(api_key.clone())?;
+            *self.api_key.lock().unwrap_or_else(|e| e.into_inner()) = api_key;
             Ok(())
         })
     }
@@ -1590,45 +1548,16 @@ impl KitSession {
     /// `SessionHeader.initial_model`) along with its thinking/fast settings.
     pub fn fork(&self, entry_id: &str) -> Result<(), KitError> {
         self.fork_with_model_resolver(entry_id, |meta| {
-            let meta = meta?;
-            meta.to_full_model()
-                .or_else(|| meta.to_model_with_fallback_base_url(String::new()))
+            meta.map(|meta| {
+                resolve_session_model(meta, &self.initial_model, self.model_resolver.as_ref())
+            })
         })
     }
 
     /// Run manual compaction immediately while idle, publishing a shared cancellable driver so
     /// concurrent `abort().await` never deadlocks even if this future is parked on `Pending`.
     pub async fn compact(&self) -> Result<Option<CompactionResult>, KitError> {
-        let (tx, rx) = oneshot::channel();
-        let runtime = self.runtime();
-        let driver = self
-            .inbox
-            .begin_stream(Activity::Compacting, false, None, move |activity| {
-                SharedKitDriver::new(Box::pin(async move {
-                    let result = if activity.aborted() {
-                        Ok(None)
-                    } else {
-                        let cancel = activity.cancel_token();
-                        runtime
-                            .run_compaction_internal(CompactionRunRequest {
-                                auto_only: false,
-                                extra_tokens: 0,
-                                flush_restored_context: false,
-                                custom_instructions: None,
-                                stream_tx: None,
-                                on_event: None,
-                                error_on_cancel: false,
-                                cancel,
-                            })
-                            .await
-                    };
-                    drop(activity);
-                    let _ = tx.send(result);
-                }))
-            })?
-            .ok_or(KitError::Busy)?;
-        driver.drive().await;
-        rx.await.unwrap_or(Ok(None))
+        self.start_compact_with_instructions(None, |_| {})?.await
     }
 
     /// Run manual compaction with optional custom instructions and session lifecycle callbacks.
@@ -1703,6 +1632,43 @@ impl KitSession {
         true
     }
 
+    /// Enqueue a steering message only if a prompt turn is currently active and not yet aborted
+    /// or settling. Returns `true` if accepted, or `false` if idle, compacting, or settling.
+    pub fn try_steer(&self, id: impl Into<String>, text: impl Into<String>, is_meta: bool) -> bool {
+        self.inbox
+            .try_while_prompt_accepting_steer(|| {
+                if is_meta {
+                    self.agent.steer_meta(id, text);
+                } else {
+                    self.agent.steer(id, text);
+                }
+            })
+            .is_some()
+    }
+
+    /// Enqueue a multimodal steering message only if a prompt turn is currently active and not yet
+    /// aborted or settling. Returns `false` if `parts` is empty or the session is not accepting
+    /// steering.
+    pub fn try_steer_parts(
+        &self,
+        id: impl Into<String>,
+        parts: Vec<ContentPart>,
+        is_meta: bool,
+    ) -> bool {
+        if parts.is_empty() {
+            return false;
+        }
+        self.inbox
+            .try_while_prompt_accepting_steer(|| {
+                if is_meta {
+                    self.agent.steer_meta_parts(id, parts);
+                } else {
+                    self.agent.steer_with_parts(id, parts);
+                }
+            })
+            .is_some()
+    }
+
     pub fn steer_meta(&self, id: impl Into<String>, text: impl Into<String>) {
         self.agent.steer_meta(id, text);
     }
@@ -1735,8 +1701,16 @@ impl KitSession {
         self.agent.follow_up_meta_parts(id, content);
     }
 
-    pub fn clear_all_queues(&self) {
-        self.agent.clear_all_queues();
+    pub fn clear_steering_queue(&self) -> Vec<QueuedInputSummary> {
+        self.agent.clear_steering_queue()
+    }
+
+    pub fn clear_follow_up_queue(&self) -> Vec<QueuedInputSummary> {
+        self.agent.clear_follow_up_queue()
+    }
+
+    pub fn clear_all_queues(&self) -> Vec<QueuedInputSummary> {
+        self.agent.clear_all_queues()
     }
 
     pub fn abort_now(&self) {
@@ -1823,7 +1797,9 @@ impl KitSession {
                 Some(on_cancel),
                 move |activity| {
                     SharedKitDriver::new(Box::pin(async move {
-                        let result = runtime.drive_prompt(Some(user_msg), activity, None).await;
+                        let result = runtime
+                            .drive_prompt(Some(vec![user_msg]), activity, None)
+                            .await;
                         let _ = tx.send(result);
                     }))
                 },
@@ -1863,6 +1839,19 @@ impl KitSession {
         self.begin_prompt_stream(None, origin)
     }
 
+    /// Start a foreground turn from the next queued steering (priority) or follow-up batch while
+    /// idle. Returns `Ok(None)` when no inputs are queued, or `Err(KitError::Busy)` when running.
+    pub fn run_queued_turn_stream(&self) -> Result<Option<KitEventStream<'_>>, KitError> {
+        self.begin_queued_turn_stream()
+    }
+
+    /// Detached (`'static`) variant of [`Self::run_queued_turn_stream`] for spawned driver tasks.
+    pub fn run_queued_turn_stream_owned(
+        &self,
+    ) -> Result<Option<KitEventStream<'static>>, KitError> {
+        self.begin_queued_turn_stream()
+    }
+
     /// Run a text prompt as a stream of agent and session events.
     pub fn prompt_stream(&self, text: impl Into<String>) -> Result<KitEventStream<'_>, KitError> {
         self.prompt_user_stream(UserMessage::text(text, now_ms()))
@@ -1897,13 +1886,13 @@ impl KitSession {
     ) -> Result<KitEventStream<'static>, KitError> {
         let user = UserMessage::parts(content, now_ms()).with_meta(is_meta);
         let origin = KitTurnOrigin::Foreground;
-        self.begin_prompt_stream(Some(Message::User(user).into()), origin)?
+        self.begin_prompt_stream(Some(vec![Message::User(user).into()]), origin)?
             .ok_or(KitError::Busy)
     }
 
     fn prompt_user_stream(&self, user: UserMessage) -> Result<KitEventStream<'_>, KitError> {
         let origin = KitTurnOrigin::Foreground;
-        self.begin_prompt_stream(Some(Message::User(user).into()), origin)?
+        self.begin_prompt_stream(Some(vec![Message::User(user).into()]), origin)?
             .ok_or(KitError::Busy)
     }
 
@@ -1919,7 +1908,7 @@ impl KitSession {
             known_skills: Arc::clone(&self.known_skills),
             compacting: Arc::clone(&self.compacting),
             auto_compact_guard: Arc::clone(&self.auto_compact_guard),
-            api_key: self.api_key.clone(),
+            api_key: Arc::clone(&self.api_key),
             get_api_key: self.get_api_key.clone(),
             cache_retention: self.cache_retention,
             headers: self.headers.clone(),
@@ -1928,7 +1917,7 @@ impl KitSession {
 
     fn begin_prompt_stream<'a>(
         &self,
-        user_msg: Option<AgentMessage>,
+        initial_batch: Option<Vec<AgentMessage>>,
         origin: KitTurnOrigin,
     ) -> Result<Option<KitEventStream<'a>>, KitError> {
         if self.agent.is_running() {
@@ -1946,7 +1935,45 @@ impl KitSession {
             Some(on_cancel),
             move |activity| {
                 SharedKitDriver::new(Box::pin(async move {
-                    if let Err(err) = runtime.drive_prompt(user_msg, activity, Some(&tx)).await {
+                    if let Err(err) = runtime
+                        .drive_prompt(initial_batch, activity, Some(&tx))
+                        .await
+                    {
+                        let _ = tx.unbounded_send(KitEvent::Error(err.to_string()));
+                    }
+                }))
+            },
+        )?;
+        Ok(driver.map(|driver| KitEventStream {
+            rx,
+            driver,
+            origin,
+            _session: PhantomData,
+        }))
+    }
+
+    fn begin_queued_turn_stream<'a>(&self) -> Result<Option<KitEventStream<'a>>, KitError> {
+        if self.agent.is_running() {
+            return Err(KitError::Busy);
+        }
+        let (tx, rx) = mpsc::unbounded();
+        let runtime = self.runtime();
+        let cancel_agent = Arc::clone(&self.agent);
+        let on_cancel: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let _ = cancel_agent.drain_steering();
+        });
+        let origin = KitTurnOrigin::Foreground;
+        let driver = self.inbox.begin_stream_with(
+            Activity::Prompt(origin),
+            self.pause_background_on_error,
+            Some(on_cancel),
+            || {
+                let batch = drain_next_queued_batch(&self.agent);
+                (!batch.is_empty()).then_some(batch)
+            },
+            move |batch, activity| {
+                SharedKitDriver::new(Box::pin(async move {
+                    if let Err(err) = runtime.drive_prompt(Some(batch), activity, Some(&tx)).await {
                         let _ = tx.unbounded_send(KitEvent::Error(err.to_string()));
                     }
                 }))
@@ -1978,11 +2005,13 @@ impl KitRuntime {
 
     async fn drive_prompt(
         &self,
-        user_msg: Option<AgentMessage>,
+        initial_batch: Option<Vec<AgentMessage>>,
         mut activity: ActivityGuard,
         tx: Option<&mpsc::UnboundedSender<KitEvent>>,
     ) -> Result<Vec<AgentMessage>, KitError> {
-        let res = self.drive_prompt_inner(user_msg, &mut activity, tx).await;
+        let res = self
+            .drive_prompt_inner(initial_batch, &mut activity, tx)
+            .await;
         let aborted = activity.aborted();
         let succeeded = res.as_ref().is_ok_and(|(_, failed)| !*failed) && !aborted;
         if !succeeded {
@@ -1998,7 +2027,7 @@ impl KitRuntime {
 
     async fn drive_prompt_inner(
         &self,
-        user_msg: Option<AgentMessage>,
+        initial_batch: Option<Vec<AgentMessage>>,
         activity: &mut ActivityGuard,
         tx: Option<&mpsc::UnboundedSender<KitEvent>>,
     ) -> Result<(Vec<AgentMessage>, bool), KitError> {
@@ -2007,60 +2036,28 @@ impl KitRuntime {
         }
 
         let cancel = activity.cancel_token();
-        let origin = if user_msg.is_some() {
+        let origin = if initial_batch.is_some() {
             KitTurnOrigin::Foreground
         } else {
             KitTurnOrigin::Background
         };
         let background = activity.start(origin);
-        let user_msg = user_msg.unwrap_or_else(|| {
-            Message::User(UserMessage::meta_text(
-                background.expect("background turn has a reserved batch"),
-                now_ms(),
-            ))
-            .into()
+        let initial_batch = initial_batch.unwrap_or_else(|| {
+            vec![
+                Message::User(UserMessage::meta_text(
+                    background.expect("background turn has a reserved batch"),
+                    now_ms(),
+                ))
+                .into(),
+            ]
         });
 
-        // Pre-Turn auto-compaction: compact existing history BEFORE appending the incoming prompt
-        // whenever current context + incoming prompt tokens cross the model's trigger threshold
-        // (covers aborted/errored prior turns, lowered context_window, and model downshifts).
-        let incoming_tokens = estimate_agent_message_tokens(&user_msg);
-        if !activity.aborted() && !self.auto_compact_guard.circuit_open() {
-            match self
-                .run_compaction_internal(CompactionRunRequest {
-                    auto_only: true,
-                    extra_tokens: incoming_tokens,
-                    flush_restored_context: false,
-                    custom_instructions: None,
-                    stream_tx: tx,
-                    on_event: None,
-                    error_on_cancel: false,
-                    cancel: cancel.clone(),
-                })
-                .await
-            {
-                Ok(_) => {}
-                Err(_) if activity.aborted() || cancel.is_cancelled() => {
-                    return Ok((Vec::new(), true));
-                }
-                Err(_) => {
-                    // Proactive pre-turn compaction failed; trip the failure counter and let the
-                    // turn attempt to proceed instead of failing preemptively.
-                    self.auto_compact_guard.record_failure();
-                }
-            }
-        }
-        if activity.aborted() {
+        let Some((prompt_messages, flushed_count)) = self
+            .prepare_turn_with_compaction(initial_batch, origin, activity, tx)
+            .await?
+        else {
             return Ok((Vec::new(), true));
-        }
-
-        let (prompt_messages, flushed_count, flushed_events) =
-            self.prepare_turn_prompt_messages_with_events(user_msg, origin)?;
-        if let Some(tx) = tx {
-            for event in flushed_events {
-                let _ = tx.unbounded_send(KitEvent::Session(event));
-            }
-        }
+        };
 
         let mut failed = false;
         let mut new_messages = Vec::new();
@@ -2256,78 +2253,168 @@ impl KitRuntime {
             new_messages.extend(segment_new_messages);
             failed |= segment_failed;
 
-            // 2. Mid-Turn proactive compaction: the loop paused cleanly before the next model step
-            //    because the live transcript crossed the auto-compaction threshold.
-            if !failed && !activity.aborted() && self.agent.last_run_paused() {
-                if !self.auto_compact_guard.circuit_open() {
-                    match self
-                        .run_compaction_internal(CompactionRunRequest {
-                            auto_only: true,
-                            extra_tokens: 0,
-                            flush_restored_context: true,
-                            custom_instructions: None,
-                            stream_tx: tx,
-                            on_event: None,
-                            error_on_cancel: false,
-                            cancel: cancel.clone(),
-                        })
-                        .await
-                    {
-                        Ok(Some(_)) => {
-                            let model = self.agent.model();
-                            let still_above = self
-                                .session
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .needs_compaction(&model);
-                            if still_above {
-                                self.auto_compact_guard.skip_next_pause();
-                            }
-                        }
-                        Ok(None) => {
-                            self.auto_compact_guard.skip_next_pause();
-                        }
-                        Err(_) if activity.aborted() || cancel.is_cancelled() => {}
-                        Err(_) => {
-                            self.auto_compact_guard.record_failure();
-                        }
-                    }
-                }
-                if !activity.aborted()
-                    && let Ok(s) = self.agent.continue_stream()
-                {
-                    next_stream = Some((s, 0));
-                    is_first_segment = false;
-                    continue;
-                }
+            if failed || activity.aborted() {
+                break;
             }
 
-            // 3. Queued steer/follow-up continuation: check proactive compaction before resuming.
-            if !failed && !activity.aborted() && self.agent.has_queued_messages() {
-                if !self.auto_compact_guard.circuit_open()
-                    && let Err(_) = self
-                        .run_compaction_internal(CompactionRunRequest {
-                            auto_only: true,
-                            extra_tokens: 0,
-                            flush_restored_context: true,
-                            custom_instructions: None,
-                            stream_tx: tx,
-                            on_event: None,
-                            error_on_cancel: false,
-                            cancel: cancel.clone(),
-                        })
-                        .await
-                    && !activity.aborted()
-                    && !cancel.is_cancelled()
-                {
-                    self.auto_compact_guard.record_failure();
+            // 2. Dispatch clean pause reasons: Mid-Turn compaction, Steering, or FollowUp.
+            match self.agent.last_pause_reason() {
+                Some(PauseReason::Middleware) => {
+                    if !self.auto_compact_guard.circuit_open() {
+                        match self
+                            .run_compaction_internal(CompactionRunRequest {
+                                auto_only: true,
+                                extra_tokens: 0,
+                                flush_restored_context: true,
+                                custom_instructions: None,
+                                stream_tx: tx,
+                                on_event: None,
+                                error_on_cancel: false,
+                                cancel: cancel.clone(),
+                            })
+                            .await
+                        {
+                            Ok(Some(_)) => {
+                                let model = self.agent.model();
+                                let still_above = self
+                                    .session
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner())
+                                    .needs_compaction(&model);
+                                if still_above {
+                                    self.auto_compact_guard.skip_next_pause();
+                                }
+                            }
+                            Ok(None) => {
+                                self.auto_compact_guard.skip_next_pause();
+                            }
+                            Err(_) if activity.aborted() || cancel.is_cancelled() => {}
+                            Err(_) => {
+                                self.auto_compact_guard.record_failure();
+                            }
+                        }
+                    }
+                    if activity.aborted() {
+                        failed = true;
+                        break;
+                    }
+                    // If steering arrived while mid-turn compaction ran, admit it through the
+                    // unified turn pipeline before continuing the model loop.
+                    let steering: Vec<AgentMessage> = self
+                        .agent
+                        .drain_next_steering()
+                        .into_iter()
+                        .map(QueuedInput::into_steered_agent_message)
+                        .collect();
+                    if !steering.is_empty() {
+                        if let Some((prompt_messages, flushed_count)) = self
+                            .prepare_turn_with_compaction(
+                                steering,
+                                KitTurnOrigin::Foreground,
+                                activity,
+                                tx,
+                            )
+                            .await?
+                        {
+                            next_stream = Some((
+                                self.agent.prompt_messages_stream(prompt_messages)?,
+                                flushed_count,
+                            ));
+                            is_first_segment = false;
+                            continue;
+                        }
+                        failed = true;
+                        break;
+                    }
+                    if let Ok(s) = self.agent.continue_stream() {
+                        next_stream = Some((s, 0));
+                        is_first_segment = false;
+                        continue;
+                    }
                 }
-                if !activity.aborted()
-                    && let Ok(s) = self.agent.continue_stream()
-                {
-                    next_stream = Some((s, 0));
-                    is_first_segment = false;
-                    continue;
+                Some(PauseReason::Steering) => {
+                    let batch = drain_next_queued_batch(&self.agent);
+                    if !batch.is_empty() {
+                        if let Some((prompt_messages, flushed_count)) = self
+                            .prepare_turn_with_compaction(
+                                batch,
+                                KitTurnOrigin::Foreground,
+                                activity,
+                                tx,
+                            )
+                            .await?
+                        {
+                            next_stream = Some((
+                                self.agent.prompt_messages_stream(prompt_messages)?,
+                                flushed_count,
+                            ));
+                            is_first_segment = false;
+                            continue;
+                        }
+                        failed = true;
+                        break;
+                    }
+                    // Steering was cancelled/removed before draining: if we paused mid-turn after
+                    // tool results, resume the model loop so pending tool results are answered.
+                    if !matches!(
+                        self.agent.messages().last(),
+                        Some(AgentMessage::Llm(Message::Assistant(_))) | None
+                    ) && let Ok(s) = self.agent.continue_stream()
+                    {
+                        next_stream = Some((s, 0));
+                        is_first_segment = false;
+                        continue;
+                    }
+                }
+                Some(PauseReason::FollowUp) => {
+                    let batch = drain_next_queued_batch(&self.agent);
+                    if !batch.is_empty() {
+                        if let Some((prompt_messages, flushed_count)) = self
+                            .prepare_turn_with_compaction(
+                                batch,
+                                KitTurnOrigin::Foreground,
+                                activity,
+                                tx,
+                            )
+                            .await?
+                        {
+                            next_stream = Some((
+                                self.agent.prompt_messages_stream(prompt_messages)?,
+                                flushed_count,
+                            ));
+                            is_first_segment = false;
+                            continue;
+                        }
+                        failed = true;
+                        break;
+                    }
+                }
+                None => {}
+            }
+
+            // 3. Fallback for steering/follow-up queued in the exit window: atomically transition
+            //    to settling when queues are empty so `try_steer*` never races with loop exit.
+            if !activity.try_enter_settling(|| self.agent.has_queued_messages()) {
+                let batch = drain_next_queued_batch(&self.agent);
+                if !batch.is_empty() {
+                    if let Some((prompt_messages, flushed_count)) = self
+                        .prepare_turn_with_compaction(
+                            batch,
+                            KitTurnOrigin::Foreground,
+                            activity,
+                            tx,
+                        )
+                        .await?
+                    {
+                        next_stream = Some((
+                            self.agent.prompt_messages_stream(prompt_messages)?,
+                            flushed_count,
+                        ));
+                        is_first_segment = false;
+                        continue;
+                    }
+                    failed = true;
+                    break;
                 }
             }
         }
@@ -2350,37 +2437,125 @@ impl KitRuntime {
         session.reconstruct_context().messages.len() > 1
     }
 
-    fn prepare_turn_prompt_messages_with_events(
+    /// Unified turn-admission pipeline shared by initial foreground/background prompts, queued
+    /// steering batches, follow-up batches, and idle queued turn resumption:
+    /// 1. Reload skills (if `auto_reload_skills` is enabled) and expand explicit skill mentions
+    ///    from all non-meta foreground user messages in `batch`.
+    /// 2. Account for both incoming batch tokens and pending skill context/expansion tokens when
+    ///    checking Pre-Turn auto-compaction.
+    /// 3. Flush pending context + expanded `<skill>` blocks into the session log and prepend them
+    ///    to `batch`.
+    async fn prepare_turn_with_compaction(
         &self,
-        user_msg: AgentMessage,
+        batch: Vec<AgentMessage>,
         origin: KitTurnOrigin,
-    ) -> Result<(Vec<AgentMessage>, usize, Vec<SessionEvent>), KitError> {
+        activity: &ActivityGuard,
+        tx: Option<&mpsc::UnboundedSender<KitEvent>>,
+    ) -> Result<Option<(Vec<AgentMessage>, usize)>, KitError> {
         if self.auto_reload_skills {
             self.reload_skills();
         }
+        let incoming_texts = extract_user_texts(&batch, origin);
+        let text_refs: Vec<&str> = incoming_texts.iter().map(String::as_str).collect();
+        let skill_expansion = if text_refs.is_empty() {
+            None
+        } else {
+            let skills = self.skills.lock().unwrap_or_else(|e| e.into_inner());
+            SkillContextState::render_explicit_skills(&skills, &text_refs)
+        };
+
+        let batch_tokens = batch
+            .iter()
+            .map(estimate_agent_message_tokens)
+            .fold(0u64, u64::saturating_add);
+        let skill_context_tokens = {
+            let skills = self.skills.lock().unwrap_or_else(|e| e.into_inner());
+            let known = self.known_skills.lock().unwrap_or_else(|e| e.into_inner());
+            known.estimate_pending_context_tokens(&skills, skill_expansion.as_deref())
+        };
+        let extra_tokens = batch_tokens.saturating_add(skill_context_tokens);
+
+        let cancel = activity.cancel_token();
+        if !activity.aborted() && !self.auto_compact_guard.circuit_open() {
+            match self
+                .run_compaction_internal(CompactionRunRequest {
+                    auto_only: true,
+                    extra_tokens,
+                    flush_restored_context: false,
+                    custom_instructions: None,
+                    stream_tx: tx,
+                    on_event: None,
+                    error_on_cancel: false,
+                    cancel: cancel.clone(),
+                })
+                .await
+            {
+                Ok(_) => {}
+                Err(_) if activity.aborted() || cancel.is_cancelled() => {
+                    return Ok(None);
+                }
+                Err(_) => {
+                    // Proactive pre-turn compaction failed; trip the failure counter and let the
+                    // turn attempt to proceed instead of failing preemptively.
+                    self.auto_compact_guard.record_failure();
+                }
+            }
+        }
+        if activity.aborted() {
+            return Ok(None);
+        }
+
+        let (mut prompt_messages, flushed_events) =
+            self.flush_context_with_events(skill_expansion.as_deref())?;
+        if let Some(tx) = tx {
+            for event in flushed_events {
+                let _ = tx.unbounded_send(KitEvent::Session(event));
+            }
+        }
+        let flushed_count = prompt_messages.len();
+        prompt_messages.extend(batch);
+        Ok(Some((prompt_messages, flushed_count)))
+    }
+
+    /// Flush skill catalog/diff updates, optional pre-rendered skill expansion XML, and any queued
+    /// session context blocks, propagating persistence errors and re-aligning `Agent` on failure.
+    fn flush_context_with_events(
+        &self,
+        skill_expansion_xml: Option<&str>,
+    ) -> Result<(Vec<AgentMessage>, Vec<SessionEvent>), KitError> {
         let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
         let skills = self.skills.lock().unwrap_or_else(|e| e.into_inner());
         let mut known = self.known_skills.lock().unwrap_or_else(|e| e.into_inner());
-        let content = match &user_msg {
-            AgentMessage::Llm(Message::User(user))
-                if origin == KitTurnOrigin::Foreground && !user.is_meta =>
+        let flushed =
+            match known.flush_for_prompt_with_expansion(&mut session, &skills, skill_expansion_xml)
             {
-                Some(user.content.as_slice())
-            }
-            _ => None,
-        };
-        let flushed = match known.flush_for_prompt(&mut session, &skills, content) {
-            Ok(flushed) => flushed,
-            Err(err) => {
-                self.agent
-                    .replace_messages(session.reconstruct_context().messages)?;
-                return Err(KitError::Tool(format!(
-                    "failed to persist session message: {err}"
-                )));
-            }
-        };
+                Ok(flushed) => flushed,
+                Err(err) => {
+                    self.agent
+                        .replace_messages(session.reconstruct_context().messages)?;
+                    return Err(KitError::Tool(format!(
+                        "failed to persist session message: {err}"
+                    )));
+                }
+            };
 
-        Ok(prepare_flushed_prompt(flushed, user_msg))
+        let mut messages = Vec::with_capacity(flushed.len());
+        let mut events = Vec::new();
+        for entry in flushed {
+            match entry.payload {
+                SessionEntryPayload::ContextBlock { name, text, .. } => {
+                    messages.push(context_block_to_agent_message(
+                        &name,
+                        &text,
+                        entry.timestamp,
+                    ));
+                    events.push(SessionEvent::ContextAppended { name, text });
+                }
+                SessionEntryPayload::Message { message } => messages.push(message),
+                _ => {}
+            }
+        }
+        Ok((messages, events))
     }
 
     async fn resolve_compaction_options(
@@ -2388,6 +2563,11 @@ impl KitRuntime {
         model: &Model,
         cancel: CancelToken,
     ) -> SimpleStreamOptions {
+        let fallback_api_key = self
+            .api_key
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         let api_key = match &self.get_api_key {
             Some(resolver) => {
                 let key_fut = resolver(&model.provider);
@@ -2395,12 +2575,12 @@ impl KitRuntime {
                 futures_util::pin_mut!(key_fut, cancel_fut);
                 match futures_util::future::select(key_fut, cancel_fut).await {
                     futures_util::future::Either::Left((resolved, _)) => {
-                        resolved.or_else(|| self.api_key.clone())
+                        resolved.or(fallback_api_key)
                     }
                     futures_util::future::Either::Right(((), _)) => None,
                 }
             }
-            None => self.api_key.clone(),
+            None => fallback_api_key,
         };
         let level = self.agent.thinking_level();
         SimpleStreamOptions {
@@ -2549,24 +2729,12 @@ impl KitRuntime {
             .reset_after_compaction();
 
         if flush_restored_context {
-            let flushed_events: Vec<SessionEvent> = {
-                let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-                let skills = self.skills.lock().unwrap_or_else(|e| e.into_inner());
-                let mut known = self.known_skills.lock().unwrap_or_else(|e| e.into_inner());
-                let entries = known
-                    .flush_for_prompt(&mut session, &skills, None)
-                    .unwrap_or_default();
-                reconstructed = session.reconstruct_context();
-                entries
-                    .into_iter()
-                    .filter_map(|entry| match entry.payload {
-                        SessionEntryPayload::ContextBlock { name, text, .. } => {
-                            Some(SessionEvent::ContextAppended { name, text })
-                        }
-                        _ => None,
-                    })
-                    .collect()
-            };
+            let (_, flushed_events) = self.flush_context_with_events(None)?;
+            reconstructed = self
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reconstruct_context();
             for ev in flushed_events {
                 if let Some(tx) = stream_tx {
                     let _ = tx.unbounded_send(KitEvent::Session(ev.clone()));
