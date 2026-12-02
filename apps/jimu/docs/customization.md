@@ -147,19 +147,37 @@ Customize the TUI chrome in `~/.jimu/settings.json`:
   "version": "0.1.0",
   "session_id": "...",
   "transcript_path": "/path/to/session.jsonl",
+  "terminal_width": 120,
   "model": { "id": "gpt-5.4", "display_name": "GPT-5.4" },
   "workspace": { "current_dir": "/path/to/cwd", "project_dir": "/path/to/project" },
   "git_branch": "main",
   "context_window": {
     "context_window_size": 200000,
     "used_percentage": 12.3,
+    "total_input_tokens": 12000,
+    "total_output_tokens": 3400,
     "current_usage": {
-      "input_tokens": 0,
-      "output_tokens": 0,
-      "cache_read_input_tokens": 0,
-      "cache_creation_input_tokens": 0
+      "input_tokens": 1200,
+      "output_tokens": 340,
+      "cache_read_input_tokens": 800,
+      "cache_creation_input_tokens": 100
     }
   },
+  "total_usage": {
+    "input_tokens": 12000,
+    "output_tokens": 3400,
+    "cache_read_input_tokens": 8000,
+    "cache_creation_input_tokens": 1000
+  },
+  "usage_by_model": [
+    {
+      "model_id": "gpt-5.4",
+      "input_tokens": 12000,
+      "output_tokens": 3400,
+      "cache_read_input_tokens": 8000,
+      "cache_creation_input_tokens": 1000
+    }
+  ],
   "cost": { "total_cost_usd": 0.0, "total_duration_ms": 0 },
   "effort": "high",
   "fast_mode": false,

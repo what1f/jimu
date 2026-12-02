@@ -33,7 +33,7 @@ pub use mcp::{
 pub use mcp::{StdioMcpConfig, StdioMcpTransport};
 pub use session::{
     KitEvent, KitEventStream, KitSession, KitSessionConfig, KitToolRegistrationMode, KitToolSpec,
-    ToolSchemaBudget,
+    ModelUsageSummary, SessionUsageSummary, ToolSchemaBudget,
 };
 pub use skill_context::{SKILLS_CONTEXT_NAME, SkillContextState};
 #[cfg(all(feature = "watch", not(any(target_arch = "wasm32", target_os = "ios"))))]

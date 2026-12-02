@@ -32,7 +32,7 @@ use jimu_session::{
     prepare_flushed_prompt,
 };
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -58,6 +58,32 @@ fn now_ms() -> u64 {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0)
     }
+}
+
+/// Cumulative token and cost usage attributed to a single model within a session.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct ModelUsageSummary {
+    pub model_id: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+    pub cost_usd: f64,
+}
+
+/// Aggregated token and cost usage across an entire session, plus the latest assistant turn.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct SessionUsageSummary {
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cache_read_input_tokens: u64,
+    pub total_cache_creation_input_tokens: u64,
+    pub total_cost_usd: f64,
+    pub last_input_tokens: u64,
+    pub last_output_tokens: u64,
+    pub last_cache_read_input_tokens: u64,
+    pub last_cache_creation_input_tokens: u64,
+    pub by_model: Vec<ModelUsageSummary>,
 }
 
 /// Controls how a tool is exposed to the model.
@@ -773,6 +799,120 @@ impl KitSession {
             .unwrap_or_else(|e| e.into_inner())
             .entries()
             .to_vec()
+    }
+
+    pub fn entry_count(&self) -> usize {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries()
+            .len()
+    }
+
+    /// Aggregate token and cost usage across all entries in the session (including pre-compaction
+    /// turns), grouped by model, alongside the most recent assistant turn's usage.
+    pub fn usage_summary(&self) -> SessionUsageSummary {
+        let guard = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        let mut summary = SessionUsageSummary::default();
+        let mut by_model: BTreeMap<String, ModelUsageSummary> = BTreeMap::new();
+        let mut active_model = String::new();
+
+        for entry in guard.entries() {
+            match &entry.payload {
+                SessionEntryPayload::ModelChange { model_id, .. } => {
+                    active_model.clone_from(model_id);
+                }
+                SessionEntryPayload::Message {
+                    message: AgentMessage::Llm(Message::Assistant(a)),
+                } => {
+                    if !a.model.is_empty() {
+                        active_model.clone_from(&a.model);
+                    }
+                    let u = &a.usage;
+                    summary.total_input_tokens = summary.total_input_tokens.saturating_add(u.input);
+                    summary.total_output_tokens =
+                        summary.total_output_tokens.saturating_add(u.output);
+                    summary.total_cache_read_input_tokens = summary
+                        .total_cache_read_input_tokens
+                        .saturating_add(u.cache_read);
+                    summary.total_cache_creation_input_tokens = summary
+                        .total_cache_creation_input_tokens
+                        .saturating_add(u.cache_write);
+                    summary.total_cost_usd += u.cost_total;
+
+                    let model_key = if a.model.is_empty() {
+                        active_model.as_str()
+                    } else {
+                        a.model.as_str()
+                    };
+                    if !model_key.is_empty()
+                        && (u.input > 0
+                            || u.output > 0
+                            || u.cache_read > 0
+                            || u.cache_write > 0)
+                    {
+                        let bucket = by_model
+                            .entry(model_key.to_owned())
+                            .or_insert_with(|| ModelUsageSummary {
+                                model_id: model_key.to_owned(),
+                                ..ModelUsageSummary::default()
+                            });
+                        bucket.input_tokens = bucket.input_tokens.saturating_add(u.input);
+                        bucket.output_tokens = bucket.output_tokens.saturating_add(u.output);
+                        bucket.cache_read_input_tokens =
+                            bucket.cache_read_input_tokens.saturating_add(u.cache_read);
+                        bucket.cache_creation_input_tokens = bucket
+                            .cache_creation_input_tokens
+                            .saturating_add(u.cache_write);
+                        bucket.cost_usd += u.cost_total;
+                    }
+
+                    if u.input > 0 || u.output > 0 || u.cache_read > 0 || u.cache_write > 0 {
+                        summary.last_input_tokens = u.input;
+                        summary.last_output_tokens = u.output;
+                        summary.last_cache_read_input_tokens = u.cache_read;
+                        summary.last_cache_creation_input_tokens = u.cache_write;
+                    }
+                }
+                SessionEntryPayload::Compaction { usage: Some(u), .. } => {
+                    summary.total_input_tokens = summary.total_input_tokens.saturating_add(u.input);
+                    summary.total_output_tokens =
+                        summary.total_output_tokens.saturating_add(u.output);
+                    summary.total_cache_read_input_tokens = summary
+                        .total_cache_read_input_tokens
+                        .saturating_add(u.cache_read);
+                    summary.total_cache_creation_input_tokens = summary
+                        .total_cache_creation_input_tokens
+                        .saturating_add(u.cache_write);
+                    summary.total_cost_usd += u.cost_total;
+                    if !active_model.is_empty()
+                        && (u.input > 0
+                            || u.output > 0
+                            || u.cache_read > 0
+                            || u.cache_write > 0)
+                    {
+                        let bucket = by_model
+                            .entry(active_model.clone())
+                            .or_insert_with(|| ModelUsageSummary {
+                                model_id: active_model.clone(),
+                                ..ModelUsageSummary::default()
+                            });
+                        bucket.input_tokens = bucket.input_tokens.saturating_add(u.input);
+                        bucket.output_tokens = bucket.output_tokens.saturating_add(u.output);
+                        bucket.cache_read_input_tokens =
+                            bucket.cache_read_input_tokens.saturating_add(u.cache_read);
+                        bucket.cache_creation_input_tokens = bucket
+                            .cache_creation_input_tokens
+                            .saturating_add(u.cache_write);
+                        bucket.cost_usd += u.cost_total;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        summary.by_model = by_model.into_values().collect();
+        summary
     }
 
     pub fn active_branch(&self) -> Vec<SessionEntry> {

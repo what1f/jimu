@@ -12,7 +12,7 @@ use crate::{
         BuiltWorkspaceTools, HostConfig, apply_session_model_on_open, canonical_jsonl_path,
         paths_same_dir, resolve_existing_session_cwd,
     },
-    tui::status_line::{StatusLineRunner, StatusLineSnapshot},
+    tui::status_line::{ModelTokenUsage, StatusLineRunner, StatusLineSnapshot},
 };
 use jimu_agent::{AgentMessage, AgentMiddleware, BeforeToolCallCtx, BeforeToolCallResult};
 use jimu_ai::{BoxFuture, CancelToken, ContentPart, Message};
@@ -224,15 +224,41 @@ impl AgentMiddleware for DynamicPermissionMiddleware {
     }
 }
 
+struct CachedUsageSummary {
+    session_id: String,
+    entry_count: usize,
+    summary: jimu_kit::SessionUsageSummary,
+}
+
 struct DynamicChromeSlots {
     active_session: Arc<RwLock<Arc<KitSession>>>,
     transcript_path: Arc<RwLock<Option<PathBuf>>>,
     project_dir: PathBuf,
     started_at: Instant,
     status_line_runner: Arc<RwLock<Option<StatusLineRunner>>>,
+    usage_cache: std::sync::Mutex<Option<CachedUsageSummary>>,
 }
 
 impl DynamicChromeSlots {
+    fn session_usage_summary(&self, session: &KitSession) -> jimu_kit::SessionUsageSummary {
+        let session_id = session.session_id();
+        let entry_count = session.entry_count();
+        let mut cache = self.usage_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = cache.as_ref()
+            && cached.session_id == session_id
+            && cached.entry_count == entry_count
+        {
+            return cached.summary.clone();
+        }
+        let summary = session.usage_summary();
+        *cache = Some(CachedUsageSummary {
+            session_id,
+            entry_count,
+            summary: summary.clone(),
+        });
+        summary
+    }
+
     fn build_status_line_snapshot(&self, state: &ChromeState<'_>) -> StatusLineSnapshot {
         let session = self
             .active_session
@@ -240,6 +266,7 @@ impl DynamicChromeSlots {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let model = session.model();
+        let usage_summary = self.session_usage_summary(&session);
         let transcript_path = self
             .transcript_path
             .read()
@@ -262,6 +289,37 @@ impl DynamicChromeSlots {
             }
             None => (u64::from(model.context_window), 0.0),
         };
+        let has_last = usage_summary.last_input_tokens > 0
+            || usage_summary.last_output_tokens > 0
+            || usage_summary.last_cache_read_input_tokens > 0
+            || usage_summary.last_cache_creation_input_tokens > 0;
+        let (input_tokens, output_tokens, cache_read_input_tokens, cache_creation_input_tokens) =
+            if has_last {
+                (
+                    usage_summary.last_input_tokens,
+                    usage_summary.last_output_tokens,
+                    usage_summary.last_cache_read_input_tokens,
+                    usage_summary.last_cache_creation_input_tokens,
+                )
+            } else {
+                (
+                    state.usage.input_tokens,
+                    state.usage.output_tokens,
+                    state.usage.cache_read_tokens,
+                    state.usage.cache_write_tokens,
+                )
+            };
+        let usage_by_model = usage_summary
+            .by_model
+            .into_iter()
+            .map(|entry| ModelTokenUsage {
+                model_id: entry.model_id,
+                input_tokens: entry.input_tokens,
+                output_tokens: entry.output_tokens,
+                cache_read_input_tokens: entry.cache_read_input_tokens,
+                cache_creation_input_tokens: entry.cache_creation_input_tokens,
+            })
+            .collect();
         StatusLineSnapshot {
             version: env!("CARGO_PKG_VERSION").to_owned(),
             session_id: state.session_id.unwrap_or_default().to_owned(),
@@ -273,16 +331,26 @@ impl DynamicChromeSlots {
             git_branch: state.git_branch.unwrap_or_default().to_owned(),
             context_window_size,
             used_percentage,
-            input_tokens: state.usage.input_tokens,
-            output_tokens: state.usage.output_tokens,
-            cache_read_input_tokens: state.usage.cache_read_tokens,
-            cache_creation_input_tokens: state.usage.cache_write_tokens,
-            total_cost_usd: state.usage.cost_usd,
+            input_tokens,
+            output_tokens,
+            cache_read_input_tokens,
+            cache_creation_input_tokens,
+            total_input_tokens: usage_summary.total_input_tokens,
+            total_output_tokens: usage_summary.total_output_tokens,
+            total_cache_read_input_tokens: usage_summary.total_cache_read_input_tokens,
+            total_cache_creation_input_tokens: usage_summary.total_cache_creation_input_tokens,
+            usage_by_model,
+            total_cost_usd: if usage_summary.total_cost_usd > 0.0 {
+                usage_summary.total_cost_usd
+            } else {
+                state.usage.cost_usd
+            },
             total_duration_ms: self.started_at.elapsed().as_millis() as u64,
             effort: state.effort.unwrap_or_default().to_owned(),
             fast_mode: state.fast_mode || session.fast(),
             permission_mode: state.permission_mode.unwrap_or_default().to_owned(),
             running: state.running,
+            terminal_width: state.width,
         }
     }
 }
@@ -1408,6 +1476,7 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
             project_dir: cwd.clone(),
             started_at: Instant::now(),
             status_line_runner: status_line_runner.clone(),
+            usage_cache: std::sync::Mutex::new(None),
         }),
         show_header: saved_settings.show_header,
         app_name: Some("jimu".into()),

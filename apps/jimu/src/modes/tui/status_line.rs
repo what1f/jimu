@@ -37,6 +37,16 @@ pub const MAX_STATUS_LINE_STDOUT_BYTES: usize = 64 * 1024;
 const DEFAULT_DEBOUNCE_MS: u64 = 80;
 const MIN_REFRESH_MS: u64 = 500;
 
+/// Cumulative token usage attributed to a single model within the session.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct ModelTokenUsage {
+    pub model_id: String,
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    pub cache_read_input_tokens: u64,
+    pub cache_creation_input_tokens: u64,
+}
+
 /// Snapshot serialized to JSON and piped to the external `status_line` command's `stdin`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusLineSnapshot {
@@ -54,21 +64,41 @@ pub struct StatusLineSnapshot {
     pub output_tokens: u64,
     pub cache_read_input_tokens: u64,
     pub cache_creation_input_tokens: u64,
+    pub total_input_tokens: u64,
+    pub total_output_tokens: u64,
+    pub total_cache_read_input_tokens: u64,
+    pub total_cache_creation_input_tokens: u64,
+    pub usage_by_model: Vec<ModelTokenUsage>,
     pub total_cost_usd: f64,
     pub total_duration_ms: u64,
     pub effort: String,
     pub fast_mode: bool,
     pub permission_mode: String,
     pub running: bool,
+    pub terminal_width: u16,
 }
 
 impl StatusLineSnapshot {
     /// Serialize the snapshot into the documented stdin JSON payload.
     pub fn to_json(&self) -> Value {
+        let by_model: Vec<Value> = self
+            .usage_by_model
+            .iter()
+            .map(|entry| {
+                json!({
+                    "model_id": entry.model_id,
+                    "input_tokens": entry.input_tokens,
+                    "output_tokens": entry.output_tokens,
+                    "cache_read_input_tokens": entry.cache_read_input_tokens,
+                    "cache_creation_input_tokens": entry.cache_creation_input_tokens,
+                })
+            })
+            .collect();
         json!({
             "version": self.version,
             "session_id": self.session_id,
             "transcript_path": self.transcript_path,
+            "terminal_width": self.terminal_width,
             "model": {
                 "id": self.model_id,
                 "display_name": self.model_display_name,
@@ -81,6 +111,8 @@ impl StatusLineSnapshot {
             "context_window": {
                 "context_window_size": self.context_window_size,
                 "used_percentage": (self.used_percentage * 10.0).round() / 10.0,
+                "total_input_tokens": self.total_input_tokens,
+                "total_output_tokens": self.total_output_tokens,
                 "current_usage": {
                     "input_tokens": self.input_tokens,
                     "output_tokens": self.output_tokens,
@@ -88,6 +120,13 @@ impl StatusLineSnapshot {
                     "cache_creation_input_tokens": self.cache_creation_input_tokens,
                 },
             },
+            "total_usage": {
+                "input_tokens": self.total_input_tokens,
+                "output_tokens": self.total_output_tokens,
+                "cache_read_input_tokens": self.total_cache_read_input_tokens,
+                "cache_creation_input_tokens": self.total_cache_creation_input_tokens,
+            },
+            "usage_by_model": by_model,
             "cost": {
                 "total_cost_usd": self.total_cost_usd,
                 "total_duration_ms": self.total_duration_ms,
@@ -116,12 +155,24 @@ impl StatusLineSnapshot {
         self.output_tokens.hash(&mut h);
         self.cache_read_input_tokens.hash(&mut h);
         self.cache_creation_input_tokens.hash(&mut h);
+        self.total_input_tokens.hash(&mut h);
+        self.total_output_tokens.hash(&mut h);
+        self.total_cache_read_input_tokens.hash(&mut h);
+        self.total_cache_creation_input_tokens.hash(&mut h);
+        for entry in &self.usage_by_model {
+            entry.model_id.hash(&mut h);
+            entry.input_tokens.hash(&mut h);
+            entry.output_tokens.hash(&mut h);
+            entry.cache_read_input_tokens.hash(&mut h);
+            entry.cache_creation_input_tokens.hash(&mut h);
+        }
         ((self.total_cost_usd * 10_000.0).round() as i64).hash(&mut h);
         (self.total_duration_ms / 1_000).hash(&mut h);
         self.effort.hash(&mut h);
         self.fast_mode.hash(&mut h);
         self.permission_mode.hash(&mut h);
         self.running.hash(&mut h);
+        self.terminal_width.hash(&mut h);
         h.finish()
     }
 }

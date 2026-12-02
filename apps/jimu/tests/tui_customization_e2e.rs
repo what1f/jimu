@@ -4,7 +4,9 @@ use jimu::{
     config::{ConfigLoader, StatusLineConfig},
     session::should_enable_deferred_gateway,
     tools::ToolSelection,
-    tui::status_line::{StatusLineRunner, StatusLineSnapshot, parse_ansi_lines, run_command_once},
+    tui::status_line::{
+        ModelTokenUsage, StatusLineRunner, StatusLineSnapshot, parse_ansi_lines, run_command_once,
+    },
     tui::themes::discover_custom_themes,
 };
 use ratatui::style::{Color, Modifier};
@@ -28,12 +30,24 @@ fn sample_snapshot(cwd: &Path) -> StatusLineSnapshot {
         output_tokens: 340,
         cache_read_input_tokens: 800,
         cache_creation_input_tokens: 100,
+        total_input_tokens: 12_000,
+        total_output_tokens: 3_400,
+        total_cache_read_input_tokens: 8_000,
+        total_cache_creation_input_tokens: 1_000,
+        usage_by_model: vec![ModelTokenUsage {
+            model_id: "gpt-5.4".into(),
+            input_tokens: 12_000,
+            output_tokens: 3_400,
+            cache_read_input_tokens: 8_000,
+            cache_creation_input_tokens: 1_000,
+        }],
         total_cost_usd: 0.0125,
         total_duration_ms: 4_200,
         effort: "high".into(),
         fast_mode: true,
         permission_mode: "acceptEdits".into(),
         running: false,
+        terminal_width: 120,
     }
 }
 
@@ -42,9 +56,13 @@ async fn status_line_stdin_json_ansi_parsing_and_timeout_pgid_cleanup() {
     let dir = tempdir().expect("tempdir");
     let snap = sample_snapshot(dir.path());
     let payload = snap.to_json();
+    assert_eq!(payload["terminal_width"], 120);
     assert_eq!(payload["model"]["id"], "gpt-5.4");
     assert_eq!(payload["git_branch"], "main");
     assert_eq!(payload["context_window"]["used_percentage"], 12.3);
+    assert_eq!(payload["context_window"]["total_input_tokens"], 12_000);
+    assert_eq!(payload["total_usage"]["cache_read_input_tokens"], 8_000);
+    assert_eq!(payload["usage_by_model"][0]["model_id"], "gpt-5.4");
     assert_eq!(payload["fast_mode"], true);
 
     // 1. Direct ANSI + stdin JSON command execution (verifies TrueColor, 256-color, bold, OSC strip).
