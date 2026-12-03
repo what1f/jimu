@@ -22,7 +22,8 @@ typedef enum JimuStatus {
     JIMU_ERR_IO = 5,
     JIMU_ERR_INTERNAL = 6,
     JIMU_ERR_CANCELLED = 7,
-    JIMU_ERR_BACKPRESSURE = 8
+    JIMU_ERR_BACKPRESSURE = 8,
+    JIMU_ERR_CORRUPT_SESSION = 9
 } JimuStatus;
 
 typedef enum JimuHttpErrorKind {
@@ -212,10 +213,11 @@ void jimu_builtin_tool_destroy(JimuBuiltinTool *tool);
 
 /* ---- Session Lifecycle & Operations ---- */
 
-JimuSession *jimu_session_create(
+JimuStatus jimu_session_open(
     const char *config_json,
     JimuHttpCallbacks http_callbacks,
     JimuToolCallbacks tool_callbacks,
+    JimuSession **out_session,
     char **out_error
 );
 
@@ -280,6 +282,12 @@ JimuStatus jimu_session_append_named_context(
 JimuStatus jimu_session_append_meta(
     JimuSession *session,
     const char *text,
+    char **out_error
+);
+
+JimuStatus jimu_session_set_system_prompt(
+    JimuSession *session,
+    const char *prompt,
     char **out_error
 );
 

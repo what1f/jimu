@@ -407,6 +407,39 @@ fn tool_definition_bytes_eq(a: &ToolDefinition, b: &ToolDefinition) -> bool {
     }
 }
 
+/// Wrapper that advertises the exact persisted baseline `ToolDefinition` bytes while delegating
+/// execution to the live host tool when only JSON object property key order drifted.
+struct PinnedDefinitionTool {
+    definition: ToolDefinition,
+    inner: Arc<dyn AgentTool>,
+}
+
+impl PinnedDefinitionTool {
+    fn new(definition: ToolDefinition, inner: Arc<dyn AgentTool>) -> Self {
+        Self { definition, inner }
+    }
+}
+
+impl AgentTool for PinnedDefinitionTool {
+    fn definition(&self) -> ToolDefinition {
+        self.definition.clone()
+    }
+
+    fn execute(
+        &self,
+        call_id: String,
+        args: Value,
+        cancel: CancelToken,
+        on_update: ToolProgressCallback,
+    ) -> BoxFuture<'_, Result<AgentToolResult, String>> {
+        self.inner.execute(call_id, args, cancel, on_update)
+    }
+
+    fn execution_mode(&self) -> jimu_agent::ToolExecutionMode {
+        self.inner.execution_mode()
+    }
+}
+
 /// Placeholder executor occupying a persisted baseline tool slot on a reopened session when the
 /// underlying server/tool is currently offline or its schema changed, preserving the exact
 /// prompt-cache prefix byte-for-byte.
@@ -634,14 +667,20 @@ impl KitSession {
         }
 
         let mut session_manager = SessionManager::open(store, session_cfg)?;
-        let reconstructed = session_manager.reconstruct_context();
+        let mut reconstructed = session_manager.reconstruct_context();
         let session_id = session_manager.session_id().to_string();
 
         // For any already-started persisted session with a SystemBaseline (including an empty
-        // `tools: []` baseline from `--no-tools`), freeze the top-level resident tool slots to
-        // match `reconstructed.tools` byte-for-byte. Missing or schema-changed slots keep their
-        // exact persisted definition via `UnavailableBaselineTool` so reopening never mutates the
-        // cached prompt prefix.
+        // `tools: []` baseline from `--no-tools`), align the top-level resident tool slots to
+        // `reconstructed.tools`:
+        // - Live host tools matching byte-for-byte bind directly.
+        // - Live host tools that are semantically equal (only JSON key order drifted) execute
+        //   live while preserving the persisted baseline bytes via `PinnedDefinitionTool`.
+        // - Live host tools whose schema/description genuinely changed (e.g. app upgrade) take
+        //   effect immediately and advance `SystemBaseline` (accepted cache boundary) instead of
+        //   locking built-in/host tools out.
+        // - Persisted slots absent from the host (e.g. offline MCP tools awaiting attach) stay
+        //   occupied by `UnavailableBaselineTool` so partial reconnects keep the prefix intact.
         let has_started = session_manager
             .entries()
             .iter()
@@ -657,16 +696,29 @@ impl KitSession {
                 .map(|tool| (tool.definition().name, tool))
                 .collect();
             let mut frozen: Vec<Arc<dyn AgentTool>> = Vec::with_capacity(reconstructed.tools.len());
+            let mut resident_schema_changed = false;
             for saved_def in &reconstructed.tools {
-                if host_by_name
-                    .get(&saved_def.name)
-                    .is_some_and(|tool| tool_definition_bytes_eq(&tool.definition(), saved_def))
-                {
-                    frozen.push(host_by_name.remove(&saved_def.name).unwrap());
+                if let Some(tool) = host_by_name.remove(&saved_def.name) {
+                    let live_def = tool.definition();
+                    if tool_definition_bytes_eq(&live_def, saved_def) {
+                        frozen.push(tool);
+                    } else if live_def == *saved_def {
+                        frozen.push(Arc::new(PinnedDefinitionTool::new(saved_def.clone(), tool)));
+                    } else {
+                        resident_schema_changed = true;
+                        frozen.push(tool);
+                    }
                 } else {
                     unavailable_slots.insert(saved_def.name.clone());
                     frozen.push(Arc::new(UnavailableBaselineTool::new(saved_def.clone())));
                 }
+            }
+            if resident_schema_changed {
+                let updated_defs: Vec<ToolDefinition> =
+                    frozen.iter().map(|tool| tool.definition()).collect();
+                session_manager
+                    .append_system_baseline(&reconstructed.system_prompt, updated_defs)?;
+                reconstructed = session_manager.reconstruct_context();
             }
             let has_gateway = frozen.iter().any(|t| {
                 let name = t.definition().name;
@@ -1167,6 +1219,9 @@ impl KitSession {
     pub fn set_system_prompt(&self, prompt: impl Into<String>) -> Result<(), KitError> {
         let prompt = prompt.into();
         self.with_idle_mutation(|| {
+            if self.agent.system_prompt() == prompt {
+                return Ok(());
+            }
             let tool_defs = self.agent.tool_definitions();
             self.session
                 .lock()

@@ -211,38 +211,47 @@ pub unsafe extern "C" fn jimu_tool_complete(
 /* ---- Session Lifecycle & Operations ---- */
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn jimu_session_create(
+pub unsafe extern "C" fn jimu_session_open(
     config_json: *const c_char,
     http_callbacks: JimuHttpCallbacks,
     tool_callbacks: JimuToolCallbacks,
+    out_session: *mut *mut JimuSession,
     out_error: *mut *mut c_char,
-) -> *mut JimuSession {
+) -> JimuStatus {
     catch_unwind(AssertUnwindSafe(|| {
+        if out_session.is_null() {
+            unsafe { write_out_string(out_error, "out_session is null") };
+            return JimuStatus::ErrInvalidArgument;
+        }
+        unsafe { *out_session = std::ptr::null_mut() };
         let cfg_str = match unsafe { read_cstr(config_json, "config_json") } {
             Ok(s) => s,
             Err(e) => {
                 unsafe { write_out_string(out_error, e) };
-                return std::ptr::null_mut();
+                return JimuStatus::ErrInvalidArgument;
             }
         };
         let cfg: FfiSessionConfig = match serde_json::from_str(cfg_str) {
             Ok(c) => c,
             Err(e) => {
                 unsafe { write_out_string(out_error, format!("invalid config JSON: {e}")) };
-                return std::ptr::null_mut();
+                return JimuStatus::ErrInvalidArgument;
             }
         };
         match FfiSession::create(cfg, http_callbacks, tool_callbacks) {
-            Ok(inner) => Box::into_raw(Box::new(JimuSession { inner })),
-            Err(e) => {
-                unsafe { write_out_string(out_error, e) };
-                std::ptr::null_mut()
+            Ok(inner) => {
+                unsafe { *out_session = Box::into_raw(Box::new(JimuSession { inner })) };
+                JimuStatus::Ok
+            }
+            Err((code, msg)) => {
+                unsafe { write_out_string(out_error, msg) };
+                code
             }
         }
     }))
     .unwrap_or_else(|_| {
-        unsafe { write_out_string(out_error, "panic inside jimu_session_create") };
-        std::ptr::null_mut()
+        unsafe { write_out_string(out_error, "panic inside jimu_session_open") };
+        JimuStatus::ErrInternal
     })
 }
 
@@ -529,6 +538,35 @@ fn queue_session_context(
             }
         };
         match append(s, text_str.to_string()) {
+            Ok(()) => JimuStatus::Ok,
+            Err((code, msg)) => {
+                unsafe { write_out_string(out_error, msg) };
+                code
+            }
+        }
+    }))
+    .unwrap_or(JimuStatus::ErrInternal)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jimu_session_set_system_prompt(
+    session: *mut JimuSession,
+    prompt: *const c_char,
+    out_error: *mut *mut c_char,
+) -> JimuStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        let s = match with_session(session, out_error) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let prompt_str = match unsafe { read_cstr(prompt, "prompt") } {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe { write_out_string(out_error, e) };
+                return JimuStatus::ErrInvalidArgument;
+            }
+        };
+        match s.inner.set_system_prompt(prompt_str.to_string()) {
             Ok(()) => JimuStatus::Ok,
             Err((code, msg)) => {
                 unsafe { write_out_string(out_error, msg) };

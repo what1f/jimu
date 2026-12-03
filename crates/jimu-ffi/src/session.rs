@@ -76,8 +76,9 @@ impl FfiSession {
         config: FfiSessionConfig,
         http_callbacks: JimuHttpCallbacks,
         tool_callbacks: JimuToolCallbacks,
-    ) -> Result<Arc<Self>, String> {
-        let http_cb = SendHttpCallbacks::new(http_callbacks)?;
+    ) -> Result<Arc<Self>, (JimuStatus, String)> {
+        let http_cb = SendHttpCallbacks::new(http_callbacks)
+            .map_err(|e| (JimuStatus::ErrInvalidArgument, e))?;
         let tool_cb = SendToolCallbacks::new(tool_callbacks, Some(Arc::clone(&http_cb)));
         let next_tool_call_id = Arc::new(AtomicU64::new(1));
 
@@ -157,10 +158,10 @@ impl FfiSession {
             kit_cfg.tools.push(kit_spec);
         }
 
-        let kit = Arc::new(
-            KitSession::new(provider, kit_cfg)
-                .map_err(|e| format!("failed to open session: {e}"))?,
-        );
+        let kit = Arc::new(KitSession::new(provider, kit_cfg).map_err(|e| {
+            let (code, msg) = map_kit_error(e);
+            (code, format!("failed to open session: {msg}"))
+        })?);
 
         http_cb.take_ownership();
         Ok(Arc::new(Self {
@@ -519,6 +520,11 @@ impl FfiSession {
         Ok(())
     }
 
+    pub(crate) fn set_system_prompt(&self, prompt: String) -> Result<(), (JimuStatus, String)> {
+        self.check_open_and_idle()?;
+        self.kit.set_system_prompt(prompt).map_err(map_kit_error)
+    }
+
     pub(crate) fn set_model(&self, model: Model) -> Result<(), (JimuStatus, String)> {
         self.check_open_and_idle()?;
         self.kit.set_model(model).map_err(map_kit_error)
@@ -719,6 +725,9 @@ fn map_kit_error(err: KitError) -> (JimuStatus, String) {
         KitError::Busy | KitError::Agent(AgentError::Busy) => JimuStatus::ErrBusy,
         KitError::Aborted => JimuStatus::ErrCancelled,
         KitError::Session(SessionError::EntryNotFound(_)) => JimuStatus::ErrNotFound,
+        KitError::Session(SessionError::Serialization(_) | SessionError::InvalidSessionFile(_)) => {
+            JimuStatus::ErrCorruptSession
+        }
         KitError::Session(SessionError::Io(_)) | KitError::Io(_) => JimuStatus::ErrIo,
         _ => JimuStatus::ErrInternal,
     };

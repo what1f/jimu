@@ -21,6 +21,7 @@ pub enum JimuStatus {
     ErrInternal = 6,
     ErrCancelled = 7,
     ErrBackpressure = 8,
+    ErrCorruptSession = 9,
 }
 
 #[derive(Debug, Clone, Deserialize)]

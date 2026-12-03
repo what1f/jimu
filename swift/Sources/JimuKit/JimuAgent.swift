@@ -110,14 +110,14 @@ public actor JimuAgent {
             throw error
         }
 
+        var sessionPtr: OpaquePointer?
         var errorPtr: UnsafeMutablePointer<CChar>?
-        let sessionPtr = configJSON.withCString { cstr in
-            jimu_session_create(cstr, httpCallbacks, toolCallbacks, &errorPtr)
+        let status = configJSON.withCString { cstr in
+            jimu_session_open(cstr, httpCallbacks, toolCallbacks, &sessionPtr, &errorPtr)
         }
-        guard let sessionPtr else {
+        guard status == JIMU_OK, let sessionPtr else {
             Unmanaged<JimuSessionBridge>.fromOpaque(bridgePtr).release()
-            let message = takeOwnedCString(errorPtr) ?? "Failed to create JimuSession"
-            throw JimuError.invalidArgument(message)
+            throw mapStatusError(status, message: takeOwnedCString(errorPtr) ?? "Failed to open JimuSession")
         }
 
         var seenEnvironments: Set<ObjectIdentifier> = []
@@ -320,6 +320,18 @@ public actor JimuAgent {
         var errorPtr: UnsafeMutablePointer<CChar>?
         let status = text.withCString { textC in
             jimu_session_append_meta(session, textC, &errorPtr)
+        }
+        if status != JIMU_OK {
+            throw mapStatusError(status, message: takeOwnedCString(errorPtr))
+        }
+    }
+
+    /// Updates the base system prompt while idle and appends a `system_baseline` entry when changed.
+    public func setSystemPrompt(_ prompt: String) throws {
+        let session = try requireSession()
+        var errorPtr: UnsafeMutablePointer<CChar>?
+        let status = prompt.withCString { cstr in
+            jimu_session_set_system_prompt(session, cstr, &errorPtr)
         }
         if status != JIMU_OK {
             throw mapStatusError(status, message: takeOwnedCString(errorPtr))

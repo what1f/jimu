@@ -318,6 +318,8 @@ func mapStatusError(_ status: JimuStatus, message: String?) -> JimuError {
         return .io(msg)
     case JIMU_ERR_CANCELLED:
         return .cancelled
+    case JIMU_ERR_CORRUPT_SESSION:
+        return .corruptSession(msg)
     default:
         return .internalError(msg)
     }
@@ -330,7 +332,9 @@ func takeOwnedCString(_ ptr: UnsafeMutablePointer<CChar>?) -> String? {
 }
 
 func encodeJSONString<T: Encodable>(_ value: T) throws -> String {
-    let data = try JSONEncoder().encode(value)
+    let encoder = JSONEncoder()
+    encoder.outputFormatting = [.sortedKeys, .withoutEscapingSlashes]
+    let data = try encoder.encode(value)
     guard let str = String(data: data, encoding: .utf8) else {
         throw JimuError.internalError("UTF-8 JSON encoding failed")
     }

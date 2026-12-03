@@ -9,6 +9,7 @@ public enum JimuError: Error, Sendable, Equatable, LocalizedError {
     case io(String)
     case cancelled
     case transport(String)
+    case corruptSession(String)
     case internalError(String)
 
     public var errorDescription: String? {
@@ -20,6 +21,7 @@ public enum JimuError: Error, Sendable, Equatable, LocalizedError {
         case .io(let msg): return "I/O error: \(msg)"
         case .cancelled: return "Operation cancelled"
         case .transport(let msg): return "Transport error: \(msg)"
+        case .corruptSession(let msg): return "Corrupt session: \(msg)"
         case .internalError(let msg): return "Internal error: \(msg)"
         }
     }

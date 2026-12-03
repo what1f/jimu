@@ -2002,4 +2002,150 @@ struct JimuKitE2ETests {
         #expect(Set(discovered.skills.map(\.name)) == Set(["user-one", "bundle-one"]))
         await scopedCatalog.close()
     }
+
+    @Test("19. Reopen preserves live execution across key-order drift, advances changed resident tools, setSystemPrompt, corruptSession, and shellEnvironment redaction")
+    func reopenKeyOrderDriftResidentUpgradeSetSystemPromptAndShellRedactionE2E() async throws {
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jimu-reopen-drift-\(UUID().uuidString)", isDirectory: true)
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let journalURL = tmpDir.appendingPathComponent("session.jsonl")
+        let echoSchemaV1: JSONValue = .object([
+            "type": .string("object"),
+            "properties": .object([
+                "alpha": .object(["type": .string("string")]),
+                "zeta": .object(["type": .string("string")]),
+            ]),
+            "required": .array([.string("alpha")]),
+            "additionalProperties": .bool(false),
+        ])
+        let echoToolV1 = JimuTool(name: "echo_val", description: "Echo v1", parameters: echoSchemaV1) { _, args in
+            .text("v1:\(args["alpha"]?.stringValue ?? "")")
+        }
+        let deferredTool = JimuTool(name: "late_ping", description: "Deferred ping", deferred: true) { _, _ in
+            .text("pong-deferred")
+        }
+
+        // 1. Open and complete turn 1 so SystemBaseline is persisted.
+        let mock = MockSSEClient(handlers: [
+            { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "turn1")) },
+            { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.toolCallChunks(id: "c1", name: "echo_val", argumentsJSON: #"{"alpha":"ok"}"#)) },
+            { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.toolCallChunks(id: "c2", name: "call_tool", argumentsJSON: #"{"name":"late_ping","arguments":{}}"#)) },
+            { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "turn2-done")) },
+            { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.toolCallChunks(id: "c3", name: "echo_val", argumentsJSON: #"{"alpha":"upgraded"}"#)) },
+            { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "turn3-done")) },
+        ])
+        let first = try await JimuAgent.open(configuration: JimuConfiguration(
+            model: testModel(),
+            systemPrompt: "Prompt V1",
+            tools: [echoToolV1, deferredTool],
+            enableDeferredGateway: true,
+            persistenceURL: journalURL,
+            httpClient: mock
+        ))
+        _ = try await collectEvents(try await first.prompt("hi"))
+        await first.close()
+
+        // Mutate persisted SystemBaseline JSONL line so object key orders differ from Rust's insertion order
+        // (simulating legacy/externally sorted baselines).
+        let rawLines = try String(contentsOf: journalURL, encoding: .utf8).split(separator: "\n", omittingEmptySubsequences: false)
+        var rewritten: [String] = []
+        for line in rawLines {
+            if !line.isEmpty,
+               let obj = try? JSONSerialization.jsonObject(with: Data(line.utf8)) as? [String: Any],
+               obj["type"] as? String == "system_baseline"
+            {
+                let sortedData = try JSONSerialization.data(withJSONObject: obj, options: [.sortedKeys, .withoutEscapingSlashes])
+                rewritten.append(String(decoding: sortedData, as: UTF8.self))
+            } else {
+                rewritten.append(String(line))
+            }
+        }
+        try rewritten.joined(separator: "\n").write(to: journalURL, atomically: true, encoding: .utf8)
+
+        // 2. Reopen with same tools: key-order drift must still execute both resident tool AND call_tool live.
+        let second = try await JimuAgent.open(configuration: JimuConfiguration(
+            model: testModel(),
+            systemPrompt: "Prompt V1",
+            tools: [echoToolV1, deferredTool],
+            enableDeferredGateway: true,
+            persistenceURL: journalURL,
+            httpClient: mock
+        ))
+        let secondEvents = try await collectEvents(try await second.prompt("run tools"))
+        let finishedTools = secondEvents.compactMap { event -> (String, String, Bool)? in
+            if case .toolFinished(_, let name, let output, let isError) = event {
+                return (name, output.textOutput, isError)
+            }
+            return nil
+        }
+        #expect(finishedTools.contains { $0.0 == "echo_val" && $0.1 == "v1:ok" && !$0.2 })
+        #expect(finishedTools.contains { $0.0 == "call_tool" && $0.1 == "pong-deferred" && !$0.2 })
+
+        // 3. setSystemPrompt updates persisted baseline cleanly; idempotent when unchanged.
+        try await second.setSystemPrompt("Prompt V2")
+        try await second.setSystemPrompt("Prompt V2")
+        await second.close()
+
+        // 4. Reopen with genuinely changed resident tool schema: adopts live v2 tool and executes it.
+        let echoToolV2 = JimuTool(name: "echo_val", description: "Echo v2 upgraded", parameters: echoSchemaV1) { _, args in
+            .text("v2:\(args["alpha"]?.stringValue ?? "")")
+        }
+        let third = try await JimuAgent.open(configuration: JimuConfiguration(
+            model: testModel(),
+            systemPrompt: "Prompt V2",
+            tools: [echoToolV2, deferredTool],
+            enableDeferredGateway: true,
+            persistenceURL: journalURL,
+            httpClient: mock
+        ))
+        let thirdEvents = try await collectEvents(try await third.prompt("run upgraded"))
+        let upgradedResult = thirdEvents.compactMap { event -> (String, String, Bool)? in
+            if case .toolFinished(_, let name, let output, let isError) = event {
+                return (name, output.textOutput, isError)
+            }
+            return nil
+        }
+        #expect(upgradedResult.contains { $0.0 == "echo_val" && $0.1 == "v2:upgraded" && !$0.2 })
+        await third.close()
+
+        let recordedBodies = await mock.recordedRequests().map { String(decoding: $0.body, as: UTF8.self) }
+        #expect(recordedBodies.last?.contains("Prompt V2") == true)
+        #expect(recordedBodies.last?.contains("Echo v2 upgraded") == true)
+
+        // 5. Corrupt session file surfaces JimuError.corruptSession (not generic error).
+        let corruptURL = tmpDir.appendingPathComponent("corrupt.jsonl")
+        try "{not-json\n".write(to: corruptURL, atomically: true, encoding: .utf8)
+        do {
+            _ = try await JimuAgent.open(configuration: JimuConfiguration(
+                model: testModel(),
+                systemPrompt: "Prompt",
+                persistenceURL: corruptURL,
+                httpClient: mock
+            ))
+            Issue.record("Expected corruptSession error")
+        } catch let error as JimuError {
+            guard case .corruptSession = error else {
+                Issue.record("Expected .corruptSession, got \(error)")
+                return
+            }
+        }
+
+        // 6. JimuWorkspaceTools(shellEnvironment:) injects env and redacts secrets directly in structured output.
+        #if os(macOS)
+        let wsTools = JimuWorkspaceTools(
+            workspace: tmpDir,
+            shellEnvironment: { JimuShellEnvironment(values: ["JIMU_TEST_SECRET": "top-secret-42"], secrets: ["top-secret-42"]) }
+        )
+        let bash = try #require(wsTools.tools([.shell]).first)
+        let shellOut = try await bash.execute(
+            JimuToolCallContext(toolCallID: "s1", toolName: "bash"),
+            .object(["command": .string("printf '%s' \"$JIMU_TEST_SECRET\"")])
+        )
+        #expect(shellOut.textOutput.contains("[redacted]"))
+        #expect(!shellOut.textOutput.contains("top-secret-42"))
+        #expect(shellOut.structuredContent?["output"]?.stringValue == "[redacted]")
+        #endif
+    }
 }
