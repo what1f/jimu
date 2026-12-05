@@ -174,18 +174,26 @@ jobs:
       - name: Update Homebrew Tap Formula
         if: ${{ needs.verify-tag.outputs.prerelease == 'false' }}
         env:
+          TAP_DEPLOY_KEY: ${{ secrets.HOMEBREW_TAP_DEPLOY_KEY }}
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
           TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'what1f/homebrew-tap' }}
           SOURCE_REPO: ${{ github.repository }}
           VERSION: ${{ needs.verify-tag.outputs.version }}
           TAG: ${{ needs.verify-tag.outputs.tag }}
         run: |
-          if [[ -z "$TAP_TOKEN" ]]; then
-            echo "HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew Tap update."
-            echo "Configure secret HOMEBREW_TAP_TOKEN with Contents write access to ${TAP_REPO}."
+          if [[ -n "$TAP_DEPLOY_KEY" ]]; then
+            key_file="$(mktemp)"
+            trap 'rm -f "$key_file"' EXIT
+            printf '%s\n' "$TAP_DEPLOY_KEY" > "$key_file"
+            chmod 600 "$key_file"
+            export GIT_SSH_COMMAND="ssh -i ${key_file} -o IdentitiesOnly=yes -o StrictHostKeyChecking=accept-new"
+            git clone "git@github.com:${TAP_REPO}.git" homebrew-tap
+          elif [[ -n "$TAP_TOKEN" ]]; then
+            git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" homebrew-tap
+          else
+            echo "Neither HOMEBREW_TAP_DEPLOY_KEY nor HOMEBREW_TAP_TOKEN secret is set; skipping Homebrew Tap update."
             exit 0
           fi
-          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" homebrew-tap
           python3 scripts/render-homebrew-formula.py \
             --repo "$SOURCE_REPO" \
             --version "$VERSION" \
