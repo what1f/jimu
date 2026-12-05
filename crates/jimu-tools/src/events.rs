@@ -44,6 +44,7 @@ pub enum BackgroundToolEvent {
         command: String,
         exit_code: Option<i32>,
         reason: ShellStopReason,
+        output: String,
     },
 }
 
@@ -192,6 +193,7 @@ pub fn format_background_events_xml(events: &[BackgroundToolEvent]) -> String {
                 command,
                 exit_code,
                 reason,
+                output,
             } => {
                 let _ = write!(xml, "<shell_event session_id=\"{session_id}\"");
                 exit_attribute(&mut xml, *exit_code);
@@ -200,7 +202,14 @@ pub fn format_background_events_xml(events: &[BackgroundToolEvent]) -> String {
                     ShellStopReason::Timeout => "timeout",
                 };
                 let _ = writeln!(xml, " reason=\"{name}\">");
+                xml.push_str("<command>");
                 escape_xml(&mut xml, command, false);
+                xml.push_str("</command>");
+                if !output.is_empty() {
+                    xml.push_str("\n<output>\n");
+                    escape_xml(&mut xml, output, false);
+                    xml.push_str("\n</output>");
+                }
                 xml.push_str("\n</shell_event>");
             }
         }

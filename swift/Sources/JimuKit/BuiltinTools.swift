@@ -64,9 +64,10 @@ public struct JimuBackgroundEvent: Decodable, Sendable, Equatable {
     public let command: String?
     public let exitCode: Int32?
     public let reason: String?
+    public let output: String?
 
     private enum CodingKeys: String, CodingKey {
-        case type, id, name, lines, command, reason
+        case type, id, name, lines, command, reason, output
         case tailLines = "tail_lines"
         case logPath = "log_path"
         case sessionID = "session_id"

@@ -100,7 +100,8 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
   - `cargo fmt --all --check`
   - `cargo clippy --workspace --all-targets --all-features -- -D warnings`
   - 若改动 `jimu-ffi` 或 `swift/`：必须跑 `./swift/scripts/build-xcframework.sh --all-platforms --zip` 与 `swift test --package-path swift`，确认 macOS 与 iOS 真机/模拟器全架构零警告通过。
-- **Git 卫生**：
+- **Git 与版本发布卫生**：
+  - 版本号以根目录 `Cargo.toml` 的 `[workspace.package].version` 为单一真源，配套 `vX.Y.Z` Tag；本地发版用 `./scripts/release.sh <version|patch|minor|major>`，推送 `myapps` 用 `./scripts/push-myapps.sh`；`.github/workflows/ci.yml` 与 `release.yml` 负责 CI 门禁、多平台 CLI/XCFramework Release 与 `what1f/homebrew-tap` Formula 自动更新。
   - 严禁提交密钥、`.env`、`target/`、`.build/` 或构建产物 `*.xcframework`。
   - 严禁 `git add .` / `git add -A`，必须按明确路径暂存提交：`git commit -m "..." -- <paths>`；Commit 信息禁止写 `Closes #N` / `Fixes #N`。
   - 默认仅本地提交，未经明确指示严禁 `git push`。

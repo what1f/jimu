@@ -143,30 +143,76 @@ mod subprocesses {
             .unwrap();
         let id = result.details["session_id"].as_u64().unwrap() as u32;
         assert_eq!(result.details["status"], "running");
+        let running_text = text(&result);
         assert!(
-            text(&result).contains(&format!("[session_id: {id}, status: running]")),
-            "running exec_command output must expose session_id to the model: {}",
-            text(&result)
+            running_text.contains(&format!("[session_id: {id}, status: running]")),
+            "running exec_command output must expose session_id to the model: {running_text}",
         );
-        assert_eq!(
-            events.recv().await.unwrap(),
+        assert!(
+            running_text.contains("Running in the background")
+                && running_text.contains(&format!("write_stdin(session_id={id}, kill=true)")),
+            "running exec_command output must guide background handling and termination: {running_text}",
+        );
+        match events.recv().await.unwrap() {
             BackgroundToolEvent::ShellExited {
-                session_id: id,
-                command: "printf done".into(),
-                exit_code: Some(0),
-                reason: ShellStopReason::Exited,
-            },
-        );
+                session_id,
+                command,
+                exit_code,
+                reason,
+                ..
+            } => {
+                assert_eq!(session_id, id);
+                assert_eq!(command, "printf done");
+                assert_eq!(exit_code, Some(0));
+                assert_eq!(reason, ShellStopReason::Exited);
+            }
+            other => panic!("unexpected event: {other:?}"),
+        }
         let end = call(&stdin, json!({"session_id": id})).await.unwrap();
         assert_eq!(end.details["exit_code"], 0);
-        let combined = format!(
-            "{}{}",
-            text(&result)
-                .replace(&format!("\n[session_id: {id}, status: running]"), "")
-                .replace(&format!("[session_id: {id}, status: running]"), ""),
-            text(&end)
+        let initial_prefix = running_text
+            .split(&format!("[session_id: {id}, status: running]"))
+            .next()
+            .unwrap()
+            .trim_end_matches('\n');
+        assert_eq!(format!("{initial_prefix}{}", text(&end)), "done");
+
+        // Background command exiting after returning session_id includes unread output in ShellExited XML.
+        let bg_gate = dir.path().join("bg_output_gate");
+        fifo(&bg_gate);
+        let bg = call(
+            &exec,
+            json!({
+                "command": "cat bg_output_gate >/dev/null; printf 'bg-result'",
+                "background": true,
+            }),
+        )
+        .await
+        .unwrap();
+        let bg_id = bg.details["session_id"].as_u64().unwrap() as u32;
+        fs::write(&bg_gate, "go\n").unwrap();
+        let bg_event = events.recv().await.unwrap();
+        assert_eq!(
+            bg_event,
+            BackgroundToolEvent::ShellExited {
+                session_id: bg_id,
+                command: "cat bg_output_gate >/dev/null; printf 'bg-result'".into(),
+                exit_code: Some(0),
+                reason: ShellStopReason::Exited,
+                output: "bg-result".into(),
+            }
         );
-        assert_eq!(combined, "done");
+        let xml = format_background_events_xml(&[bg_event]);
+        assert!(
+            xml.contains(
+                "<command>cat bg_output_gate &gt;/dev/null; printf &apos;bg-result&apos;</command>"
+            ),
+            "unexpected xml: {xml}",
+        );
+        assert!(
+            xml.contains("<output>\nbg-result\n</output>"),
+            "unexpected xml: {xml}"
+        );
     }
 
     #[tokio::test]
@@ -520,6 +566,7 @@ mod subprocesses {
                 command: "exec cat hold_timeout".into(),
                 exit_code: None,
                 reason: ShellStopReason::Timeout,
+                output: String::new(),
             }
         );
         let woke = waiter.await.unwrap();

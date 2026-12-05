@@ -146,8 +146,8 @@ let custom_tool = Arc::new(ClosureTool::parallel(
 当启用 `exec_command` / `write_stdin`、`monitor` 和 `sleep` 时，推荐将 `jimu-tools` 的后台事件回调接到 `KitSession` 的后台唤醒收件箱：
 
 1. **短命令与长驻进程合一（`exec_command` + `write_stdin`）**：
-   - 命令在 `yield_time_ms`（默认 10s）内退出时直接返回完整结果；
-   - 超时未结束（如 `pnpm dev` 或长构建）自动转入会话后台池并返回 `session_id`，模型可用 `write_stdin` 读取增量输出、向 PTY 输入交互指令或传 `kill: true` 结束整个进程组。
+   - 命令在 `yield_time_ms`（默认 30s）内退出时直接返回完整结果；
+   - 超时未结束（如 `pnpm dev` 或长构建）自动转入会话后台池并返回 `session_id` 及后台终止引导；退出时通过 `ShellExited` 自动附带未读输出唤醒会话；模型可用 `write_stdin` 读取增量输出、向 PTY 输入交互指令或传 `kill: true` 结束整个进程组（主动终止不会再触发完成唤醒）。
    - `ProcessSessionManager` 与 `MonitorManager` 在 Drop 或调 `shutdown()` 时自动向所有活跃负进程组发送 `SIGKILL`，确保零孤儿进程残留。
 2. **事件驱动监听（`monitor`）与自动唤醒**：
    - `monitor` 在后台监听进程 `stdout`（200ms 窗口合并多行，1 分钟超 200 行自动熔断防刷屏，完整输出落盘 `.log`）。

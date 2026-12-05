@@ -60,7 +60,11 @@ pub fn help_text() -> &'static str {
 }
 
 pub fn version_text() -> String {
-    format!("jimu {}", env!("CARGO_PKG_VERSION"))
+    let version = env!("CARGO_PKG_VERSION");
+    match option_env!("JIMU_GIT_SHA").filter(|sha| !sha.is_empty()) {
+        Some(sha) => format!("jimu {version} ({sha})"),
+        None => format!("jimu {version}"),
+    }
 }
 
 fn resolve_resume_path(base_cwd: Option<&std::path::Path>, raw: &str) -> String {

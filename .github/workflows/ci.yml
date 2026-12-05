@@ -1,0 +1,82 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust-linux:
+    name: Rust Lint, Gates & E2E (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Forbid #[cfg(test)] inside src/
+        run: |
+          if rg -n '#\[cfg\(test\)\]' crates/*/src apps/*/src; then
+            echo "Found forbidden #[cfg(test)] inside src/." >&2
+            exit 1
+          fi
+
+      - name: Verify dependency boundaries
+        run: |
+          cargo check -p jimu --no-default-features
+          if cargo tree -p jimu --no-default-features | rg -q 'jimu-tui'; then
+            echo "Headless jimu must not depend on jimu-tui." >&2
+            exit 1
+          fi
+          if cargo tree -p jimu-ffi | rg -q 'jimu-http|reqwest|rustls|jimu-tui'; then
+            echo "jimu-ffi must not depend on jimu-http, reqwest, rustls, or jimu-tui." >&2
+            exit 1
+          fi
+
+      - name: Clippy (-D warnings)
+        run: cargo clippy --workspace --all-targets --all-features -- -D warnings
+
+      - name: Rust E2E tests
+        run: cargo test --workspace --all-features --tests
+
+  apple-swift:
+    name: Apple iOS Cross-Check, XCFramework & Swift E2E (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Check iOS cross-compilation
+        run: |
+          env -u MACOSX_DEPLOYMENT_TARGET -u SDKROOT \
+            IPHONEOS_DEPLOYMENT_TARGET=17.0 \
+            cargo check -p jimu-ai -p jimu-tools -p jimu-kit -p jimu-ffi --target aarch64-apple-ios
+
+      - name: Build XCFramework (macOS + iOS)
+        run: ./swift/scripts/build-xcframework.sh --all-platforms
+
+      - name: Run Swift E2E tests
+        run: swift test --package-path swift
+
+      - name: Run macOS workspace tools E2E tests
+        run: cargo test -p jimu-tools --all-features --tests

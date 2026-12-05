@@ -1,0 +1,203 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to build (e.g. v0.2.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify-tag:
+    name: Verify Release Tag & Version
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      version: ${{ steps.meta.outputs.version }}
+      short_sha: ${{ steps.meta.outputs.short_sha }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate tag matches Cargo.toml workspace version
+        id: meta
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          tag="${INPUT_TAG:-${GITHUB_REF_NAME}}"
+          if [[ "$tag" != v* ]]; then
+            echo "Release tag must start with 'v': $tag" >&2
+            exit 1
+          fi
+          version="${tag#v}"
+          cargo_version="$(python3 -c 'import pathlib, re, sys; m = re.search(r"(?ms)^\[workspace\.package\]\s*.*?^version\s*=\s*\"([^\"]+)\"", pathlib.Path("Cargo.toml").read_text(encoding="utf-8")); sys.exit("missing version") if not m else print(m.group(1))')"
+          if [[ "$version" != "$cargo_version" ]]; then
+            echo "Tag version ($version) does not match Cargo.toml workspace version ($cargo_version)." >&2
+            exit 1
+          fi
+          short_sha="$(git rev-parse --short=7 HEAD)"
+          prerelease="false"
+          if [[ "$version" == *-* ]]; then
+            prerelease="true"
+          fi
+          {
+            echo "tag=${tag}"
+            echo "version=${version}"
+            echo "short_sha=${short_sha}"
+            echo "prerelease=${prerelease}"
+          } >> "$GITHUB_OUTPUT"
+
+  build-cli:
+    name: Build CLI (${{ matrix.target }})
+    needs: verify-tag
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-cli-${{ matrix.target }}
+
+      - name: Build release binary
+        env:
+          JIMU_GIT_SHA: ${{ needs.verify-tag.outputs.short_sha }}
+        run: cargo build --release -p jimu --target "${{ matrix.target }}"
+
+      - name: Package tarball
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          TARGET: ${{ matrix.target }}
+        run: |
+          mkdir -p dist/stage
+          cp "target/${TARGET}/release/jimu" dist/stage/jimu
+          cp README.md dist/stage/README.md
+          if [[ -f LICENSE ]]; then
+            cp LICENSE dist/stage/LICENSE
+          fi
+          tar -C dist/stage -czf "dist/jimu-${TAG}-${TARGET}.tar.gz" .
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: cli-${{ matrix.target }}
+          path: dist/jimu-*.tar.gz
+          if-no-files-found: error
+
+  build-xcframework:
+    name: Build JimuCore XCFramework
+    needs: verify-tag
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin,x86_64-apple-darwin,aarch64-apple-ios,aarch64-apple-ios-sim,x86_64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: release-xcframework
+
+      - name: Build all-platforms XCFramework zip
+        env:
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+        run: |
+          ./swift/scripts/build-xcframework.sh --all-platforms --zip
+          mkdir -p dist
+          cp swift/Artifacts/JimuCore.xcframework.zip "dist/JimuCore-${TAG}.xcframework.zip"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: xcframework
+          path: dist/JimuCore-*.xcframework.zip
+          if-no-files-found: error
+
+  publish-release:
+    name: Publish GitHub Release & Homebrew Tap
+    needs: [verify-tag, build-cli, build-xcframework]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          sha256sum jimu-*.tar.gz JimuCore-*.xcframework.zip | sort -k2 > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+          PRERELEASE: ${{ needs.verify-tag.outputs.prerelease }}
+        run: |
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber
+          else
+            args=(--title "Jimu ${TAG}" --generate-notes)
+            if [[ "$PRERELEASE" == "true" ]]; then
+              args+=(--prerelease)
+            fi
+            gh release create "$TAG" dist/* "${args[@]}"
+          fi
+
+      - name: Update Homebrew Tap Formula
+        if: ${{ needs.verify-tag.outputs.prerelease == 'false' }}
+        env:
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          TAP_REPO: ${{ vars.HOMEBREW_TAP_REPO || 'what1f/homebrew-tap' }}
+          SOURCE_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.verify-tag.outputs.version }}
+          TAG: ${{ needs.verify-tag.outputs.tag }}
+        run: |
+          if [[ -z "$TAP_TOKEN" ]]; then
+            echo "HOMEBREW_TAP_TOKEN secret is not set; skipping Homebrew Tap update."
+            echo "Configure secret HOMEBREW_TAP_TOKEN with Contents write access to ${TAP_REPO}."
+            exit 0
+          fi
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/${TAP_REPO}.git" homebrew-tap
+          python3 scripts/render-homebrew-formula.py \
+            --repo "$SOURCE_REPO" \
+            --version "$VERSION" \
+            --checksums dist/SHA256SUMS.txt \
+            --output homebrew-tap/Formula/jimu.rb
+          cd homebrew-tap
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Formula/jimu.rb
+          if git diff --cached --quiet; then
+            echo "Homebrew formula already up to date."
+          else
+            git commit -m "jimu ${TAG}"
+            git push origin HEAD
+          fi

@@ -30,7 +30,7 @@ use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 
 const DEFAULT_MAX_SESSIONS: usize = 16;
-const DEFAULT_EXEC_YIELD_MS: u64 = 10_000;
+const DEFAULT_EXEC_YIELD_MS: u64 = 30_000;
 const DEFAULT_STDIN_YIELD_MS: u64 = 5_000;
 const MAX_TIMEOUT_MS: u64 = 86_400_000;
 const MAX_COMMAND_BYTES: usize = 65_536;
@@ -523,7 +523,10 @@ impl Session {
             None => unread.render(self.max_output_bytes),
         };
         let text = if exit.is_none() {
-            let status_line = format!("[session_id: {}, status: running]", self.id);
+            let status_line = format!(
+                "[session_id: {}, status: running]\nRunning in the background; you will be notified when it exits. Use write_stdin(session_id={}) to check output or send input, or write_stdin(session_id={}, kill=true) to stop it if no longer needed.",
+                self.id, self.id, self.id
+            );
             if output.text.is_empty() {
                 status_line
             } else {
@@ -597,20 +600,23 @@ async fn run_shell(
         });
     };
     let (exit, ()) = tokio::join!(child.wait(deadline, None), read);
-    let backgrounded = if let Some(manager) = manager.upgrade() {
+    let (backgrounded, event_output) = if let Some(manager) = manager.upgrade() {
         let mut sessions = manager.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
         state.exit = Some(exit);
         if state.backgrounded && !sessions.closed {
+            let rendered = state.unread.render(session.max_output_bytes).text;
             sessions.finished.push_back((session.id, session.clone()));
             if sessions.finished.len() > manager.max_sessions {
                 sessions.finished.pop_front();
             }
+            (true, rendered)
+        } else {
+            (false, String::new())
         }
-        state.backgrounded && !sessions.closed
     } else {
         session.state.lock().unwrap_or_else(|e| e.into_inner()).exit = Some(exit);
-        false
+        (false, String::new())
     };
     session.changed.notify_waiters();
     session.input.lock().await.take();
@@ -631,6 +637,7 @@ async fn run_shell(
             command,
             exit_code: exit.code(),
             reason,
+            output: event_output,
         });
     }
 }
@@ -710,30 +717,48 @@ impl AgentTool for ExecCommandTool {
                         with_description(str_schema(), "Shell command to run."),
                         true,
                     ),
-                    ("cwd", str_schema(), false),
+                    (
+                        "cwd",
+                        with_description(
+                            str_schema(),
+                            "Working directory (relative to workspace or absolute).",
+                        ),
+                        false,
+                    ),
                     (
                         "yield_time_ms",
-                        with_bounds(int_schema(), Some(0.0), None),
+                        with_description(
+                            with_bounds(int_schema(), Some(0.0), None),
+                            "Milliseconds to wait before yielding a still-running command to the background (default 30000). Increase this to wait longer synchronously.",
+                        ),
                         false,
                     ),
                     (
                         "timeout_ms",
-                        with_bounds(int_schema(), Some(1.0), Some(MAX_TIMEOUT_MS as f64)),
+                        with_description(
+                            with_bounds(int_schema(), Some(1.0), Some(MAX_TIMEOUT_MS as f64)),
+                            "Hard timeout in milliseconds before the process is killed (default 120000 for foreground; none when background=true).",
+                        ),
                         false,
                     ),
-                    ("background", bool_schema(), false),
+                    (
+                        "background",
+                        with_description(
+                            bool_schema(),
+                            "Start immediately in the background and return session_id.",
+                        ),
+                        false,
+                    ),
                 ];
                 #[cfg(unix)]
                 fields.push((
                     "tty",
-                    with_description(bool_schema(), "Use an interactive terminal."),
+                    with_description(bool_schema(), "Run in an interactive PTY terminal."),
                     false,
                 ));
                 ToolDefinition {
                     name: "exec_command".into(),
-                    description:
-                        "Run a shell command. Use write_stdin to continue a running command."
-                            .into(),
+                    description: "Run a shell command. If it does not finish within yield_time_ms (default 30000ms) or background=true, it keeps running in the background and returns a session_id; you will be notified automatically when it exits. Use write_stdin to check output, send input, or stop it (kill=true) if no longer needed.".into(),
                     parameters: obj_schema(fields),
                 }
             }
@@ -1090,20 +1115,40 @@ impl AgentTool for WriteStdinTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "write_stdin".into(),
-            description: "Send input to a running command, read new output, or stop it.".into(),
+            description: "Interact with a background command session: send input, read unread output, or stop it with kill=true.".into(),
             parameters: obj_schema([
                 (
                     "session_id",
-                    with_bounds(int_schema(), Some(1.0), Some(f64::from(u32::MAX))),
+                    with_description(
+                        with_bounds(int_schema(), Some(1.0), Some(f64::from(u32::MAX))),
+                        "Session ID returned by exec_command.",
+                    ),
                     true,
                 ),
-                ("chars", str_schema(), false),
                 (
-                    "yield_time_ms",
-                    with_bounds(int_schema(), Some(0.0), None),
+                    "chars",
+                    with_description(
+                        str_schema(),
+                        "Input text to send to stdin (include '\\n' for Enter). Omit to only read new output.",
+                    ),
                     false,
                 ),
-                ("kill", bool_schema(), false),
+                (
+                    "yield_time_ms",
+                    with_description(
+                        with_bounds(int_schema(), Some(0.0), None),
+                        "Milliseconds to wait for new output before returning (default 5000).",
+                    ),
+                    false,
+                ),
+                (
+                    "kill",
+                    with_description(
+                        bool_schema(),
+                        "Set true to terminate the command and its process group immediately. Use this whenever a background command is no longer needed so it stops running and does not wake the session later.",
+                    ),
+                    false,
+                ),
             ]),
         }
     }
