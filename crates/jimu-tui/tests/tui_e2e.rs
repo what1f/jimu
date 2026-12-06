@@ -1959,7 +1959,7 @@ fn review_regressions_theme_chrome_tool_name_and_images_e2e() {
     theme_cache::set(ThemeKind::Dark);
 
     // 3. Theme layering, ReplaceCustomThemes, header deduplication, default status line helper,
-    // and real `ToolRowView.name` (`apply_patch` / `write` instead of `edit`).
+    // and real `ToolRowView.name` (`write` instead of the Edit block's `edit` default).
     struct ToolAndHeaderHarness {
         tx: Mutex<Option<mpsc::UnboundedSender<TuiEvent>>>,
     }
@@ -1972,21 +1972,6 @@ fn review_regressions_theme_chrome_tool_name_and_images_e2e() {
                         id: None,
                         text: input.text,
                         steered: false,
-                    });
-                    let _ = tx.unbounded_send(TuiEvent::ToolStart {
-                        call_id: "ap1".into(),
-                        name: "apply_patch".into(),
-                        effective_name: None,
-                        args: json!({"patch": "*** Update File: src/lib.rs\n@@ -1 +1 @@\n-old\n+new"}),
-                    });
-                    let _ = tx.unbounded_send(TuiEvent::ToolEnd {
-                        call_id: "ap1".into(),
-                        name: "apply_patch".into(),
-                        effective_name: None,
-                        output: ToolOutput {
-                            text: "patched".into(),
-                            ..Default::default()
-                        },
                     });
                     let _ = tx.unbounded_send(TuiEvent::ToolStart {
                         call_id: "wr1".into(),
@@ -2143,7 +2128,7 @@ fn review_regressions_theme_chrome_tool_name_and_images_e2e() {
         "render_default_status_line must preserve native dir alongside custom tag:\n{screen}"
     );
     assert!(
-        screen.contains("REAL_TOOL=apply_patch") && screen.contains("REAL_TOOL=write"),
+        screen.contains("REAL_TOOL=write"),
         "ToolRowView.name must expose real tool names rather than 'edit':\n{screen}"
     );
 

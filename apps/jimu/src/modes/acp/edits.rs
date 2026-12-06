@@ -1,10 +1,9 @@
 use crate::acp::{schema::v1 as acp, tools_bridge::Bridge};
 use jimu_agent::{AgentTool, AgentToolResult};
 use jimu_ai::CancelToken;
-use jimu_tools::{ApplyPatchTool, EditTool, WorkspaceToolsConfig, WriteTool};
+use jimu_tools::{EditTool, WorkspaceToolsConfig, WriteTool};
 use serde_json::{Value, json};
 use std::{
-    collections::{BTreeMap, BTreeSet},
     io::ErrorKind,
     path::{Path, PathBuf},
     sync::Arc,
@@ -88,82 +87,37 @@ pub(crate) async fn preview(
         }]);
     }
 
-    // Stage only the touched paths. The canonical tool keeps its matching, validation,
-    // newline handling, and patch semantics for both the preview and the final content.
+    // Stage only the touched path. The canonical tool keeps its matching, validation,
+    // and newline handling for both the preview and the final content.
     let staging = tempfile::tempdir().map_err(|_| "Could not prepare the file changes.")?;
-    let mut paths = BTreeMap::new();
-    let mut staged_args = args.clone();
-    let config = Arc::new(WorkspaceToolsConfig::new(staging.path()));
-    let tool: Box<dyn AgentTool> = if name == "apply_patch" {
-        let patch = string_arg(args, "patch")?;
-        let mut rewritten = String::new();
-        for line in patch.lines() {
-            let header = [
-                "*** Add File: ",
-                "*** Delete File: ",
-                "*** Update File: ",
-                "*** Move to: ",
-            ]
-            .into_iter()
-            .find_map(|prefix| line.strip_prefix(prefix).map(|path| (prefix, path)));
-            if let Some((prefix, path)) = header {
-                let local = bridge.path(path);
-                let key = paths.len().to_string();
-                let staged = paths.entry(local).or_insert(key);
-                rewritten.push_str(prefix);
-                rewritten.push_str(staged);
-            } else {
-                rewritten.push_str(line);
-            }
-            rewritten.push('\n');
-        }
-        staged_args["patch"] = Value::String(rewritten);
-        Box::new(ApplyPatchTool::new(config))
-    } else {
-        paths.insert(bridge.path(string_arg(args, "path")?), "file".into());
-        staged_args["path"] = json!("file");
-        Box::new(EditTool::new(config))
-    };
-    let mut planned = Vec::new();
-    let mut targets = BTreeSet::new();
-    for (path, file) in paths {
-        let target = write_target(&path);
-        if let Some(path) = &target
-            && !targets.insert(path.clone())
-        {
-            return Err("Use one path per file in the patch.".into());
-        }
-        let staged = staging.path().join(file);
-        let before = original(bridge, &path, cancel).await?;
-        if let Some(text) = &before {
-            tokio::fs::write(&staged, text)
-                .await
-                .map_err(|_| "Could not prepare the file changes.")?;
-        }
-        let change = Change {
-            target,
-            path,
-            before,
-            after: None,
-        };
-        planned.push((change, staged));
+    let path = bridge.path(string_arg(args, "path")?);
+    let staged = staging.path().join("file");
+    let before = original(bridge, &path, cancel).await?;
+    if let Some(text) = &before {
+        tokio::fs::write(&staged, text)
+            .await
+            .map_err(|_| "Could not prepare the file changes.")?;
     }
-    let result = tool
+    let mut staged_args = args.clone();
+    staged_args["path"] = json!("file");
+    let config = Arc::new(WorkspaceToolsConfig::new(staging.path()));
+    let result = EditTool::new(config)
         .execute(String::new(), staged_args, cancel.clone(), Arc::new(|_| {}))
         .await;
     if !result.is_ok_and(|result| !result.is_error) {
         return Err("The edit did not match the current files. Read them and try again.".into());
     }
-    let mut changes = Vec::new();
-    for (mut change, staged) in planned {
-        change.after = read_disk(&staged).await?;
-        if change.before != change.after {
-            changes.push(change);
-        }
-    }
-    // For moves, save the destination before removing the source.
-    changes.sort_by_key(|change| change.after.is_none());
-    Ok(changes)
+    let after = read_disk(&staged).await?;
+    Ok(if before == after {
+        Vec::new()
+    } else {
+        vec![Change {
+            target: write_target(&path),
+            path,
+            before,
+            after,
+        }]
+    })
 }
 
 pub(crate) async fn apply(

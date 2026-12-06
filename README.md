@@ -9,7 +9,7 @@
 - **多协议无损流式引擎 (`jimu-ai`)**：统一支持 OpenAI Responses、OpenAI Codex（ChatGPT 订阅 OAuth PKCE）、Chat Completions、Anthropic Messages（含 Claude 4.7+/5.x Adaptive Thinking）与 Google Gemini，会话中途切换模型自动完成私有思考签名降级。
 - **Prompt Cache 一等公民 (`jimu-session` + `jimu-kit`)**：锁定基础指令与常驻工具字节顺序；动态上下文块去重尾部追加；压缩请求复用父前缀命中缓存读取；Skills 热更新采用增量 Diff。
 - **单源实现、按需裁剪的产品级工具箱 (`jimu-tools`)**：
-  - 文件与补丁：`read`（文本+多模态图片）、`write`、4 级容错行匹配的 `edit`（支持多处替换）与 Codex 同款 `apply_patch`；
+  - 文件与补丁：`read`（文本+多模态图片）、`write`、4 级容错行匹配的 `edit`（支持多处替换）；
   - 高速本地检索：内嵌 `ripgrep` 核心库的 `find` 与 `grep`（自动遵循 `.gitignore`，无需终端审批，iOS 沙盒可用）；
   - 前后台统一终端与监听：支持 PTY 交互与自动转后台的 `exec_command` + `write_stdin`、按行防抖与刷屏熔断唤醒的 `monitor`、可提前打断的 `sleep`；
   - 网页正文提纯：移植自 Defuddle + Turndown + 站点路由（含 X 推文/长文）的 `web_fetch`（内置 SSRF 内网拦截，桌面走系统根证书 `reqwest`，苹果端自动走无痕 `URLSession`）；

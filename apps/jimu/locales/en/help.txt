@@ -46,7 +46,7 @@ SESSION & WORKSPACE OPTIONS:
   -e, --env <KEY=VALUE>     Set a session environment variable (repeatable)
   --trust-project           Use project settings for this run
   --tools <spec>            Comma-separated names replace the set; +name/-name add/remove
-                            (repeatable; 11 enabled by default, apply_patch disabled)
+                            (repeatable; 11 enabled by default)
   --no-tools                Disable all built-in tools
   --compact-tokens <u32>    Output reserve tokens for auto-compaction threshold
   --permission-mode <mode>  Initial permission mode: default | acceptEdits | bypassPermissions

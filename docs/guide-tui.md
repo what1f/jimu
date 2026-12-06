@@ -48,7 +48,7 @@ async fn run_jimu_tui(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let sink = JimuInteractionSink::new();
     let approval = JimuApprovalMiddleware::new(sink.clone(), |ctx| {
-        matches!(ctx.tool_call.name.as_str(), "write" | "edit" | "apply_patch")
+        matches!(ctx.tool_call.name.as_str(), "write" | "edit")
     });
     kit.middlewares.push(Arc::new(approval));
 
@@ -140,7 +140,7 @@ async fn run_jimu_tui(
 
 ## 5. 直接通过统一 CLI 启动（默认 `jimu`）
 
-`jimu` 默认进入交互 TUI。`jimu "问题"` 发送初始消息，`-c` 续接当前目录最近会话，`-r` 打开会话选择器，`-r <id>` / `--resume <id>` 或 `--session <id|path>` 可直接按完整或前缀 session ID 恢复 `$JIMU_HOME/sessions` 中的会话（也支持显式 `.jsonl` 文件路径；OSC 7577 对默认目录下的会话统一上报 `--resume <session_id>`）。TUI 与 ACP、RPC、`-p` 共用 `core/` 的配置、认证和工具装配。默认启用 11 个工具，含 `exec`、`sleep`、`monitor`。用 `--tools +apply_patch` 开启补丁工具，用 `--tools=-exec` 移除脚本编排，用 `--no-tools` 清空内置工具。
+`jimu` 默认进入交互 TUI。`jimu "问题"` 发送初始消息，`-c` 续接当前目录最近会话，`-r` 打开会话选择器，`-r <id>` / `--resume <id>` 或 `--session <id|path>` 可直接按完整或前缀 session ID 恢复 `$JIMU_HOME/sessions` 中的会话（也支持显式 `.jsonl` 文件路径；OSC 7577 对默认目录下的会话统一上报 `--resume <session_id>`）。TUI 与 ACP、RPC、`-p` 共用 `core/` 的配置、认证和工具装配。默认启用 11 个工具，含 `exec`、`sleep`、`monitor`。用 `--tools=-exec` 移除脚本编排，用 `--no-tools` 清空内置工具。
 
 启动时依次读取用户、项目、本地配置和各次 `--settings <file|json>`，CLI 参数最后生效。用 `--fast on` 或 `--fast off` 覆盖启动配置；会话内仍用 `/fast [on|off]`。`--setting-sources` 选择自动读取的层，`-e/--env` 设置会话变量。TUI 遇到未信任的项目设置时先询问。拒绝后跳过，同意后记住目录并加载。`--trust-project` 允许单次加载。共享项目配置中的 `tui` 字段会收到警告并被忽略。OSC 7577 恢复命令保留这些启动参数，文件参数采用绝对路径。完整字段见 [配置手册](../apps/jimu/docs/customization.md)。
 

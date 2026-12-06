@@ -84,18 +84,15 @@ func agentInstructionContext() async throws {
     }
 }
 
-@Test("Apply a patch and search the new file with an overridden Rust grep tool")
-func patchAndGrepWorkspace() async throws {
+@Test("Write a file and search it with an overridden Rust grep tool")
+func writeAndGrepWorkspace() async throws {
     try await inWorkspace { workspace in
-        let patch = try #require(JimuWorkspaceTools(workspace: workspace).tools([.applyPatch]).first)
-        let patched = try await patch.execute(context(for: patch), ["patch": """
-            *** Begin Patch
-            *** Add File: notes.txt
-            +first line
-            +fixture match
-            *** End Patch
-            """])
-        #expect(!patched.isError)
+        let write = try #require(JimuWorkspaceTools(workspace: workspace).tools([.writeFile]).first)
+        let written = try await write.execute(context(for: write), [
+            "path": "notes.txt",
+            "content": "first line\nfixture match\n",
+        ])
+        #expect(!written.isError)
 
         let environment = try JimuWorkspaceEnvironment(workspace: workspace)
         let grep = try JimuBuiltinTools.grep(environment, override: .init(

@@ -177,7 +177,6 @@ void jimu_builtin_env_destroy(JimuBuiltinEnv *env);
 JimuBuiltinTool *jimu_builtin_tool_read(JimuBuiltinEnv *env, char **out_error);
 JimuBuiltinTool *jimu_builtin_tool_write(JimuBuiltinEnv *env, char **out_error);
 JimuBuiltinTool *jimu_builtin_tool_edit(JimuBuiltinEnv *env, char **out_error);
-JimuBuiltinTool *jimu_builtin_tool_apply_patch(JimuBuiltinEnv *env, char **out_error);
 JimuBuiltinTool *jimu_builtin_tool_find(JimuBuiltinEnv *env, char **out_error);
 JimuBuiltinTool *jimu_builtin_tool_grep(JimuBuiltinEnv *env, char **out_error);
 JimuBuiltinTool *jimu_builtin_tool_sleep(JimuBuiltinEnv *env, char **out_error);

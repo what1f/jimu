@@ -1,11 +1,5 @@
 // Matching order follows OpenAI Codex's Apache-2.0 apply-patch/seek_sequence.rs.
 
-pub(crate) enum Search {
-    First,
-    Unique,
-    EndOfFile,
-}
-
 pub(crate) fn split_bom(text: &str) -> (&str, &str) {
     match text.strip_prefix('\u{feff}') {
         Some(rest) => ("\u{feff}", rest),
@@ -13,19 +7,11 @@ pub(crate) fn split_bom(text: &str) -> (&str, &str) {
     }
 }
 
-/// Match at the strongest applicable level. For unique searches, report a tie at that level.
-pub(crate) fn seek_sequence(
-    lines: &[&str],
-    pattern: &[&str],
-    search: Search,
-) -> Result<Option<usize>, ()> {
+/// Match at the strongest applicable level. Report a tie when several locations match.
+pub(crate) fn seek_sequence(lines: &[&str], pattern: &[&str]) -> Result<Option<usize>, ()> {
     if pattern.is_empty() {
         return Ok(Some(0));
     }
-    let start = match search {
-        Search::EndOfFile => lines.len().saturating_sub(pattern.len()),
-        _ => 0,
-    };
     let comparators: [fn(&str, &str) -> bool; 4] = [
         |a, b| a == b,
         |a, b| a.trim_end() == b.trim_end(),
@@ -38,7 +24,7 @@ pub(crate) fn seek_sequence(
         },
     ];
     for equal in comparators {
-        let mut matches = lines[start..]
+        let mut matches = lines
             .windows(pattern.len())
             .enumerate()
             .filter_map(|(i, window)| {
@@ -46,10 +32,10 @@ pub(crate) fn seek_sequence(
                     .iter()
                     .zip(pattern)
                     .all(|(a, b)| equal(a, b))
-                    .then_some(start + i)
+                    .then_some(i)
             });
         if let Some(first) = matches.next() {
-            return if matches!(search, Search::Unique) && matches.next().is_some() {
+            return if matches.next().is_some() {
                 Err(())
             } else {
                 Ok(Some(first))

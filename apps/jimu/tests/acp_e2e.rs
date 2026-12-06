@@ -77,12 +77,25 @@ async fn official_client_drives_the_ide_workflow_over_stdio() {
     ));
     let model = ModelFixture::start(vec![
         read,
-        tool("patch-id", "apply_patch", json!({"patch":"*** Begin Patch\n*** Update File: input.txt\n@@\n head\n-unsaved\n+new buffer\n*** End Patch"})),
-        tool("bash-id", "exec_command", json!({"command":"printf fixture"})),
+        tool(
+            "edit-id",
+            "edit",
+            json!({"path":"input.txt","edits":[{"oldText":"unsaved","newText":"new buffer"}]}),
+        ),
+        tool(
+            "bash-id",
+            "exec_command",
+            json!({"command":"printf fixture"}),
+        ),
         tool("page-id", "web_fetch", json!({"url":page.url})),
-        tool("metadata-id", "web_fetch", json!({"url":"http://169.254.169.254/"})),
+        tool(
+            "metadata-id",
+            "web_fetch",
+            json!({"url":"http://169.254.169.254/"}),
+        ),
         text("Finished."),
-    ]).await;
+    ])
+    .await;
     let workspace = tempfile::tempdir().unwrap();
     let home = tempfile::tempdir().unwrap();
     let path = workspace.path().to_path_buf();
@@ -92,11 +105,6 @@ async fn official_client_drives_the_ide_workflow_over_stdio() {
     std::fs::write(
         skill.join("SKILL.md"),
         "---\nname: check-buffer\ndescription: Check a buffer\n---\n",
-    )
-    .unwrap();
-    std::fs::write(
-        home.path().join("settings.json"),
-        r#"{"tools":["+apply_patch"]}"#,
     )
     .unwrap();
     let updates = Updates::default();
@@ -148,7 +156,7 @@ async fn official_client_drives_the_ide_workflow_over_stdio() {
                 async move |req: RequestPermissionRequest, reply, _| {
                     assert_eq!(req.options.len(), 4);
                     let fields = req.tool_call.fields;
-                    if req.tool_call.tool_call_id.0.as_ref() == "patch-id" {
+                    if req.tool_call.tool_call_id.0.as_ref() == "edit-id" {
                         let Some([ToolCallContent::Diff(diff)]) = fields.content.as_deref() else {
                             panic!("missing preview")
                         };
@@ -156,7 +164,7 @@ async fn official_client_drives_the_ide_workflow_over_stdio() {
                         assert_eq!(diff.new_text, "head\nnew buffer\n");
                         assert_eq!(fields.locations.unwrap()[0].line, Some(2));
                         assert_eq!(fields.status, Some(ToolCallStatus::Pending));
-                        trace.lock().unwrap().push("permission:patch");
+                        trace.lock().unwrap().push("permission:edit");
                     } else if req.tool_call.tool_call_id.0.as_ref() == "page-id" {
                         assert_eq!(fields.status, Some(ToolCallStatus::Pending));
                         trace.lock().unwrap().push("permission:web_fetch");
@@ -342,7 +350,7 @@ async fn official_client_drives_the_ide_workflow_over_stdio() {
         *trace.lock().unwrap(),
         [
             "read",
-            "permission:patch",
+            "permission:edit",
             "write",
             "permission:shell",
             "create",
@@ -369,8 +377,8 @@ async fn official_client_drives_the_ide_workflow_over_stdio() {
             .iter()
             .any(|n| matches!(&n.update, SessionUpdate::UsageUpdate(usage) if usage.used == 50))
     );
-    let patch_starts = updates.iter().filter(|n| matches!(&n.update, SessionUpdate::ToolCall(call) if call.tool_call_id.0.as_ref() == "patch-id")).count();
-    assert_eq!(patch_starts, 1);
+    let edit_starts = updates.iter().filter(|n| matches!(&n.update, SessionUpdate::ToolCall(call) if call.tool_call_id.0.as_ref() == "edit-id")).count();
+    assert_eq!(edit_starts, 1);
     assert!(updates.iter().any(
         |n| matches!(&n.update, SessionUpdate::ToolCallUpdate(update)
         if update.fields.status == Some(ToolCallStatus::Completed)

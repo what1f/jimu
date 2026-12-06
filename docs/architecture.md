@@ -11,7 +11,7 @@
 
 Jimu 采用**「微内核分层 + 单源可裁剪工具包」**架构同时解决这两个矛盾：
 - **核心层极度纯粹**：`jimu-schema`、`jimu-ai`、`jimu-agent`、`jimu-session` 零磁盘子进程依赖、零网络库绑定，任何沙盒环境（含 iOS、边缘运行时）均可嵌入。
-- **产品级工具单源实现、按需裁剪**：`jimu-tools` 在 Rust 内统一实现一套工业级工作区工具（内嵌 `ripgrep` 的 `find`/`grep`、Codex 同款 4 级容错 `apply_patch`/`edit`、带 PTY 的前后台 `exec_command`/`write_stdin`、按行防抖与防刷屏的 `monitor`、可提前打断的 `sleep`、移植自 Defuddle 的 `web_fetch`）。Rust 端靠 Cargo Features 裁剪，预编译 SDK（如 Swift `.xcframework`）靠独立 C 构造入口配合链接器 `-dead_strip` 自动剔除未选工具的重型依赖，彻底终结「每种语言 SDK 各抄一遍工具」的维护灾难。
+- **产品级工具单源实现、按需裁剪**：`jimu-tools` 在 Rust 内统一实现一套工业级工作区工具（内嵌 `ripgrep` 的 `find`/`grep`、4 级容错 `edit`、带 PTY 的前后台 `exec_command`/`write_stdin`、按行防抖与防刷屏的 `monitor`、可提前打断的 `sleep`、移植自 Defuddle 的 `web_fetch`）。Rust 端靠 Cargo Features 裁剪，预编译 SDK（如 Swift `.xcframework`）靠独立 C 构造入口配合链接器 `-dead_strip` 自动剔除未选工具的重型依赖，彻底终结「每种语言 SDK 各抄一遍工具」的维护灾难。
 
 ### 1.2 单会话引擎 vs 多 Agent 产品宿主的分工边界
 Jimu 严格守住**单会话运行时**边界，不与上层产品宿主（如 Dora、Meerkat）抢调度权：
@@ -25,7 +25,7 @@ flowchart TB
 
     subgraph Jimu["Jimu 单会话运行时内核"]
         Kit["jimu-kit：会话编排 · 可扩展 Skills（增量 Diff） · BM25 延迟工具网关 · MCP · 后台唤醒收件箱"]
-        Tools["jimu-tools：read / write / edit / apply_patch / find / grep / exec_command / write_stdin / monitor / sleep / web_fetch"]
+        Tools["jimu-tools：read / write / edit / find / grep / exec_command / write_stdin / monitor / sleep / web_fetch"]
         Loop["jimu-agent + jimu-session：回合状态机 · 5 阶拦截钩子 · 追加式会话树 · 保前缀自动压缩"]
         Wire["jimu-ai：OpenAI Responses / Codex / Completions / Anthropic / Gemini 流式协议与跨模型切换"]
     end
@@ -128,7 +128,7 @@ CLI 宿主放弃重型嵌入式脚本运行时，统一采用「声明式配置 
 
 ### 3.7 CLI 宿主配置
 
-`apps/jimu/src/core/` 负责配置合并、项目信任、环境、服务商、工具、Command Tools、Hooks 和会话装配。`src/modes/{tui,acp,rpc,print}/` 将同一套宿主能力接到对应界面或协议。CLI 的四个模式默认开启 11 个工具，含 `exec`、`sleep` 和 `monitor`，只有 `apply_patch` 需要手动开启。注册选择在创建会话时生效。
+`apps/jimu/src/core/` 负责配置合并、项目信任、环境、服务商、工具、Command Tools、Hooks 和会话装配。`src/modes/{tui,acp,rpc,print}/` 将同一套宿主能力接到对应界面或协议。CLI 的四个模式默认开启 11 个工具，含 `exec`、`sleep` 和 `monitor`。注册选择在创建会话时生效。
 
 `ConfigLoader` 从低到高读取 user、project、local、显式 `--settings` 四层，最后应用专用 CLI 参数。`--fast <on|off>` 在共享 CLI 解析层转换为布尔配置 `fast`，不改变 SDK 或协议接口。`--setting-sources` 可筛选前三层。项目根为最近含 `.git` 的目录，找不到时用工作目录。项目和本地配置按规范路径检查信任。TUI 接受后将路径原子写入用户目录下的 `trusted_projects.json`，Unix 权限为 `0600`。非交互模式跳过未信任的来源并向 stderr 提示。`--trust-project` 允许单次加载。即使已信任，共享项目配置也不能设置 `tui`。
 

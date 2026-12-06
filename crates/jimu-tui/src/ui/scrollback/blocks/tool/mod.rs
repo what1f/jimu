@@ -93,7 +93,6 @@ pub enum ToolCategory {
     Read,
     Edit,
     Write,
-    ApplyPatch,
     ListDir,
     Search,
     WebFetch,
@@ -117,7 +116,6 @@ impl ToolCategory {
             "read_file" | "read" => Self::Read,
             "search_replace" | "edit" | "strreplace" => Self::Edit,
             "write" => Self::Write,
-            "apply_patch" => Self::ApplyPatch,
             "list_dir" | "ls" => Self::ListDir,
             "grep" | "search" | "find" | "glob" => Self::Search,
             "web_fetch" | "fetch" => Self::WebFetch,
@@ -512,7 +510,7 @@ impl ToolCallBlock {
         }
     }
 
-    /// Preserve the actual tool call name (e.g. `apply_patch`, `write`, `write_stdin`) for
+    /// Preserve the actual tool call name (e.g. `write`, `write_stdin`) for
     /// [`crate::harness::ToolRowView`] without changing the rendered card variant.
     pub fn set_tool_name(&mut self, name: impl Into<String>) {
         let name = name.into();
@@ -564,9 +562,7 @@ impl ToolCallBlock {
                 ToolCallBlock::Execute(ExecuteToolCallBlock::new(summary))
             }
             ToolCategory::Read => ToolCallBlock::Read(ReadToolCallBlock::new(summary)),
-            ToolCategory::Edit | ToolCategory::ApplyPatch => {
-                ToolCallBlock::Edit(EditToolCallBlock::new(summary, Vec::new()))
-            }
+            ToolCategory::Edit => ToolCallBlock::Edit(EditToolCallBlock::new(summary, Vec::new())),
             ToolCategory::Write => ToolCallBlock::Edit(
                 EditToolCallBlock::new(summary, Vec::new()).with_prefix("Creating "),
             ),

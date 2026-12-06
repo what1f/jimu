@@ -58,7 +58,6 @@ pub async fn run_example(workspace: &std::path::Path, api_key: String) -> Result
             BuiltinToolKind::Read,
             BuiltinToolKind::Write,
             BuiltinToolKind::Edit,
-            BuiltinToolKind::ApplyPatch,
             BuiltinToolKind::Find,
             BuiltinToolKind::Grep,
             BuiltinToolKind::ExecCommand,
@@ -223,7 +222,7 @@ let chat_history = session.visible_messages();
 ## 6. 拦截切面（权限审批与输出密钥脱敏）
 
 不要为了加审批或打码去重写工具实现，直接挂载 `AgentMiddleware`：
-- `before_tool_call`：拦截敏感工具（如 `exec_command` / `write` / `apply_patch`）弹出用户确认，拒绝时设 `block: true` 返回原因，也可通过 `args_override` 改写参数。
+- `before_tool_call`：拦截敏感工具（如 `exec_command` / `write` / `edit`）弹出用户确认，拒绝时设 `block: true` 返回原因，也可通过 `args_override` 改写参数。
 - `after_tool_call`：统一扫描工具输出文本，对注入过的 API Key / 凭证做打码脱敏，或将超长输出落盘截断。
 
 ---

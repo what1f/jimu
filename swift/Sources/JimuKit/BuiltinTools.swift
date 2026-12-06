@@ -229,11 +229,6 @@ public enum JimuBuiltinTools {
     }
 
     @_alwaysEmitIntoClient
-    public static func applyPatch(_ environment: JimuWorkspaceEnvironment, override: JimuToolDefinitionOverride? = nil) throws -> JimuTool {
-        try make(jimu_builtin_tool_apply_patch, environment, override)
-    }
-
-    @_alwaysEmitIntoClient
     public static func find(_ environment: JimuWorkspaceEnvironment, override: JimuToolDefinitionOverride? = nil) throws -> JimuTool {
         try make(jimu_builtin_tool_find, environment, override)
     }

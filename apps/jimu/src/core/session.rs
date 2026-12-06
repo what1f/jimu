@@ -664,7 +664,7 @@ impl BuiltWorkspaceTools {
     }
 }
 
-/// Build the configured subset of built-in workspace tools (`read`, `write`, `edit`, `apply_patch`,
+/// Build the configured subset of built-in workspace tools (`read`, `write`, `edit`,
 /// `find`, `grep`, `exec_command`, `write_stdin`, `monitor`, optional `sleep`, and `web_fetch`).
 pub fn build_workspace_tools(
     cwd: &Path,

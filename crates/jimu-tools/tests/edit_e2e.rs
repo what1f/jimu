@@ -2,7 +2,7 @@
 
 use jimu_agent::{AgentTool, AgentToolResult};
 use jimu_ai::{CancelToken, ContentPart};
-use jimu_tools::{ApplyPatchTool, EditTool, WorkspaceToolsConfig};
+use jimu_tools::{EditTool, WorkspaceToolsConfig};
 use serde_json::{Value, json};
 use std::{fs, sync::Arc};
 use tempfile::tempdir;
@@ -70,36 +70,4 @@ async fn edit_rejects_overlap_and_no_change_before_writing() {
         assert!(error.contains(message), "{error}");
         assert_eq!(fs::read_to_string(&file).unwrap(), "abc");
     }
-}
-
-#[tokio::test]
-async fn patch_inserts_after_anchor_matches_eof_and_rejects_delete_body() {
-    let dir = tempdir().unwrap();
-    let file = dir.path().join("text");
-    fs::write(&file, "\u{feff}start\r\nrepeat\nkeep\r\nrepeat \r\n").unwrap();
-    let patch = ApplyPatchTool::new(Arc::new(WorkspaceToolsConfig::new(dir.path())));
-    let args = |body| json!({"patch":format!("*** Begin Patch\n{body}\n*** End Patch")});
-    run(
-        &patch,
-        args("*** Update File: text\n@@ start\n+inserted\n@@\n-repeat\n+last\n*** End of File"),
-    )
-    .await
-    .unwrap();
-    let expected = "\u{feff}start\r\ninserted\r\nrepeat\nkeep\r\nlast\r\n";
-    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
-    assert!(
-        run(
-            &patch,
-            args("*** Update File: text\n@@\n-repeat\n+wrong\n*** End of File")
-        )
-        .await
-        .is_err()
-    );
-    assert!(
-        run(&patch, args("*** Delete File: text\n+unexpected"))
-            .await
-            .unwrap_err()
-            .contains("patch line 3")
-    );
-    assert_eq!(fs::read_to_string(&file).unwrap(), expected);
 }

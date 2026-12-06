@@ -62,7 +62,7 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
 
 - 配置按用户 `settings.json`、项目 `.jimu/settings.json`、项目 `.jimu/settings.local.json`、各次 `--settings <file|json>`、专用 CLI 参数的顺序合并。`--setting-sources` 只筛选前三个来源。文件中的资源路径相对文件目录，内联配置和 CLI 资源路径相对 CLI 工作目录。`--fast <on|off>` 必须显式指定值，映射到布尔配置 `fast`。
 - 项目配置与本地配置（含其中的 `command_tools`、`hooks`、`mcp_servers`、`env`）需要项目信任。TUI 同意后保存规范路径，`--trust-project` 仅对本次运行生效。未信任时跳过这些来源并提示。项目共享配置中的整个 `tui` 对象始终忽略并提示。TUI 偏好每次只修改用户文件中的对应字段。
-- 四个模式默认开启 11 个工具，包括 `exec`、`sleep`、`monitor`，默认关闭 `apply_patch`。配置 `tools` 和可重复的 `--tools` 共用规则，普通名称替换集合，`+name` / `-name` 增删，空数组或 `--no-tools` 清空内置集合。`command_tools` 注册一次性外部命令工具（延迟加载），`hooks` 对标 Claude Code 协议支持 `PreToolUse` / `PostToolUse` / `Stop`（`command` / `http`）。
+- 四个模式默认开启 11 个工具，包括 `exec`、`sleep`、`monitor`。配置 `tools` 和可重复的 `--tools` 共用规则，普通名称替换集合，`+name` / `-name` 增删，空数组或 `--no-tools` 清空内置集合。`command_tools` 注册一次性外部命令工具（延迟加载），`hooks` 对标 Claude Code 协议支持 `PreToolUse` / `PostToolUse` / `Stop`（`command` / `http`）。
 - `ResolvedEnv` 依次应用进程环境、各层 `env`、`-e/--env`。`null` 删除变量，子进程始终剥离 `OSC7577_TOKEN`。模型密钥、代理、Shell、TUI `!cmd`、stdio MCP、`command_tools`、`hooks` 与 `tui.status_line` 使用同一份会话配置。代理设置通过库中立的 `jimu_http::ProxyConfig` 和 `ReqwestTransport::with_proxy_config` 传入。
 
 ## 4. Prompt Cache 前缀稳定与核心不变量（铁律）
@@ -87,7 +87,7 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
 5. **进程、安全与取消收尾**：
    - **零孤儿进程与控制终端隔离**：所有子进程（`exec_command`、`monitor`、stdio MCP、`command_tools`、`hooks`、`status_line`、TUI `!cmd`）在 Unix 非 PTY 模式下必须通过 `setsid()`（`EPERM` 时回退 `setpgid(0, 0)`）脱离宿主控制终端 `/dev/tty` 并独立成进程组，防止交互式子 shell 抢占前台进程组触发 `SIGTTIN` 挂起宿主 TUI；超时、取消或会话关闭时对整个负进程组发送 `SIGKILL` 并回收句柄。
    - **取消收尾义务**：`Agent` 非流式与流式运行统一走 `SharedRunDriver`；`abort()` 即使在事件流未被外部轮询时也必须推进底层取消收尾，清理未消费的 `steer` 队列，确保紧接着的下一轮调用绝不误报 `Busy`。
-   - **网络与文件安全**：Swift `URLSession` 必须使用无痕会话（`ephemeral`、`urlCache = nil`）。`web_fetch` 逐跳检查目标，默认限制为公网访问，仅对域名解析结果放行 `198.18.0.0/15` TUN Fake-IP。ACP 的本地访问许可只覆盖同一协议、主机和端口。IPv4 和 IPv6 链路本地地址始终拦截。本地主机名的解析结果可丢弃 IPv6 链路本地地址，再用剩余地址执行审批和访问。`write`/`edit`/`apply_patch` 遇到软链接时写入真实目标文件而非破坏软链接本身。
+   - **网络与文件安全**：Swift `URLSession` 必须使用无痕会话（`ephemeral`、`urlCache = nil`）。`web_fetch` 逐跳检查目标，默认限制为公网访问，仅对域名解析结果放行 `198.18.0.0/15` TUN Fake-IP。ACP 的本地访问许可只覆盖同一协议、主机和端口。IPv4 和 IPv6 链路本地地址始终拦截。本地主机名的解析结果可丢弃 IPv6 链路本地地址，再用剩余地址执行审批和访问。`write`/`edit` 遇到软链接时写入真实目标文件而非破坏软链接本身。
 
 ---
 

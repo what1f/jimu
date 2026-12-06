@@ -30,7 +30,7 @@ Jimu reads user, project, and local settings, then each `--settings <file|json>`
 
 ```bash
 jimu --setting-sources user --settings ./profiles/review.json --tools read,find,grep
-jimu --settings '{"tools":["+apply_patch"]}' -e BUILD_PROFILE=debug
+jimu --settings '{"tools":["+monitor"]}' -e BUILD_PROFILE=debug
 ```
 
 Use `--trust-project` to load project and local settings for this run. The TUI can also remember your choice. See [Customizing Jimu](customization.md) for the settings schema and merge rules.

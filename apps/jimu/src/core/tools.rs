@@ -48,7 +48,7 @@ pub enum ToolPermissionClass {
     Gateway,
     /// Non-mutating built-in tools (`read`, `find`, `grep`, `sleep`, `web_fetch`).
     ReadOnly,
-    /// Workspace file-editing built-in tools (`write`, `edit`, `apply_patch`).
+    /// Workspace file-editing built-in tools (`write`, `edit`).
     Edit,
     /// Shell/process execution, monitors, and external/MCP/command tools.
     Execute,
@@ -59,7 +59,7 @@ pub fn classify_tool_permission(name: &str) -> ToolPermissionClass {
     match name {
         "tool_search" | "call_tool" | "exec" => ToolPermissionClass::Gateway,
         "read" | "find" | "grep" | "sleep" | "web_fetch" => ToolPermissionClass::ReadOnly,
-        "write" | "edit" | "apply_patch" => ToolPermissionClass::Edit,
+        "write" | "edit" => ToolPermissionClass::Edit,
         _ => ToolPermissionClass::Execute,
     }
 }
@@ -78,7 +78,6 @@ pub const ALL_BUILTIN_TOOL_NAMES: &[&str] = &[
     "read",
     "write",
     "edit",
-    "apply_patch",
     "find",
     "grep",
     "exec_command",
@@ -101,7 +100,6 @@ impl Default for ToolSelection {
             enabled: ALL_BUILTIN_TOOL_NAMES
                 .iter()
                 .copied()
-                .filter(|name| *name != "apply_patch")
                 .map(str::to_owned)
                 .collect(),
         }

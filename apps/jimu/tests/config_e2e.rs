@@ -28,7 +28,7 @@ fn layers_filter_merge_resources_and_save_only_the_changed_preference() {
         "hooks":{"Stop":[{"hooks":[{"type":"command","command":"true"}]}]},
         "instructions":{"files":["user.md"]},"skills":{"dirs":["user-skills"]},
         "tui":{"theme":"light","show_header":true,"status_line":{"command":"user"}}});
-    let shared = json!({"model":"project","tools":["+apply_patch"],
+    let shared = json!({"model":"project","tools":["+monitor"],
         "command_tools":{"proj_tool":{"command":"echo proj","description":"proj tool"}},
         "instructions":{"files":["project.md"]},"skills":{"dirs":["project-skills"]},
         "tui":{"theme":"blocked","show_header":false,"status_line":{"command":"blocked"}}});
@@ -70,7 +70,7 @@ fn layers_filter_merge_resources_and_save_only_the_changed_preference() {
                     .iter()
                     .any(|w| w.contains("project settings cannot set tui"))
             );
-            assert!(cfg.tools.is_enabled("apply_patch") && cfg.tools.is_enabled("exec"));
+            assert!(cfg.tools.is_enabled("monitor") && cfg.tools.is_enabled("exec"));
             assert!(cfg.command_tools.contains_key("proj_tool"));
             assert_eq!(cfg.hooks.stop.len(), 1);
             assert!(
@@ -85,7 +85,7 @@ fn layers_filter_merge_resources_and_save_only_the_changed_preference() {
     assert_eq!(cfg.tui.theme.as_deref(), Some("dark"));
     assert!(!cfg.tui.show_header);
     assert_eq!(cfg.tui.status_line.unwrap().command, "local");
-    assert!(cfg.tools.is_enabled("apply_patch") && !cfg.tools.is_enabled("exec"));
+    assert!(cfg.tools.is_enabled("monitor") && !cfg.tools.is_enabled("exec"));
 
     loader
         .settings
@@ -228,7 +228,7 @@ async fn tui_trust_choices_load_project_settings_and_report_resumable_args() {
             cmd.args([
                 "--trust-project",
                 "--tools",
-                "+apply_patch,-apply_patch",
+                "+monitor,-monitor",
                 "--settings",
                 "{\n  \"fast\":true\n}",
                 "--fast=off",
@@ -272,7 +272,7 @@ async fn tui_trust_choices_load_project_settings_and_report_resumable_args() {
         if answer.is_none() {
             assert!(
                 argv.windows(2)
-                    .any(|args| args == ["--tools", "+apply_patch,-apply_patch"])
+                    .any(|args| args == ["--tools", "+monitor,-monitor"])
             );
             assert!(
                 argv.windows(2)

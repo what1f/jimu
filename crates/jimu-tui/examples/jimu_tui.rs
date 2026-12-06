@@ -199,7 +199,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let approval = JimuApprovalMiddleware::new(sink.clone(), |ctx| {
             matches!(
                 ctx.tool_call.name.as_str(),
-                "write" | "edit" | "apply_patch" | "exec_command"
+                "write" | "edit" | "exec_command"
             )
         });
         kit_cfg.middlewares.push(Arc::new(approval));

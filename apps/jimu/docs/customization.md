@@ -76,13 +76,13 @@ description: Verify formatting, tests, and changelog before tagging a release
 
 ## 3. Built-In Tools
 
-TUI, ACP, RPC, and one-shot mode enable the same 11 tools by default: `read`, `write`, `edit`, `find`, `grep`, `exec_command`, `write_stdin`, `monitor`, `sleep`, `web_fetch`, and `exec` (scripted tool calls). Enable `apply_patch` explicitly.
+TUI, ACP, RPC, and one-shot mode enable the same 11 tools by default: `read`, `write`, `edit`, `find`, `grep`, `exec_command`, `write_stdin`, `monitor`, `sleep`, `web_fetch`, and `exec` (scripted tool calls).
 
 A list with plain names replaces the previous selection with those names. Jimu then applies `+name` and `-name` in order. A list containing only edits changes the current selection. Settings layers apply first, followed by each `--tools` flag in order.
 
 ```bash
 jimu --tools read,find,grep
-jimu --settings '{"tools":["+apply_patch"]}' --tools=-exec
+jimu --settings '{"tools":["+monitor"]}' --tools=-exec
 jimu --no-tools
 ```
 

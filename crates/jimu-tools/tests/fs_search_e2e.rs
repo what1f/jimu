@@ -3,9 +3,8 @@
 use jimu_agent::{AgentTool, AgentToolResult};
 use jimu_ai::{CancelToken, ContentPart};
 use jimu_tools::{
-    ApplyPatchTool, BuiltinToolKind, BuiltinToolSet, DescriptionOverride, EditTool, FindTool,
-    GrepTool, ToolDefinitionOverride, WorkspaceTools, WorkspaceToolsConfig, WriteTool,
-    wrap_tool_with_override,
+    BuiltinToolKind, DescriptionOverride, EditTool, FindTool, GrepTool, ToolDefinitionOverride,
+    WorkspaceTools, WorkspaceToolsConfig, WriteTool, wrap_tool_with_override,
 };
 use serde_json::{Value, json};
 use std::{fs, sync::Arc};
@@ -25,7 +24,7 @@ fn text(result: &AgentToolResult) -> &str {
 }
 
 #[tokio::test]
-async fn patch_preflights_all_files_then_applies_ordered_chunks_and_moves() {
+async fn edit_follows_symlink_targets_and_preserves_target_permissions() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     fs::write(
@@ -33,16 +32,6 @@ async fn patch_preflights_all_files_then_applies_ordered_chunks_and_moves() {
         "Title\r\n  “Hello”—world \r\nkeep \r\nlast\r\n",
     )
     .unwrap();
-    fs::write(root.join("old.txt"), "old").unwrap();
-    fs::write(root.join("obsolete.txt"), [0, 1, 2]).unwrap();
-
-    let config = WorkspaceToolsConfig::new(root);
-    assert!(!config.enabled_tools.contains(BuiltinToolKind::ApplyPatch));
-    assert!(BuiltinToolSet::all().contains(BuiltinToolKind::ApplyPatch));
-    let patch = ApplyPatchTool::new(Arc::new(config));
-    let bad = "*** Begin Patch\n*** Add File: invalid/new.txt\n+new\n*** Update File: story.txt\n@@\n-absent\n+changed\n*** End Patch";
-    assert!(run(&patch, json!({"patch": bad})).await.is_err());
-    assert!(!root.join("invalid").exists());
 
     #[cfg(unix)]
     let story_path = {
@@ -54,34 +43,20 @@ async fn patch_preflights_all_files_then_applies_ordered_chunks_and_moves() {
     #[cfg(not(unix))]
     let story_path = "story.txt";
 
-    let valid = format!(
-        "*** Begin Patch\n*** Add File: new/added.txt\n+new\n*** Update File: {story_path}\n@@ Title\n-\"Hello\"-world\n+updated\n keep\n@@\n-last\n+done\n*** End of File\n*** Update File: old.txt\n*** Move to: new/moved.txt\n@@\n-old\n+moved\n*** Delete File: obsolete.txt\n*** End Patch"
-    );
-    let result = run(&patch, json!({"patch": valid})).await.unwrap();
-    assert!(text(&result).contains("Moved old.txt to new/moved.txt"));
-    assert_eq!(
-        result.details["added"],
-        json!(["new/added.txt", "new/moved.txt"])
-    );
-    assert_eq!(result.details["modified"], json!([story_path]));
-    assert_eq!(
-        result.details["deleted"],
-        json!(["old.txt", "obsolete.txt"])
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("new/added.txt")).unwrap(),
-        "new\n"
-    );
-    assert_eq!(
-        fs::read_to_string(root.join("new/moved.txt")).unwrap(),
-        "moved\n"
-    );
+    let edit = EditTool::new(Arc::new(WorkspaceToolsConfig::new(root)));
+    run(
+        &edit,
+        json!({"path": story_path, "edits": [
+            {"oldText": "\"Hello\"-world", "newText": "updated"},
+            {"oldText": "last", "newText": "done"}
+        ]}),
+    )
+    .await
+    .unwrap();
     assert_eq!(
         fs::read_to_string(root.join("story.txt")).unwrap(),
         "Title\r\nupdated\r\nkeep \r\ndone\r\n"
     );
-    assert!(!root.join("old.txt").exists());
-    assert!(!root.join("obsolete.txt").exists());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -317,35 +292,23 @@ async fn host_schema_overrides_hide_and_pin_arguments() {
 }
 
 #[tokio::test]
-async fn patch_trailing_newline_grep_fifo_unreadable_and_bash_bounds_work() {
+async fn edit_trailing_newline_grep_fifo_unreadable_and_bash_bounds_work() {
     let dir = TempDir::new().unwrap();
     let root = dir.path();
     let config = Arc::new(WorkspaceToolsConfig::new(root));
 
-    // 1. apply_patch preserves missing trailing newline on untouched final line,
-    // and inserts newline before newly appended trailing lines.
+    // 1. edit preserves the missing trailing newline on untouched final lines.
     fs::write(root.join("no_nl.txt"), "alpha\nbeta").unwrap();
-    let patch_tool = ApplyPatchTool::new(config.clone());
+    let edit = EditTool::new(config.clone());
     run(
-        &patch_tool,
-        json!({"patch": "*** Begin Patch\n*** Update File: no_nl.txt\n@@\n-alpha\n+ALPHA\n*** End Patch"}),
+        &edit,
+        json!({"path": "no_nl.txt", "edits": [{"oldText": "alpha", "newText": "ALPHA"}]}),
     )
     .await
     .unwrap();
     assert_eq!(
         fs::read_to_string(root.join("no_nl.txt")).unwrap(),
         "ALPHA\nbeta"
-    );
-
-    run(
-        &patch_tool,
-        json!({"patch": "*** Begin Patch\n*** Update File: no_nl.txt\n@@\n beta\n+gamma\n*** End Patch"}),
-    )
-    .await
-    .unwrap();
-    assert_eq!(
-        fs::read_to_string(root.join("no_nl.txt")).unwrap(),
-        "ALPHA\nbeta\ngamma\n"
     );
 
     // 2. grep skips FIFOs without hanging and skips unreadable child files.

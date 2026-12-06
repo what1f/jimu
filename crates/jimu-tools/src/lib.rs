@@ -5,8 +5,6 @@
 //! to wake an ongoing wait when a background event arrives.
 
 #[cfg(feature = "patch")]
-mod apply_patch;
-#[cfg(feature = "patch")]
 mod edit;
 #[cfg(feature = "sleep")]
 mod events;
@@ -34,8 +32,6 @@ mod write;
 #[cfg(feature = "web-fetch")]
 pub mod web;
 
-#[cfg(feature = "patch")]
-pub use apply_patch::ApplyPatchTool;
 #[cfg(feature = "patch")]
 pub use edit::EditTool;
 #[cfg(feature = "sleep")]
@@ -103,26 +99,24 @@ pub enum BuiltinToolKind {
     ExecCommand,
     Find,
     Grep,
-    ApplyPatch,
 }
 
 impl BuiltinToolKind {
     /// Fixed canonical ordering so tool lists and prompt-cache prefixes never drift.
-    pub const ALL: [BuiltinToolKind; 7] = [
+    pub const ALL: [BuiltinToolKind; 6] = [
         BuiltinToolKind::Read,
         BuiltinToolKind::Write,
         BuiltinToolKind::Edit,
         BuiltinToolKind::ExecCommand,
         BuiltinToolKind::Find,
         BuiltinToolKind::Grep,
-        BuiltinToolKind::ApplyPatch,
     ];
 
     /// Whether this build includes the tool.
     pub const fn is_available(self) -> bool {
         match self {
             Self::Read | Self::Write => cfg!(feature = "fs"),
-            Self::Edit | Self::ApplyPatch => cfg!(feature = "patch"),
+            Self::Edit => cfg!(feature = "patch"),
             Self::Find | Self::Grep => cfg!(feature = "search"),
             Self::ExecCommand => cfg!(all(feature = "shell", not(target_os = "ios"))),
         }
@@ -136,7 +130,6 @@ impl BuiltinToolKind {
             Self::ExecCommand => "exec_command",
             Self::Find => "find",
             Self::Grep => "grep",
-            Self::ApplyPatch => "apply_patch",
         }
     }
 }
@@ -156,7 +149,6 @@ impl BuiltinToolSet {
             BuiltinToolKind::ExecCommand => 1 << 3,
             BuiltinToolKind::Find => 1 << 4,
             BuiltinToolKind::Grep => 1 << 5,
-            BuiltinToolKind::ApplyPatch => 1 << 6,
         }
     }
 
@@ -164,11 +156,7 @@ impl BuiltinToolSet {
         Self { mask: 0 }
     }
 
-    pub const fn all() -> Self {
-        Self::coding().with(BuiltinToolKind::ApplyPatch)
-    }
-
-    /// Default workspace tool selection. Hosts can opt in to `apply_patch`.
+    /// Default workspace tool selection covering every built-in kind.
     pub const fn coding() -> Self {
         Self::read_only()
             .with(BuiltinToolKind::Write)
@@ -425,8 +413,6 @@ impl WorkspaceTools {
             BuiltinToolKind::Write => Some(Arc::new(WriteTool::new(cfg))),
             #[cfg(feature = "patch")]
             BuiltinToolKind::Edit => Some(Arc::new(EditTool::new(cfg))),
-            #[cfg(feature = "patch")]
-            BuiltinToolKind::ApplyPatch => Some(Arc::new(ApplyPatchTool::new(cfg))),
             #[cfg(all(feature = "shell", not(target_os = "ios")))]
             BuiltinToolKind::ExecCommand => Some(Arc::new(ExecCommandTool::one_shot(cfg))),
             #[cfg(feature = "search")]

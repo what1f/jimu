@@ -97,7 +97,7 @@ CLI 的 `model-network.log` 不适用于 Swift SDK；Swift 使用宿主的 `URLS
 ### 3.1 按需挂载内置工作区工具（自动死代码裁剪）
 内置工具底层全部由 Rust `jimu-tools` 单一实现驱动，每个工具对应独立的构造入口：
 - **打包自动瘦身**：Xcode Release 编译默认开启 `-dead_strip`，你的代码里没引用的重型工具（如内嵌 `ripgrep` 的 `grep` 或内嵌 Defuddle HTML 解析器的 `webFetch`）会在最终打 `.app` 包时被链接器整块剔除。
-- **平台边界**：`read`、`write`、`edit`、`applyPatch`、`find`、`grep`、`sleep`、`webFetch` 在 **macOS 与 iOS 全可用**；涉及子进程的 `execCommandOneShot` / `execCommand` / `writeStdin` / `monitor` 仅在 **macOS** 可用（iOS 编译期自动隔离）。
+- **平台边界**：`read`、`write`、`edit`、`find`、`grep`、`sleep`、`webFetch` 在 **macOS 与 iOS 全可用**；涉及子进程的 `execCommandOneShot` / `execCommand` / `writeStdin` / `monitor` 仅在 **macOS** 可用（iOS 编译期自动隔离）。
 - **定制描述与 Schema**：每个内置工具均支持传入覆盖配置（改工具名、替换/追加描述文案、隐藏特定可选参数并固定默认值）。
 - **网页访问**：`webFetch` 默认访问公网地址，支持符合公网域名规则的名称解析到 `198.18.0.0/15` TUN Fake-IP。工具逐跳检查重定向并拦截本地和链路本地地址。`URLSession` 使用系统解析与代理配置。
 
@@ -121,7 +121,7 @@ let clipboardTool = JimuTool(
 ### 3.3 权限审批弹窗与输出脱敏
 通过 `JimuToolApproval`（或执行前后拦截回调）集中处理高危操作确认与密钥脱敏，无需自己重包工具逻辑：
 - 只读工具（`read` / `find` / `grep`）可直接放行；
-- 写入与终端工具（`write` / `edit` / `applyPatch` / `execCommand`）在执行前挂起等待用户在 UI 审批卡片点击允许或拒绝；用户取消回复时审批等待会自动响应 Swift Concurrency `CancellationError` 立即退出。
+- 写入与终端工具（`write` / `edit` / `execCommand`）在执行前挂起等待用户在 UI 审批卡片点击允许或拒绝；用户取消回复时审批等待会自动响应 Swift Concurrency `CancellationError` 立即退出。
 
 ---
 

@@ -43,7 +43,7 @@ Responses / Codex Responses 的请求阶段可在 `$JIMU_HOME/model-network.log`
 
 在编辑器的 `args` 中传入 `--settings <file|json>`、`--setting-sources user,project,local`、`-e KEY=VALUE`（或 `--env`），也可传 `--fast on` 或 `--fast off` 设置启动配置。ACP 按会话工作区解析项目和本地设置，优先级为用户、项目、本地、显式设置、CLI 参数。未信任的项目设置和 JS 扩展会跳过并向 stderr 提示。可在 TUI 中信任目录，或传 `--trust-project` 供本次进程使用。共享项目文件中的 `tui` 字段始终忽略。
 
-ACP 与 TUI、RPC、`-p` 默认开启同样的 11 个工具，包括 `exec`、`sleep`、`monitor`。可传 `--tools +apply_patch` 开启补丁工具，或传 `--tools=-exec` 移除脚本编排。完整字段见 [配置手册](../apps/jimu/docs/customization.md)。
+ACP 与 TUI、RPC、`-p` 默认开启同样的 11 个工具，包括 `exec`、`sleep`、`monitor`。可传 `--tools=-exec` 移除脚本编排。完整字段见 [配置手册](../apps/jimu/docs/customization.md)。
 
 ## 2. 主流编辑器与客户端配置
 
@@ -108,7 +108,7 @@ require("codecompanion").setup({
 
 | 能力域 | 具体支持表现 |
 | :--- | :--- |
-| **编辑器未保存缓冲区与内联 Diff** | 当客户端声明 `fs.readTextFile` / `fs.writeTextFile` 时，`read` 直接读取编辑器当前未保存内容（若编辑器因工作区限制拒读已发现的外部或软链 Skill 目录文件，则自动安全回退至本地读取），`write` / `edit` / `apply_patch` 在审批前与完成后均输出标准 `Diff` 与行号定位 `ToolCallLocation`，在 IDE 内直接渲染双栏或行内对比 |
+| **编辑器未保存缓冲区与内联 Diff** | 当客户端声明 `fs.readTextFile` / `fs.writeTextFile` 时，`read` 直接读取编辑器当前未保存内容（若编辑器因工作区限制拒读已发现的外部或软链 Skill 目录文件，则自动安全回退至本地读取），`write` / `edit` 在审批前与完成后均输出标准 `Diff` 与行号定位 `ToolCallLocation`，在 IDE 内直接渲染双栏或行内对比 |
 | **IDE 内嵌实时终端** | 当客户端声明 `terminal` 能力时，终端命令自动通过 `terminal/create` 在编辑器面板内嵌实时输出流，并在取消或超时时自动 `terminal/kill` + `terminal/release`；无此能力的客户端自动无缝回退至 Jimu 本地终端引擎 |
 | **四档权限模式与交互审批** | 与 TUI/RPC 共用统一内置工具权限分类（`read`/`find`/`grep`/`sleep`/公网 `web_fetch` 归为只读），内置 `default`、`acceptEdits`、`plan` 与 `bypassPermissions` 四档模式，并接入 `HookRuntime` 使 `PreToolUse` 的 `allow`/`ask` 权限覆写生效 |
 | **网页访问** | 公网地址直接访问，含解析到 TUN Fake-IP 的公网域名。本地地址通过 `session/request_permission` 审批，记住的许可按协议、主机和端口生效。`bypassPermissions` 直接许可本地来源。公网链接重定向到本地地址、跳转到其他本地来源、以及任何链路本地地址都会被拦截。本地主机名可使用剔除 IPv6 链路本地地址后剩余的地址 |

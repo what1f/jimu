@@ -1,5 +1,5 @@
 use crate::WorkspaceToolsConfig;
-use crate::seek_sequence::{Search, seek_sequence, split_bom};
+use crate::seek_sequence::{seek_sequence, split_bom};
 use crate::util::{
     atomic_write_file_resolved, check_cancelled, display_path, path_lock, read_editable_text,
     resolve_path, resolve_write_target, truncate_output, uses_crlf,
@@ -71,7 +71,7 @@ fn replacement_range(text: &str, old: &str) -> Result<Range<usize>, String> {
 
     let lines: Vec<_> = text.lines().collect();
     let pattern: Vec<_> = old.lines().collect();
-    let index = seek_sequence(&lines, &pattern, Search::Unique)
+    let index = seek_sequence(&lines, &pattern)
         .map_err(|()| "oldText matches multiple locations. Include more surrounding text.")?
         .ok_or("oldText not found")?;
     let first = lines[index].as_ptr() as usize - text.as_ptr() as usize;

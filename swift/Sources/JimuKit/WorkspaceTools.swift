@@ -33,7 +33,7 @@ private final class ShellSnapshotStore: @unchecked Sendable {
 /// Reusable workspace tools with optional approval for calls that change state.
 public struct JimuWorkspaceTools: Sendable {
     public enum ToolKind: Sendable, Hashable {
-        case readFile, writeFile, editFile, applyPatch, findFiles, grep
+        case readFile, writeFile, editFile, findFiles, grep
         case shell, execCommand, writeStdin, monitor, sleep, webFetch
     }
 
@@ -133,7 +133,6 @@ public struct JimuWorkspaceTools: Sendable {
         case .readFile: (try JimuBuiltinTools.read(environment), .readOnly)
         case .writeFile: (try JimuBuiltinTools.write(environment), .write)
         case .editFile: (try JimuBuiltinTools.edit(environment), .write)
-        case .applyPatch: (try JimuBuiltinTools.applyPatch(environment), .write)
         case .findFiles: (try JimuBuiltinTools.find(environment), .readOnly)
         case .grep: (try JimuBuiltinTools.grep(environment), .readOnly)
         case .sleep: (try JimuBuiltinTools.sleep(environment), .readOnly)

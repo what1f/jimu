@@ -835,7 +835,7 @@ impl AgentTool for IdeTool {
                         }
                     }
                 }
-                "write" | "edit" | "apply_patch" => {
+                "write" | "edit" => {
                     let changes = self
                         .bridge
                         .calls
@@ -1020,7 +1020,6 @@ pub(crate) fn presentation(name: &str) -> (acp::ToolKind, &str) {
         "find" | "grep" => (Search, "Search workspace"),
         "write" => (Edit, "Write file"),
         "edit" => (Edit, "Edit file"),
-        "apply_patch" => (Edit, "Apply patch"),
         "exec_command" => (Execute, "Run command"),
         "write_stdin" => (Execute, "Send terminal input"),
         "monitor" => (Execute, "Monitor command"),

@@ -44,7 +44,7 @@ jimu - 交互式终端助手、单次执行、JSONL RPC 和 ACP v1 服务
   -e, --env <名称=值>        设置会话环境变量，可重复
   --trust-project            本次运行加载项目设置
   --tools <列表>             普通名称替换工具集，+名称 添加，-名称 移除。逗号分隔，可重复。
-                             默认开启 11 个工具，apply_patch 默认关闭。
+                             默认开启 11 个工具。
   --no-tools                 关闭所有内置工具
   --compact-tokens <数量>    自动压缩时预留的输出 token 数
   --permission-mode <模式>   default、acceptEdits 或 bypassPermissions

@@ -63,7 +63,7 @@ pub trait ToolRenderer: Send + Sync {
 
 /// Registry mapping tool names to custom [`ToolRenderer`] overrides.
 ///
-/// Built-in rich blocks (read, write, edit, apply_patch, exec_command, grep, find, web_fetch,
+/// Built-in rich blocks (read, write, edit, exec_command, grep, find, web_fetch,
 /// monitor, generic fallback) are used whenever no custom override matches.
 #[derive(Default, Clone)]
 pub struct ToolRendererRegistry {

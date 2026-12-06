@@ -5,15 +5,14 @@ use futures_channel::oneshot;
 use futures_util::FutureExt;
 use jimu_agent::{AgentTool, AgentToolResult, ToolProgressCallback};
 use jimu_ai::{BoxFuture, CancelToken, HttpTransport};
-use jimu_tools::{
-    ApplyPatchTool, EditTool, FindTool, GrepTool, ReadTool, SleepTool, ToolDefinitionOverride,
-    WakeGate, WebFetchConfig, WebFetchTool, WorkspaceToolsConfig, WriteTool,
-    wrap_tool_with_override,
-};
 #[cfg(not(target_os = "ios"))]
 use jimu_tools::{
     BackgroundEventCallback, ExecCommandTool, MonitorManager, MonitorTool, ProcessSessionManager,
     WriteStdinTool,
+};
+use jimu_tools::{
+    EditTool, FindTool, GrepTool, ReadTool, SleepTool, ToolDefinitionOverride, WakeGate,
+    WebFetchConfig, WebFetchTool, WorkspaceToolsConfig, WriteTool, wrap_tool_with_override,
 };
 use serde::Deserialize;
 use serde_json::Value;
@@ -447,9 +446,6 @@ builtin_factory!(jimu_builtin_tool_write, true, |env| Ok(WriteTool::new(
 builtin_factory!(jimu_builtin_tool_edit, true, |env| Ok(EditTool::new(
     env.config.clone()
 )));
-builtin_factory!(jimu_builtin_tool_apply_patch, true, |env| Ok(
-    ApplyPatchTool::new(env.config.clone())
-));
 builtin_factory!(jimu_builtin_tool_find, true, |env| Ok(FindTool::new(
     env.config.clone()
 )));

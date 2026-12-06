@@ -698,24 +698,6 @@ fn tool_data_with_delegation(
                 .unwrap_or_default();
             ToolCallBlock::Skill(OtherToolCallBlock::new("Skill", summary))
         }
-        ToolCategory::ApplyPatch => {
-            let (mut hunks, _) = output
-                .as_ref()
-                .map(|o| extract_edit_hunks(&o.details))
-                .unwrap_or_default();
-            let patch = field("patch");
-            let path = patch
-                .lines()
-                .find_map(|line| {
-                    line.strip_prefix("*** Update File: ")
-                        .or_else(|| line.strip_prefix("*** Add File: "))
-                })
-                .unwrap_or(path);
-            if hunks.is_empty() {
-                hunks = patch_hunks(patch);
-            }
-            ToolCallBlock::Edit(EditToolCallBlock::new(path, hunks))
-        }
         ToolCategory::Other if delegated => {
             let mut use_tool = UseToolCallBlock::new(&name);
             use_tool.input_args = json_arg_pairs(&args);
@@ -735,48 +717,4 @@ fn tool_data_with_delegation(
         block,
         output,
     }
-}
-
-fn patch_hunks(patch: &str) -> Vec<DiffHunk> {
-    use crate::engine::diff::DiffLine;
-    use similar::ChangeTag;
-
-    let (mut old, mut new) = (1, 1);
-    let mut hunks = Vec::new();
-    let mut hunk = Vec::new();
-    for line in patch.lines() {
-        if line.starts_with("*** ") || line.starts_with("@@") {
-            if !hunk.is_empty() {
-                hunks.push(std::mem::take(&mut hunk));
-            }
-            if line.starts_with("*** ") {
-                (old, new) = (1, 1);
-            } else if let Some((a, b)) = line.strip_prefix("@@ -").and_then(|s| s.split_once(" +"))
-            {
-                let number = |s: &str| s.split([',', ' ']).next()?.parse::<usize>().ok();
-                if let (Some(a), Some(b)) = (number(a), number(b)) {
-                    (old, new) = (a, b);
-                }
-            }
-            continue;
-        }
-        let (tag, text) = match line.as_bytes().first() {
-            Some(b'+') => (ChangeTag::Insert, &line[1..]),
-            Some(b'-') => (ChangeTag::Delete, &line[1..]),
-            Some(b' ') => (ChangeTag::Equal, &line[1..]),
-            _ => continue,
-        };
-        hunk.push(DiffLine {
-            text: text.to_owned(),
-            lo: old,
-            ln: new,
-            tag,
-        });
-        old += usize::from(tag != ChangeTag::Insert);
-        new += usize::from(tag != ChangeTag::Delete);
-    }
-    if !hunk.is_empty() {
-        hunks.push(hunk);
-    }
-    hunks
 }

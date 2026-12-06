@@ -389,7 +389,7 @@ async fn rpc_full_lifecycle_over_stdio_pipes() {
         assert!(tools.contains(&name), "missing default tool {name}");
     }
     assert!(
-        !tools.contains(&"apply_patch") && !tools.contains(&"bash"),
+        !tools.contains(&"bash"),
         "legacy duplicate bash tool must not be registered"
     );
     assert_eq!(state_resp["data"]["hook_count"], 1);
@@ -1883,10 +1883,10 @@ async fn rpc_gates_project_settings_tools_and_hooks_before_applying_cli_tool_sel
     for (flags, trusted, project_loaded, expected) in [
         (vec![], false, false, None),
         (
-            vec!["--trust-project", "--tools", "+apply_patch,-edit"],
+            vec!["--trust-project", "--tools", "+write,-edit"],
             true,
             true,
-            Some(vec!["read", "apply_patch", "tool_search", "call_tool"]),
+            Some(vec!["read", "write", "tool_search", "call_tool"]),
         ),
         (
             vec!["--trust-project", "--setting-sources", "user"],

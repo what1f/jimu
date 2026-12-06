@@ -792,7 +792,6 @@ pub struct EditToolCallBlock {
     pub prefix: &'static str,
     pub display_name: Option<String>,
     /// One-liner summary can't be trusted: the call touched multiple files, or the path fell back to the tool title.
-    /// (apply_patch emits one Diff per file; only the first becomes hunks.)
     /// Suppresses the diffstat suffix; `ScrollbackState`'s materialize policy keeps such blocks expanded.
     pub summary_untrusted: bool,
     /// Cached `(insertions, deletions)` count, computed eagerly from hunks.
@@ -801,7 +800,7 @@ pub struct EditToolCallBlock {
     pub highlight: EditHighlightPhase,
     /// Whether this ordinary edit targets a memory v2 scope.
     pub is_memory_activity: bool,
-    /// Actual tool name (e.g. `apply_patch`, `write`, `edit`) preserved for `ToolRowView`.
+    /// Actual tool name (e.g. `write`, `edit`) preserved for `ToolRowView`.
     pub tool_name: Option<String>,
 }
 
