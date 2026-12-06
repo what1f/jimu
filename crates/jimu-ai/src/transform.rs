@@ -3,6 +3,7 @@
 use crate::{
     ApiKind, AssistantBlock, AssistantMessage, ContentPart, ImageContent, Message, Model,
     ResolvedTranscript, StopReason, TextContent, ToolCall, ToolDefinition, ToolResultMessage,
+    UserMessage,
 };
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
@@ -14,6 +15,11 @@ const MIN_OUTPUT_WITH_RATIO_MARGIN: u64 = 32_768;
 
 /// Fixed token estimate per image content part (excludes raw base64 bytes).
 pub const IMAGE_INPUT_TOKEN_ESTIMATE: u64 = 1_200;
+
+/// Context notice projected when a model turn is interrupted by the user.
+pub const USER_INTERRUPTED_NOTICE: &str = "[Request interrupted by user]";
+/// Context notice appended when tool execution is interrupted by the user.
+pub const USER_INTERRUPTED_TOOL_NOTICE: &str = "[Request interrupted by user for tool use]";
 
 /// Deterministic hash of an endpoint `base_url` (trailing slashes normalized).
 pub fn endpoint_hash(base_url: &str) -> String {
@@ -390,7 +396,8 @@ pub fn normalize_tool_call_id_openai_responses(id: &str, _same_provider_api: boo
 ///   only for the exact same `(provider, api, id, endpoint == endpoint_hash(base_url))`; drops
 ///   foreign thinking/provider blocks and strips foreign signatures/annotations
 /// - Normalizes foreign `tool_call_id`s and remaps matching `ToolResultMessage.tool_call_id`s
-/// - Drops errored/aborted assistant turns and synthesizes error results for orphaned tool calls
+/// - Drops errored assistant turns, projects aborted turns into partial plain text (if any) plus
+///   `USER_INTERRUPTED_NOTICE`, and synthesizes error results for orphaned tool calls
 pub fn transform_messages<F>(
     messages: &[Message],
     model: &Model,
@@ -528,17 +535,34 @@ where
 
     for msg in first_pass {
         match msg {
-            Message::Assistant(assistant) => {
+            Message::Assistant(mut assistant) => {
                 close_pending(
                     &mut pending_tool_calls,
                     &mut seen_result_ids,
                     &mut held_system,
                     &mut result,
                 );
-                if matches!(
-                    assistant.stop_reason,
-                    StopReason::Error | StopReason::Aborted
-                ) {
+                if assistant.stop_reason == StopReason::Error {
+                    continue;
+                }
+                if assistant.stop_reason == StopReason::Aborted {
+                    let aborted_ts = assistant.timestamp;
+                    let plain_text: Vec<AssistantBlock> = std::mem::take(&mut assistant.content)
+                        .into_iter()
+                        .filter_map(|block| match block {
+                            AssistantBlock::Text(text) if !text.text.trim().is_empty() => {
+                                Some(AssistantBlock::Text(TextContent::plain(text.text)))
+                            }
+                            _ => None,
+                        })
+                        .collect();
+                    if !plain_text.is_empty() {
+                        assistant.content = plain_text;
+                        result.push(Message::Assistant(assistant));
+                    }
+                    result.push(Message::User(
+                        UserMessage::text(USER_INTERRUPTED_NOTICE, aborted_ts).with_meta(true),
+                    ));
                     continue;
                 }
                 let calls: Vec<ToolCall> = assistant

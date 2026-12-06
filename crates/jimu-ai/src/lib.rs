@@ -13,12 +13,13 @@ pub use sse::{SseEvent, SseParser, SseStream};
 pub use transcript::{ResolvedTranscript, render_system_message_text};
 pub use transform::{
     ERROR_TOOL_IMAGE_PLACEHOLDER, IMAGE_INPUT_TOKEN_ESTIMATE, NON_VISION_TOOL_IMAGE_PLACEHOLDER,
-    NON_VISION_USER_IMAGE_PLACEHOLDER, SplitErrorToolResult, clamp_max_tokens_to_context,
-    endpoint_hash, estimate_content_parts_tokens, estimate_message_tokens,
-    estimate_resolved_input_tokens, estimate_server_tools_tokens, estimate_tools_tokens,
-    is_context_overflow_error, normalize_tool_call_id_anthropic,
-    normalize_tool_call_id_openai_completions, normalize_tool_call_id_openai_responses, short_hash,
-    split_error_tool_result_images, transform_messages,
+    NON_VISION_USER_IMAGE_PLACEHOLDER, SplitErrorToolResult, USER_INTERRUPTED_NOTICE,
+    USER_INTERRUPTED_TOOL_NOTICE, clamp_max_tokens_to_context, endpoint_hash,
+    estimate_content_parts_tokens, estimate_message_tokens, estimate_resolved_input_tokens,
+    estimate_server_tools_tokens, estimate_tools_tokens, is_context_overflow_error,
+    normalize_tool_call_id_anthropic, normalize_tool_call_id_openai_completions,
+    normalize_tool_call_id_openai_responses, short_hash, split_error_tool_result_images,
+    transform_messages,
 };
 pub use usage::{calculate_cost, clamp_prompt_cache_key, parse_tool_call_arguments};
 

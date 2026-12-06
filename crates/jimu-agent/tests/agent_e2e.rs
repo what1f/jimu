@@ -1709,3 +1709,160 @@ fn non_streaming_abort_and_pause_before_queued_input_admission() {
         assert!(!agent.has_queued_messages());
     });
 }
+
+#[test]
+fn user_interrupt_is_visible_to_model_after_stream_and_tool_aborts() {
+    block_on(async {
+        let model = test_model("interrupt-model");
+        // 1. Streaming abort: partial plain text is preserved (thinking stripped) and followed by
+        //    USER_INTERRUPTED_NOTICE when transformed for the next turn.
+        let aborted_stream = Message::Assistant(AssistantMessage {
+            content: vec![
+                AssistantBlock::Thinking(jimu_ai::ThinkingContent {
+                    thinking: "unsigned partial thought".into(),
+                    thinking_signature: None,
+                    redacted: false,
+                }),
+                AssistantBlock::Text(TextContent::plain("partial answer before stop")),
+            ],
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            endpoint: Some(jimu_ai::endpoint_hash(&model.base_url)),
+            response_id: None,
+            thinking_level: None,
+            usage: Usage::default(),
+            stop_reason: StopReason::Aborted,
+            error_message: Some("aborted".into()),
+            diagnostics: Vec::new(),
+            timestamp: 10,
+            duration_ms: None,
+        });
+        let transformed = jimu_ai::transform_messages(
+            &[
+                Message::User(jimu_ai::UserMessage::text("first prompt", 1)),
+                aborted_stream,
+                Message::User(jimu_ai::UserMessage::text("stop doing that", 20)),
+            ],
+            &model,
+            |id, _, _| id.to_string(),
+        );
+        assert_eq!(transformed.len(), 4);
+        match &transformed[1] {
+            Message::Assistant(a) => {
+                assert_eq!(a.content.len(), 1);
+                assert!(matches!(
+                    &a.content[0],
+                    AssistantBlock::Text(t) if t.text == "partial answer before stop"
+                ));
+            }
+            other => panic!("expected sanitized partial assistant, got {other:?}"),
+        }
+        match &transformed[2] {
+            Message::User(u) => {
+                assert!(u.is_meta);
+                assert!(matches!(
+                    u.content.as_slice(),
+                    [ContentPart::Text(t)] if t.text == jimu_ai::USER_INTERRUPTED_NOTICE
+                ));
+            }
+            other => panic!("expected user interrupt notice, got {other:?}"),
+        }
+
+        // 2. Tool-execution abort: loop records meta USER_INTERRUPTED_TOOL_NOTICE after tool results
+        //    and unexecuted queued calls report user interruption before execution.
+        let seen_next_messages: Arc<std::sync::Mutex<Vec<Message>>> =
+            Arc::new(std::sync::Mutex::new(Vec::new()));
+        let seen_clone = Arc::clone(&seen_next_messages);
+        let provider = ScriptedProvider::new(vec![
+            Box::new(|m, _ctx, _opts| {
+                assistant_stream_from_blocks(
+                    m,
+                    vec![
+                        AssistantBlock::ToolCall(make_tool_call(
+                            "t1",
+                            "slow_tool",
+                            json!({}),
+                            None,
+                        )),
+                        AssistantBlock::ToolCall(make_tool_call(
+                            "t2",
+                            "slow_tool",
+                            json!({}),
+                            None,
+                        )),
+                    ],
+                    StopReason::ToolUse,
+                    Usage::default(),
+                    None,
+                )
+            }),
+            Box::new(move |m, ctx, _opts| {
+                *seen_clone.lock().unwrap() = ctx.messages.clone();
+                assistant_stream_from_blocks(
+                    m,
+                    vec![AssistantBlock::Text(TextContent::plain(
+                        "acknowledged stop",
+                    ))],
+                    StopReason::Stop,
+                    Usage::default(),
+                    None,
+                )
+            }),
+        ]);
+
+        let agent_ref: Arc<std::sync::Mutex<Option<Arc<Agent>>>> =
+            Arc::new(std::sync::Mutex::new(None));
+        let agent_for_tool = Arc::clone(&agent_ref);
+        let slow_tool = Arc::new(
+            ClosureTool::new(
+                ToolDefinition {
+                    name: "slow_tool".into(),
+                    description: "Triggers user abort during execution".into(),
+                    parameters: json!({ "type": "object", "properties": {} }),
+                },
+                move |_id, _args, cancel, _on_update| {
+                    let agent_for_tool = Arc::clone(&agent_for_tool);
+                    Box::pin(async move {
+                        if let Some(a) = agent_for_tool.lock().unwrap().as_ref().cloned() {
+                            a.abort_now();
+                        }
+                        cancel.cancelled().await;
+                        Err("cancelled".into())
+                    })
+                },
+            )
+            .with_execution_mode(ToolExecutionMode::Sequential),
+        );
+
+        let agent = Arc::new(Agent::new(
+            provider,
+            AgentConfig::new(model).with_tools(vec![slow_tool]),
+        ));
+        *agent_ref.lock().unwrap() = Some(Arc::clone(&agent));
+
+        _ = agent
+            .prompt("run tools")
+            .await
+            .expect("aborted run settles");
+        _ = agent
+            .prompt("why did you stop?")
+            .await
+            .expect("follow-up prompt");
+
+        let next_msgs = seen_next_messages.lock().unwrap();
+        assert!(next_msgs.iter().any(|m| matches!(
+            m,
+            Message::ToolResult(tr)
+                if tr.tool_call_id == "t2"
+                    && tr.is_error
+                    && tr.content.iter().any(|p| matches!(p, ContentPart::Text(t) if t.text.contains("Interrupted by user")))
+        )));
+        assert!(next_msgs.iter().any(|m| matches!(
+            m,
+            Message::User(u)
+                if u.is_meta
+                    && u.content.iter().any(|p| matches!(p, ContentPart::Text(t) if t.text == jimu_ai::USER_INTERRUPTED_TOOL_NOTICE))
+        )));
+    });
+}

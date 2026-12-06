@@ -107,7 +107,9 @@ async fn prepare_tool_call(
     cancel: &CancelToken,
 ) -> PreparedToolCall {
     if cancel.is_cancelled() {
-        return PreparedToolCall::Immediate(AgentToolResult::error("Operation aborted"));
+        return PreparedToolCall::Immediate(AgentToolResult::error(
+            "Interrupted by user before execution.",
+        ));
     }
 
     if let Some(arg_err) = &tool_call.arguments_error {
@@ -157,7 +159,9 @@ async fn prepare_tool_call(
         };
         if let Some(before_res) = mw.before_tool_call(ctx, cancel.clone()).await {
             if cancel.is_cancelled() {
-                return PreparedToolCall::Immediate(AgentToolResult::error("Operation aborted"));
+                return PreparedToolCall::Immediate(AgentToolResult::error(
+                    "Interrupted by user before execution.",
+                ));
             }
             if let Some(override_args) = before_res.args_override {
                 validated_args = override_args;
@@ -172,7 +176,9 @@ async fn prepare_tool_call(
             }
         }
         if cancel.is_cancelled() {
-            return PreparedToolCall::Immediate(AgentToolResult::error("Operation aborted"));
+            return PreparedToolCall::Immediate(AgentToolResult::error(
+                "Interrupted by user before execution.",
+            ));
         }
     }
 
@@ -421,7 +427,7 @@ pub async fn run_tool_call(
         PreparedToolCall::Immediate(res) => res,
         PreparedToolCall::Ready { tool, args } => {
             let raw_result = if cancel.is_cancelled() {
-                AgentToolResult::error("Operation aborted")
+                AgentToolResult::error("Interrupted by user before execution.")
             } else {
                 match tool
                     .execute(
@@ -528,7 +534,7 @@ async fn execute_tool_batch_sequential(
                         Arc::clone(&emit),
                     );
                     let raw_result = if cancel.is_cancelled() {
-                        AgentToolResult::error("Operation aborted")
+                        AgentToolResult::error("Interrupted by user before execution.")
                     } else {
                         match tool
                             .execute(tc.id.clone(), args.clone(), cancel.clone(), on_update)
@@ -612,7 +618,7 @@ async fn execute_tool_batch_parallel(
                         emit_clone,
                     );
                     let raw_result = if cancel_clone.is_cancelled() {
-                        AgentToolResult::error("Operation aborted")
+                        AgentToolResult::error("Interrupted by user before execution.")
                     } else {
                         match tool
                             .execute(

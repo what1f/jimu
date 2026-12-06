@@ -655,6 +655,7 @@ pub(crate) async fn agent_loop_with_queues(
             )
             .await;
 
+            let had_tool_results = !tool_results.is_empty();
             emit(AgentEvent::TurnEnd {
                 message: assistant_msg,
                 tool_results,
@@ -664,6 +665,18 @@ pub(crate) async fn agent_loop_with_queues(
 
             // Hard exit if cancelled during tool execution or finish_turn
             if cancel.is_cancelled() {
+                if had_tool_results {
+                    let notice = AgentMessage::Llm(Message::User(
+                        UserMessage::text(jimu_ai::USER_INTERRUPTED_TOOL_NOTICE, now_ms())
+                            .with_meta(true),
+                    ));
+                    current_messages.push(notice.clone());
+                    new_messages.push(notice.clone());
+                    emit(AgentEvent::MessageStart {
+                        message: notice.clone(),
+                    });
+                    emit(AgentEvent::MessageEnd { message: notice });
+                }
                 break 'outer;
             }
 
