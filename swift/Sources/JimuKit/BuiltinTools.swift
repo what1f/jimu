@@ -116,7 +116,7 @@ public final class JimuWorkspaceEnvironment: @unchecked Sendable {
             "max_output_bytes": .integer(Int64(maxOutputBytes)),
         ]
         if let shellOutputLimit {
-            config["default_exec_timeout_ms"] = .integer(120_000)
+            config["default_exec_timeout_ms"] = .integer(300_000)
             config["shell_max_output_bytes"] = .integer(Int64(shellOutputLimit))
         }
         let json = try encodeJSONString(config)

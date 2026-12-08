@@ -116,6 +116,16 @@ pub(crate) struct BackgroundEvents {
     pub callback: Option<BackgroundEventCallback>,
 }
 
+impl ShellStopReason {
+    #[cfg(all(not(target_os = "ios"), any(feature = "shell", feature = "monitor")))]
+    pub(crate) fn wake_reason(&self) -> &'static str {
+        match self {
+            Self::Timeout => "Background command timed out.",
+            Self::Exited => "Background command finished.",
+        }
+    }
+}
+
 #[cfg(all(not(target_os = "ios"), any(feature = "shell", feature = "monitor")))]
 impl BackgroundEvents {
     pub fn emit(&self, event: BackgroundToolEvent) {
@@ -125,15 +135,16 @@ impl BackgroundEvents {
                 Some(hint) => format!("Monitor {name} ended. {hint}"),
                 None => format!("Monitor {name} ended."),
             },
-            BackgroundToolEvent::ShellExited { reason, .. } => match reason {
-                ShellStopReason::Timeout => "Background command timed out.".into(),
-                ShellStopReason::Exited => "Background command finished.".into(),
-            },
+            BackgroundToolEvent::ShellExited { reason, .. } => reason.wake_reason().into(),
         };
         if let Some(callback) = &self.callback {
             // An unwinding host callback must not interrupt process cleanup.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(event)));
         }
+        self.wake_gate.notify(reason);
+    }
+
+    pub fn notify_wake_only(&self, reason: impl Into<String>) {
         self.wake_gate.notify(reason);
     }
 }

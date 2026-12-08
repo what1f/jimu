@@ -80,8 +80,8 @@ pub const DEFAULT_MAX_OUTPUT_LINES: usize = 2_000;
 /// Maximum structured output bytes retained for programmatic callers such as codemode (1 MiB).
 pub const STRUCTURED_OUTPUT_MAX_BYTES: usize = 1024 * 1024;
 
-/// Default timeout (120 seconds) for one-shot `ExecCommandTool::one_shot` executions.
-pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 120_000;
+/// Default timeout (300 seconds) for foreground and one-shot `ExecCommandTool` executions.
+pub const DEFAULT_EXEC_TIMEOUT_MS: u64 = 300_000;
 
 /// Default directories skipped during recursive workspace `find`.
 pub const DEFAULT_IGNORE_DIRS: &[&str] = &[".git", "node_modules", "target"];

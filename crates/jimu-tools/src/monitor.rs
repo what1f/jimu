@@ -276,7 +276,7 @@ impl MonitorManager {
             if cancel.is_cancelled() {
                 return Err("Operation aborted".into());
             }
-            let (child, _, output) = spawn_process(process, false, false)
+            let (child, _, output) = spawn_process(process, false)
                 .map_err(|err| format!("Could not start monitor: {err}"))?;
             let deadline = deadline_after_ms(timeout);
             monitors.entries.insert(

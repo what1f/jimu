@@ -24,13 +24,13 @@ use std::time::Duration;
 use tokio::io::Interest;
 #[cfg(unix)]
 use tokio::io::unix::AsyncFd;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWriteExt};
-use tokio::process::{Child, ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::process::{Child, ChildStderr, ChildStdout, Command};
 use tokio::sync::{Mutex as AsyncMutex, Notify, mpsc, watch};
 use tokio::time::{Instant, sleep_until};
 
 const DEFAULT_MAX_SESSIONS: usize = 16;
-const DEFAULT_EXEC_YIELD_MS: u64 = 30_000;
+const DEFAULT_EXEC_YIELD_MS: u64 = 60_000;
 const DEFAULT_STDIN_YIELD_MS: u64 = 5_000;
 const MAX_TIMEOUT_MS: u64 = 86_400_000;
 const MAX_COMMAND_BYTES: usize = 65_536;
@@ -320,7 +320,7 @@ impl ProcessSessionManager {
             .next_id
             .checked_add(1)
             .ok_or("No command session IDs are available.")?;
-        let (child, input, output) = spawn_process(process, true, args.tty)
+        let (child, input, output) = spawn_process(process, args.tty)
             .map_err(|err| format!("Could not start command: {err}"))?;
         let timeout_ms = if args.background {
             args.timeout_ms
@@ -334,6 +334,8 @@ impl ProcessSessionManager {
             id,
             command: command.clone(),
             cwd,
+            tty: args.tty,
+            notify_on_exit: args.background,
             control: child.control.clone(),
             input: AsyncMutex::new(input),
             changed: Notify::new(),
@@ -342,6 +344,8 @@ impl ProcessSessionManager {
                 has_output: false,
                 backgrounded: args.background,
                 exit: None,
+                exit_consumed: false,
+                active_waiters: 0,
             }),
             max_output_bytes: max_bytes,
             max_output_lines: max_lines,
@@ -407,6 +411,9 @@ impl ProcessSessionManager {
             let exit = if explicit_background {
                 None
             } else {
+                if state.exit.is_some() {
+                    state.exit_consumed = true;
+                }
                 state.exit
             };
             (unread, exit)
@@ -448,6 +455,8 @@ struct Session {
     id: u32,
     command: String,
     cwd: PathBuf,
+    tty: bool,
+    notify_on_exit: bool,
     control: Arc<ProcessControl>,
     input: AsyncMutex<Option<ProcessInput>>,
     changed: Notify,
@@ -461,6 +470,25 @@ struct SessionState {
     has_output: bool,
     backgrounded: bool,
     exit: Option<ProcessExit>,
+    exit_consumed: bool,
+    active_waiters: usize,
+}
+
+struct ActiveWaiterGuard<'a>(&'a Session);
+
+impl<'a> ActiveWaiterGuard<'a> {
+    fn enter(session: &'a Session) -> Self {
+        let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_waiters += 1;
+        Self(session)
+    }
+}
+
+impl Drop for ActiveWaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.active_waiters = state.active_waiters.saturating_sub(1);
+    }
 }
 
 impl Session {
@@ -523,10 +551,17 @@ impl Session {
             None => unread.render(self.max_output_bytes),
         };
         let text = if exit.is_none() {
-            let status_line = format!(
-                "[session_id: {}, status: running]\nRunning in the background; you will be notified when it exits. Use write_stdin(session_id={}) to check output or send input, or write_stdin(session_id={}, kill=true) to stop it if no longer needed.",
-                self.id, self.id, self.id
-            );
+            let status_line = if self.notify_on_exit {
+                format!(
+                    "[session_id: {}, status: running]\nRunning in the background; you will be notified when it exits. Use write_stdin(session_id={}) to check output or send input, or write_stdin(session_id={}, kill=true) to stop it if no longer needed.",
+                    self.id, self.id, self.id
+                )
+            } else {
+                format!(
+                    "[session_id: {}, status: running]\nStill running in the background (no exit notification). Use write_stdin(session_id={}) to poll output, or write_stdin(session_id={}, kill=true) to stop it if no longer needed.",
+                    self.id, self.id, self.id
+                )
+            };
             if output.text.is_empty() {
                 status_line
             } else {
@@ -600,45 +635,60 @@ async fn run_shell(
         });
     };
     let (exit, ()) = tokio::join!(child.wait(deadline, None), read);
-    let (backgrounded, event_output) = if let Some(manager) = manager.upgrade() {
+    let (emit_callback, wake_only_reason, event_output) = if let Some(manager) = manager.upgrade() {
         let mut sessions = manager.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
         state.exit = Some(exit);
+        let stopped = exit.reason == ProcessEnd::Stopped || session.control.stopped.is_cancelled();
         if state.backgrounded && !sessions.closed {
-            let rendered = state.unread.render(session.max_output_bytes).text;
+            let should_deliver = !stopped && !state.exit_consumed && state.active_waiters == 0;
+            let rendered = if should_deliver && session.notify_on_exit {
+                state.unread.render(session.max_output_bytes).text
+            } else {
+                String::new()
+            };
             sessions.finished.push_back((session.id, session.clone()));
             if sessions.finished.len() > manager.max_sessions {
                 sessions.finished.pop_front();
             }
-            (true, rendered)
+            if !should_deliver {
+                (false, None, String::new())
+            } else if session.notify_on_exit {
+                (true, None, rendered)
+            } else {
+                let reason = match exit.reason {
+                    ProcessEnd::Timeout => ShellStopReason::Timeout,
+                    _ => ShellStopReason::Exited,
+                };
+                (false, Some(reason.wake_reason()), String::new())
+            }
         } else {
-            (false, String::new())
+            (false, None, String::new())
         }
     } else {
         session.state.lock().unwrap_or_else(|e| e.into_inner()).exit = Some(exit);
-        (false, String::new())
+        (false, None, String::new())
     };
     session.changed.notify_waiters();
     session.input.lock().await.take();
     drop(output);
 
-    let events = manager.upgrade().map(|manager| manager.events.clone());
-    if backgrounded
-        && exit.reason != ProcessEnd::Stopped
-        && !session.control.stopped.is_cancelled()
-        && let Some(events) = events
-    {
-        let reason = match exit.reason {
-            ProcessEnd::Timeout => ShellStopReason::Timeout,
-            _ => ShellStopReason::Exited,
-        };
-        events.emit(BackgroundToolEvent::ShellExited {
-            session_id: session.id,
-            command,
-            exit_code: exit.code(),
-            reason,
-            output: event_output,
-        });
+    if let Some(events) = manager.upgrade().map(|manager| manager.events.clone()) {
+        if emit_callback {
+            let reason = match exit.reason {
+                ProcessEnd::Timeout => ShellStopReason::Timeout,
+                _ => ShellStopReason::Exited,
+            };
+            events.emit(BackgroundToolEvent::ShellExited {
+                session_id: session.id,
+                command,
+                exit_code: exit.code(),
+                reason,
+                output: event_output,
+            });
+        } else if let Some(reason) = wake_only_reason {
+            events.notify_wake_only(reason);
+        }
     }
 }
 
@@ -666,7 +716,7 @@ impl ExecCommandTool {
     }
 
     /// Construct a stateless one-shot command executor for hosts that do not expose `write_stdin`
-    /// (defaults to `WorkspaceToolsConfig::default_exec_timeout_ms`, 120 seconds).
+    /// (defaults to `WorkspaceToolsConfig::default_exec_timeout_ms`, 300 seconds).
     pub fn one_shot(workspace: Arc<WorkspaceToolsConfig>) -> Self {
         Self::one_shot_with_structured_cap(workspace, crate::STRUCTURED_OUTPUT_MAX_BYTES)
     }
@@ -729,7 +779,7 @@ impl AgentTool for ExecCommandTool {
                         "yield_time_ms",
                         with_description(
                             with_bounds(int_schema(), Some(0.0), None),
-                            "Milliseconds to wait before yielding a still-running command to the background (default 30000). Increase this to wait longer synchronously.",
+                            "Wait ms before yielding to background (default 60000).",
                         ),
                         false,
                     ),
@@ -737,7 +787,7 @@ impl AgentTool for ExecCommandTool {
                         "timeout_ms",
                         with_description(
                             with_bounds(int_schema(), Some(1.0), Some(MAX_TIMEOUT_MS as f64)),
-                            "Hard timeout in milliseconds before the process is killed (default 120000 for foreground; none when background=true).",
+                            "Hard kill timeout in ms (default 300000 foreground; none when background=true).",
                         ),
                         false,
                     ),
@@ -745,7 +795,7 @@ impl AgentTool for ExecCommandTool {
                         "background",
                         with_description(
                             bool_schema(),
-                            "Start immediately in the background and return session_id.",
+                            "Start in background immediately and notify automatically on exit.",
                         ),
                         false,
                     ),
@@ -753,12 +803,15 @@ impl AgentTool for ExecCommandTool {
                 #[cfg(unix)]
                 fields.push((
                     "tty",
-                    with_description(bool_schema(), "Run in an interactive PTY terminal."),
+                    with_description(
+                        bool_schema(),
+                        "Allocate a PTY (required to send stdin via write_stdin).",
+                    ),
                     false,
                 ));
                 ToolDefinition {
                     name: "exec_command".into(),
-                    description: "Run a shell command. If it does not finish within yield_time_ms (default 30000ms) or background=true, it keeps running in the background and returns a session_id; you will be notified automatically when it exits. Use write_stdin to check output, send input, or stop it (kill=true) if no longer needed.".into(),
+                    description: "Run a shell command. Yields to background after yield_time_ms (default 60000ms) with session_id; poll via write_stdin (no exit notification). Set background=true for async exit notification.".into(),
                     parameters: obj_schema(fields),
                 }
             }
@@ -903,8 +956,8 @@ async fn execute_one_shot(
     )
     .await?;
     let shown_cwd = display_path(&workspace.cwd, &cwd);
-    let (mut child, _, mut output) = spawn_process(process, false, false)
-        .map_err(|e| format!("failed to spawn command: {e}"))?;
+    let (mut child, _, mut output) =
+        spawn_process(process, false).map_err(|e| format!("failed to spawn command: {e}"))?;
     let mut buffer = TailSpilloverBuffer::with_structured_cap(
         workspace.max_output_bytes,
         workspace.max_output_lines,
@@ -1115,7 +1168,9 @@ impl AgentTool for WriteStdinTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "write_stdin".into(),
-            description: "Interact with a background command session: send input, read unread output, or stop it with kill=true.".into(),
+            description:
+                "Poll unread output, send stdin (requires tty=true), or stop a session (kill=true)."
+                    .into(),
             parameters: obj_schema([
                 (
                     "session_id",
@@ -1129,7 +1184,7 @@ impl AgentTool for WriteStdinTool {
                     "chars",
                     with_description(
                         str_schema(),
-                        "Input text to send to stdin (include '\\n' for Enter). Omit to only read new output.",
+                        "Text for stdin (requires tty=true; include '\\n'). Omit to poll output.",
                     ),
                     false,
                 ),
@@ -1145,7 +1200,7 @@ impl AgentTool for WriteStdinTool {
                     "kill",
                     with_description(
                         bool_schema(),
-                        "Set true to terminate the command and its process group immediately. Use this whenever a background command is no longer needed so it stops running and does not wake the session later.",
+                        "Terminate the command and its process group immediately (no notification).",
                     ),
                     false,
                 ),
@@ -1174,43 +1229,72 @@ impl AgentTool for WriteStdinTool {
             if args.kill {
                 session.control.stop();
                 session.control.wait_done().await;
-            } else {
-                let deadline =
-                    deadline_after_ms(args.yield_time_ms.unwrap_or(DEFAULT_STDIN_YIELD_MS));
-                if !args.chars.is_empty() {
-                    let write = async {
-                        if let Some(input) = session.input.lock().await.as_mut() {
-                            input.write_all(args.chars.as_bytes()).await
-                        } else {
-                            Ok(())
-                        }
-                    };
-                    tokio::select! {
-                        biased;
-                        _ = cancel.cancelled() => return Err("Operation aborted".into()),
-                        _ = session.control.stopped.cancelled() => {},
-                        _ = session.wait_until(|state| state.exit.is_some()) => {},
-                        result = write => {
-                            if let Err(err) = result
-                                && !is_closed_input_error(&err)
-                            {
-                                return Err(format!("Could not send input: {err}"));
-                            }
-                        }
-                        _ = wait_deadline(deadline) => {},
+                let (unread, exit) = {
+                    let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.exit.is_some() {
+                        state.exit_consumed = true;
                     }
+                    (session.take_output(&mut state), state.exit)
+                };
+                if exit.is_some() {
+                    self.manager
+                        .0
+                        .sessions
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .finished
+                        .retain(|(id, _)| *id != args.session_id);
                 }
+                return Ok(session.render(unread, exit));
+            }
+            if !args.chars.is_empty() && !session.tty {
+                #[cfg(unix)]
+                return Err(
+                    "stdin is closed for this session; rerun exec_command with tty=true to send input."
+                        .into(),
+                );
+                #[cfg(not(unix))]
+                return Err("stdin is closed for this session.".into());
+            }
+            let _waiter = ActiveWaiterGuard::enter(&session);
+            let deadline = deadline_after_ms(args.yield_time_ms.unwrap_or(DEFAULT_STDIN_YIELD_MS));
+            if !args.chars.is_empty() {
+                let write = async {
+                    if let Some(input) = session.input.lock().await.as_mut() {
+                        input.write_all(args.chars.as_bytes()).await
+                    } else {
+                        Ok(())
+                    }
+                };
                 tokio::select! {
                     biased;
                     _ = cancel.cancelled() => return Err("Operation aborted".into()),
-                    _ = session.wait_for_output(!args.chars.is_empty()) => {},
+                    _ = session.control.stopped.cancelled() => {},
+                    _ = session.wait_until(|state| state.exit.is_some()) => {},
+                    result = write => {
+                        if let Err(err) = result
+                            && !is_closed_input_error(&err)
+                        {
+                            return Err(format!("Could not send input: {err}"));
+                        }
+                    }
                     _ = wait_deadline(deadline) => {},
                 }
             }
+            tokio::select! {
+                biased;
+                _ = cancel.cancelled() => return Err("Operation aborted".into()),
+                _ = session.wait_for_output(!args.chars.is_empty()) => {},
+                _ = wait_deadline(deadline) => {},
+            }
             let (unread, exit) = {
                 let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
+                if state.exit.is_some() {
+                    state.exit_consumed = true;
+                }
                 (session.take_output(&mut state), state.exit)
             };
+            drop(_waiter);
             if exit.is_some() {
                 self.manager
                     .0
@@ -1407,47 +1491,48 @@ impl Drop for ProcessChild {
     }
 }
 
-pub(crate) enum ProcessInput {
-    Pipe(ChildStdin),
-    #[cfg(unix)]
-    Terminal(Arc<AsyncFd<File>>),
-}
+#[cfg(unix)]
+pub(crate) struct ProcessInput(Arc<AsyncFd<File>>);
+
+#[cfg(not(unix))]
+pub(crate) struct ProcessInput;
 
 impl ProcessInput {
-    async fn write_all(
-        &mut self,
-        #[cfg_attr(not(unix), allow(unused_mut))] mut data: &[u8],
-    ) -> io::Result<()> {
-        match self {
-            Self::Pipe(pipe) => pipe.write_all(data).await,
-            #[cfg(unix)]
-            Self::Terminal(master) => {
-                while !data.is_empty() {
-                    let written = match master
-                        .async_io(Interest::WRITABLE, |mut fd| {
-                            loop {
-                                match fd.write(data) {
-                                    Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                                        continue;
-                                    }
-                                    other => break other,
-                                }
+    #[cfg(unix)]
+    async fn write_all(&mut self, mut data: &[u8]) -> io::Result<()> {
+        while !data.is_empty() {
+            let written = match self
+                .0
+                .async_io(Interest::WRITABLE, |mut fd| {
+                    loop {
+                        match fd.write(data) {
+                            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
+                                continue;
                             }
-                        })
-                        .await
-                    {
-                        Ok(written) => written,
-                        Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
-                        Err(err) => return Err(err),
-                    };
-                    if written == 0 {
-                        return Err(io::ErrorKind::WriteZero.into());
+                            other => break other,
+                        }
                     }
-                    data = &data[written..];
-                }
-                Ok(())
+                })
+                .await
+            {
+                Ok(written) => written,
+                Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+                Err(err) => return Err(err),
+            };
+            if written == 0 {
+                return Err(io::ErrorKind::WriteZero.into());
             }
+            data = &data[written..];
         }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    async fn write_all(&mut self, _data: &[u8]) -> io::Result<()> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "stdin is closed for this session",
+        ))
     }
 }
 
@@ -1564,7 +1649,6 @@ async fn read_pipe(pipe: &mut Option<impl AsyncRead + Unpin>, buffer: &mut [u8])
 
 pub(crate) fn spawn_process(
     mut command: Command,
-    writable: bool,
     tty: bool,
 ) -> io::Result<(ProcessChild, Option<ProcessInput>, ProcessOutput)> {
     command.kill_on_drop(true);
@@ -1573,11 +1657,7 @@ pub(crate) fn spawn_process(
         Some(attach_pty(&mut command)?)
     } else {
         command
-            .stdin(if writable {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
         // SAFETY: `detach_from_tty` only calls async-signal-safe POSIX functions
@@ -1600,11 +1680,7 @@ pub(crate) fn spawn_process(
             ));
         }
         command
-            .stdin(if writable {
-                Stdio::piped()
-            } else {
-                Stdio::null()
-            })
+            .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
     }
@@ -1617,17 +1693,17 @@ pub(crate) fn spawn_process(
     #[cfg(unix)]
     let (input, output) = match terminal {
         Some(master) => (
-            Some(ProcessInput::Terminal(master.clone())),
+            Some(ProcessInput(master.clone())),
             ProcessOutput::Terminal(master),
         ),
         None => (
-            child.stdin.take().map(ProcessInput::Pipe),
+            None,
             ProcessOutput::Pipes(child.stdout.take(), child.stderr.take()),
         ),
     };
     #[cfg(not(unix))]
     let (input, output) = (
-        child.stdin.take().map(ProcessInput::Pipe),
+        None,
         ProcessOutput::Pipes(child.stdout.take(), child.stderr.take()),
     );
     Ok((ProcessChild { control, child }, input, output))

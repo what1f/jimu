@@ -109,7 +109,7 @@ flowchart TD
 
 ### 3.3 前后台统一终端、`Monitor` 事件唤醒与 `Sleep`
 告别低效耗费 Token 的轮询等待：
-- **`exec_command` + `write_stdin`**：短命令在 `yield_time_ms` 内跑完直接返回输出；长耗时服务或构建自动转入会话后台池返回 `session_id`，支持真 PTY 交互输入、增量读输出与进程组级强制回收。
+- **`exec_command` + `write_stdin`**：默认非 TTY 下 `stdin` 接 `/dev/null` 防假卡死，仅 `tty=true` 开启 PTY 交互输入；短命令在 `yield_time_ms`（默认 60s）内跑完直接返回输出；超过 `yield_time_ms` 被动转后台后走纯 Pull 轮询（不发退出回调，默认 300s 兜底回收，仅可提前唤醒 `sleep`）；仅显式 `background=true` 且退出尚未被 `write_stdin` 消费时触发 `ShellExited` 回调唤醒。
 - **`monitor` + 会话唤醒收件箱**：在后台监听命令标准输出（200ms 防抖合并成批，stderr 仅落盘日志，1 分钟超 200 行自动触发防刷屏熔断）。当 Agent 处于空闲态时，收件箱将到达的后台事件合并为单条 `<monitor_event>` 消息自动唤醒新一轮推理（或转交重宿主自己的调度器）；当 Agent 正在执行 `sleep` 时，新消息或 `monitor` 事件会立即提前打断休眠。
 
 ### 3.4 宿主拦截切面与工具 Schema 自定义
@@ -125,7 +125,7 @@ flowchart TD
 ### 3.6 轻量化扩展：Command Tools、Claude Code 对标 Hooks 与 TUI 主题/`status_line`
 CLI 宿主放弃重型嵌入式脚本运行时，统一采用「声明式配置 + 单次隔离进程」模型（全部复用 `apps/jimu/src/core/subprocess.rs` 的独立进程组与超时/取消强杀机制）：
 - **一次性 Command Tools（`command_tools`）**：在 `settings.json` 中声明名称、描述、JSON Schema 与 Shell 命令；调用时将参数 JSON 喂给 `stdin`、从 `stdout` 读取纯文本或结构化结果 JSON，通过 `tool_search` / `call_tool` 延迟网关挂载，无需常驻 MCP 进程。
-- **Claude Code 对标 Hooks（`hooks`）**：支持 `PreToolUse` / `PostToolUse` / `Stop` 事件、正则 `matcher`、`command`（`stdin` JSON、退出码 `0` 放行 / `2` 拦截并回传 `stderr`、`stdout` 结构化 JSON 控制 `permissionDecision` / `updatedInput` / `additionalContext` / `decision`）与 `http`（复用 `HttpTransport` 与代理设置）。`PreToolUse` 的 `allow`/`ask` 决策向下游 TUI/RPC 审批层透传；`Stop` 拦截时通过 `stop_hook_active` 标记防死循环。
+- **Claude Code 对标 Hooks（`hooks`）**：支持 12 个单会话生命周期事件（`SessionStart` / `SessionEnd` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `PostToolUseFailure` / `PermissionRequest` / `PreCompact` / `PostCompact` / `Stop` / `StopFailure` / `Notification`）、正则 `matcher`、`command`（`stdin` JSON、退出码 `0` 放行 / `2` 拦截并回传 `stderr`、`stdout` 结构化 JSON 控制 `permissionDecision` / `decision` / `updatedInput` / `additionalContext`，以及 `SessionStart` 通过 `JIMU_ENV_FILE`/`CLAUDE_ENV_FILE` 导出会话环境变量）、`http`（复用 `HttpTransport` 与代理设置）及 `"async": true` 后台异步执行。其中 `UserPromptSubmit` / `PreCompact` / `PostCompact` 通过 `jimu-kit::SessionLifecycleHook` 在内核层统一收口；`PreToolUse` 与 `PermissionRequest` 与 TUI/RPC/ACP 审批层协同；`PostToolUse` 与 `PostToolUseFailure` 按执行成败分离；`Stop` 与 `StopFailure` 按正常收尾与 API 报错分离。
 - **TUI 定制（声明式主题 + 外部 `status_line`）**：`~/.jimu/themes/*.json` 与 `<cwd>/.jimu/themes/*.json` 直接映射到 `jimu-tui` 的 `ThemeOverrides`；`tui.status_line` 由 `StatusLineRunner` 在后台以独立进程组执行（stdin 接收标准状态 JSON，stdout 解析完整 ANSI SGR，热路径 O(1) 读缓存，未配置时回退默认状态栏）。深度 UI 定制归宿主 Rust `ChromeSlots` / `ToolRendererRegistry`。
 
 ### 3.7 CLI 宿主配置

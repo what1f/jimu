@@ -153,6 +153,7 @@ func backgroundWorkspaceTools() async throws {
         let process = try await exec.execute(context(for: exec), [
             "command": #"IFS= read -r line; printf 'received %s\n' "$line""#,
             "background": true,
+            "tty": true,
         ])
         let sessionID = try #require(process.details["session_id"])
         let sent = try await stdin.execute(context(for: stdin), [
@@ -160,13 +161,19 @@ func backgroundWorkspaceTools() async throws {
         ])
         #expect(!sent.isError)
         #expect(sent.textOutput.contains("received hello"))
+
+        let bgDone = try await exec.execute(context(for: exec), [
+            "command": "printf 'bg done'",
+            "background": true,
+        ])
+        try #require(!bgDone.isError)
         let exited = try #require(await events.next())
         #expect(exited.type == .shellExited)
         #expect(exited.exitCode == 0)
 
-        // Shutdown must reap a child that still has its stdin open.
+        // Shutdown must reap a child that still has its TTY stdin open.
         let pending = try await exec.execute(context(for: exec), [
-            "command": "read line", "background": true,
+            "command": "read line", "background": true, "tty": true,
         ])
         try #require(!pending.isError)
         await agent.close()

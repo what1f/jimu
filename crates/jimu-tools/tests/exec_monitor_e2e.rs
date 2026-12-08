@@ -132,7 +132,20 @@ mod subprocesses {
         assert_eq!(text(&chunks.recv().await.unwrap()), "unset|provided");
         assert!(events.try_recv().is_err());
 
-        let timeout = call(&exec, json!({"command": "read -r line"}))
+        // Non-TTY stdin is /dev/null (immediate EOF), so interactive reads exit instead of hanging.
+        let eof = call(
+            &exec,
+            json!({"command": "read -r line", "timeout_ms": 10_000}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(eof.details["status"], "exited");
+        assert_eq!(eof.details["exit_code"], 1);
+        assert!(eof.details.get("timed_out").is_none());
+
+        let timeout_gate = dir.path().join("fg_timeout_gate");
+        fifo(&timeout_gate);
+        let timeout = call(&exec, json!({"command": "exec cat fg_timeout_gate"}))
             .await
             .unwrap();
         assert!(timeout.is_error);
@@ -284,9 +297,14 @@ mod subprocesses {
             .await
             .unwrap();
         assert_eq!(stop.details["status"], "exited");
-        let timeout = call(&exec, json!({"command": "read -r unused", "timeout_ms": 1}))
-            .await
-            .unwrap();
+        let timeout_gate = dir.path().join("term_timeout_gate");
+        fifo(&timeout_gate);
+        let timeout = call(
+            &exec,
+            json!({"command": "exec cat term_timeout_gate", "timeout_ms": 1}),
+        )
+        .await
+        .unwrap();
         assert_eq!(timeout.details["status"], "exited");
         assert_eq!(timeout.details["timed_out"], true);
         assert!(events.try_recv().is_err());
@@ -572,7 +590,31 @@ mod subprocesses {
         let woke = waiter.await.unwrap();
         assert_eq!(woke.details["woken_early"], true);
 
-        // write_stdin with yield_time_ms: 0 must NOT hang when child never reads stdin and pipe fills.
+        // Non-TTY sessions reject stdin writes but still allow polling and kill.
+        let non_tty_fifo = dir.path().join("non_tty_hold");
+        fifo(&non_tty_fifo);
+        let non_tty = call(
+            &exec,
+            json!({
+                "command": "exec cat non_tty_hold",
+                "background": true,
+            }),
+        )
+        .await
+        .unwrap();
+        let non_tty_id = non_tty.details["session_id"].as_u64().unwrap() as u32;
+        let stdin_err = call(&stdin, json!({"session_id": non_tty_id, "chars": "hi\n"}))
+            .await
+            .unwrap_err();
+        assert!(
+            stdin_err.contains("tty=true"),
+            "expected tty=true guidance, got: {stdin_err}"
+        );
+        let _ = call(&stdin, json!({"session_id": non_tty_id, "kill": true}))
+            .await
+            .unwrap();
+
+        // write_stdin with yield_time_ms: 0 must NOT hang when TTY child never reads stdin and buffer fills.
         let block_fifo = dir.path().join("block_stdin");
         fifo(&block_fifo);
         let blocked = call(
@@ -580,6 +622,7 @@ mod subprocesses {
             json!({
                 "command": "exec cat block_stdin",
                 "background": true,
+                "tty": true,
             }),
         )
         .await
@@ -651,5 +694,132 @@ mod subprocesses {
 
         proc_mgr.shutdown().await;
         mon_mgr.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn yielded_commands_do_not_push_callbacks_and_consumed_background_exits_deduplicate() {
+        let dir = TempDir::new().unwrap();
+        let workspace = Arc::new(WorkspaceToolsConfig::new(dir.path()));
+        let wake_gate = WakeGate::new();
+        let (callback, mut events) = events();
+        let manager = ProcessSessionManager::new(workspace, wake_gate.clone(), Some(callback));
+        let exec = ExecCommandTool::new(manager.clone());
+        let stdin = WriteStdinTool::new(manager.clone());
+        let sleep = SleepTool::new(wake_gate);
+
+        // 1. Passively yielded command (background=false) wakes sleep on exit, never emits callback,
+        //    and lets write_stdin poll the final output and exit code.
+        let yield_gate = dir.path().join("yield_gate");
+        fifo(&yield_gate);
+        let yielded = call(
+            &exec,
+            json!({
+                "command": "cat yield_gate >/dev/null; printf 'yielded-ok'",
+                "yield_time_ms": 0,
+            }),
+        )
+        .await
+        .unwrap();
+        let yielded_id = yielded.details["session_id"].as_u64().unwrap() as u32;
+        assert!(
+            text(&yielded).contains("no exit notification"),
+            "yielded status line should state no exit notification: {}",
+            text(&yielded)
+        );
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let ready_tx = std::sync::Mutex::new(Some(ready_tx));
+        let wait = sleep.execute(
+            "wait-yield".into(),
+            json!({"duration_ms": 10_000, "reason": "waiting"}),
+            CancelToken::new(),
+            Arc::new(move |_| ready_tx.lock().unwrap().take().unwrap().send(()).unwrap()),
+        );
+        let release = async {
+            ready_rx.await.unwrap();
+            fs::write(&yield_gate, b"go\n").unwrap();
+        };
+        let (wake, ()) = tokio::join!(wait, release);
+        let wake = wake.unwrap();
+        assert_eq!(wake.details["woken_early"], true);
+        assert_eq!(wake.details["wake_reason"], "Background command finished.");
+        assert!(
+            events.try_recv().is_err(),
+            "passively yielded exit must not emit ShellExited callback"
+        );
+        let polled = call(&stdin, json!({"session_id": yielded_id}))
+            .await
+            .unwrap();
+        assert_eq!(polled.details["status"], "exited");
+        assert_eq!(polled.details["exit_code"], 0);
+        assert_eq!(text(&polled), "yielded-ok");
+
+        // 2. Passively yielded command hitting hard timeout wakes sleep silently with no callback.
+        let timeout_gate = dir.path().join("yield_timeout_gate");
+        fifo(&timeout_gate);
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let ready_tx = std::sync::Mutex::new(Some(ready_tx));
+        let wait_timeout = sleep.execute(
+            "wait-yield-timeout".into(),
+            json!({"duration_ms": 10_000, "reason": "waiting-timeout"}),
+            CancelToken::new(),
+            Arc::new(move |_| ready_tx.lock().unwrap().take().unwrap().send(()).unwrap()),
+        );
+        let start_timeout = async {
+            ready_rx.await.unwrap();
+            call(
+                &exec,
+                json!({
+                    "command": "exec cat yield_timeout_gate",
+                    "yield_time_ms": 0,
+                    "timeout_ms": 50,
+                }),
+            )
+            .await
+            .unwrap()
+        };
+        let (wake_to, yielded_to) = tokio::join!(wait_timeout, start_timeout);
+        let yielded_to_id = yielded_to.details["session_id"].as_u64().unwrap() as u32;
+        assert_eq!(wake_to.unwrap().details["woken_early"], true);
+        assert!(
+            events.try_recv().is_err(),
+            "passively yielded timeout must not emit ShellExited callback"
+        );
+        let polled_to = call(&stdin, json!({"session_id": yielded_to_id}))
+            .await
+            .unwrap();
+        assert_eq!(polled_to.details["timed_out"], true);
+
+        // 3. Explicit background=true whose exit is already consumed by write_stdin does not
+        //    emit a duplicate ShellExited callback.
+        let bg = call(
+            &exec,
+            json!({
+                "command": "IFS= read -r line; printf 'done:%s' \"$line\"",
+                "background": true,
+                "tty": true,
+            }),
+        )
+        .await
+        .unwrap();
+        let bg_id = bg.details["session_id"].as_u64().unwrap() as u32;
+        let consumed = call(
+            &stdin,
+            json!({
+                "session_id": bg_id,
+                "chars": "ok\n",
+                "yield_time_ms": 10_000,
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(consumed.details["status"], "exited");
+        assert_eq!(consumed.details["exit_code"], 0);
+        assert!(text(&consumed).contains("done:ok"), "{}", text(&consumed));
+        assert!(
+            events.try_recv().is_err(),
+            "background exit already consumed via write_stdin must not emit duplicate ShellExited"
+        );
+
+        manager.shutdown().await;
     }
 }
