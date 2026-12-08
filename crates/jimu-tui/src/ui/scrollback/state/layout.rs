@@ -921,8 +921,9 @@ impl ScrollbackState {
     /// Invalidate the layout cache (call when entries change).
     pub(super) fn invalidate_layout_cache(&mut self) {
         self.layout_cache = None;
-        // Mark all heights as dirty
-        self.dirty_heights = self.entries.keys().copied().collect();
+        // When `layout_cache` is absent, the next `prepare_layout` rebuilds from scratch, so
+        // collecting every entry ID into `dirty_heights` is pure O(N) waste on every inline push.
+        self.dirty_heights.clear();
         self.gaps_may_be_dirty = true;
     }
 

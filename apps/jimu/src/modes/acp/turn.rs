@@ -529,13 +529,9 @@ pub(crate) async fn run_prompt(
         (stop, failed_turn)
     };
 
-    let entries = branch(session.kit.entries());
-    let latest = entries
-        .iter()
-        .rev()
-        .take_while(|entry| Some(&entry.id) != before.as_ref());
+    let latest = session.kit.active_branch_since(before.as_deref());
     let compacted = latest
-        .clone()
+        .iter()
         .any(|entry| matches!(entry.payload, SessionEntryPayload::Compaction { .. }));
     session.compaction.complete(if compacted {
         acp::CompactionStatus::Completed
@@ -546,7 +542,7 @@ pub(crate) async fn run_prompt(
     });
 
     let meta = session.metadata();
-    if (!compact || compacted) && latest.clone().next().is_some() {
+    if (!compact || compacted) && !latest.is_empty() {
         let title = if meta.title.is_none() && !is_meta && !compact && !state.cancel.is_cancelled()
         {
             let plain = visible_text(&parts);

@@ -94,10 +94,12 @@ fn anstyle_to_ratatui_color(color: anstyle::Color) -> ratatui::style::Color {
 }
 
 /// Render raw highlighted spans to an ANSI string.
-fn render_replace_ansi(highlighted: &[Vec<(SyntectStyle, String)>]) -> String {
+fn render_replace_ansi(
+    highlighted: &[crate::engine::markdown::buffers::HighlightedLine],
+) -> String {
     let mut out = String::new();
     for line_spans in highlighted {
-        for (style, text) in line_spans {
+        for (style, text) in line_spans.iter() {
             if text.is_empty() {
                 continue;
             }
@@ -112,6 +114,44 @@ fn render_replace_ansi(highlighted: &[Vec<(SyntectStyle, String)>]) -> String {
         }
     }
     out
+}
+
+/// Render a single syntax-highlighted code line into ratatui `Line<'static>`(s) with the exact
+/// same styling and newline splitting as `MarkdownParser::render_ratatui`.
+pub(crate) fn push_highlighted_code_line(
+    line_spans: &[(SyntectStyle, String)],
+    ms: crate::engine::markdown::MarkdownStyle,
+    start_source_line: usize,
+    lines: &mut Vec<Line<'static>>,
+    line_source_map: &mut Vec<usize>,
+    scratch_spans: &mut Vec<Span<'static>>,
+) {
+    let code_bg_style: ratatui::style::Style = ms.code_background.style_into();
+    scratch_spans.clear();
+    let mut current_source_line = start_source_line;
+    for (syn_style, text) in line_spans {
+        let full_style = super::syntax::to_anstyle(*syn_style);
+        let with_bg = full_style.bg_color(ms.code_background.get_bg_color());
+        let adapted = adapt_style(with_bg);
+        let ratatui_style: ratatui::style::Style = adapted.style_into();
+
+        for (idx, segment) in text.split('\n').enumerate() {
+            if idx > 0 {
+                line_source_map.push(current_source_line);
+                let line = Line::from(std::mem::take(scratch_spans)).style(code_bg_style);
+                lines.push(line);
+                current_source_line += 1;
+            }
+            if !segment.is_empty() {
+                scratch_spans.push(Span::styled(segment.to_string(), ratatui_style));
+            }
+        }
+    }
+    if !scratch_spans.is_empty() {
+        line_source_map.push(current_source_line);
+        let line = Line::from(std::mem::take(scratch_spans)).style(code_bg_style);
+        lines.push(line);
+    }
 }
 
 /// Stylize trait for ANSI rendering.
@@ -803,7 +843,7 @@ impl<'a, 'b> ParsedMarkdown<'a, 'b> {
                         for (line_idx, line_spans) in repl.highlighted.iter().enumerate() {
                             current_source_line = code_start_source_line + line_idx;
 
-                            for (syn_style, text) in line_spans {
+                            for (syn_style, text) in line_spans.iter() {
                                 let full_style = super::syntax::to_anstyle(*syn_style);
                                 let with_bg =
                                     full_style.bg_color(self.ms.code_background.get_bg_color());
@@ -1133,6 +1173,10 @@ impl<'a, 'b> ParsedMarkdown<'a, 'b> {
             &line_source_map,
             std::mem::take(&mut self.buffers.code_blocks),
         );
+
+        // Drop owned highlight/replace payloads from scratch buffers immediately so completed
+        // renderers never retain duplicate code-block / table / mermaid copies after render.
+        self.buffers.clear();
 
         (
             MarkdownRenderOutput {

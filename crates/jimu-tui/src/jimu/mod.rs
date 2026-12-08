@@ -1439,6 +1439,16 @@ fn enqueue_steering_sync(session: &KitSession, id: String, input: UserInput) {
     }
 }
 
+fn should_emit_turn_telemetry(ev: &jimu_kit::KitEvent) -> bool {
+    !matches!(
+        ev,
+        jimu_kit::KitEvent::Agent(
+            jimu_agent::AgentEvent::MessageUpdate { .. }
+                | jimu_agent::AgentEvent::ToolExecutionUpdate { .. }
+        )
+    )
+}
+
 async fn pump_kit_stream(
     session: &KitSession,
     mut stream: jimu_kit::KitEventStream<'_>,
@@ -1447,11 +1457,14 @@ async fn pump_kit_stream(
     let mut translator = KitEventTranslator::default();
     let mut buf = Vec::new();
     while let Some(ev) = stream.next().await {
+        let emit_telemetry = should_emit_turn_telemetry(&ev);
         translator.translate(ev, &mut buf);
         for out in buf.drain(..) {
             let _ = tx.unbounded_send(out);
         }
-        emit_turn_telemetry(session, tx);
+        if emit_telemetry {
+            emit_turn_telemetry(session, tx);
+        }
     }
     emit_turn_telemetry(session, tx);
 }

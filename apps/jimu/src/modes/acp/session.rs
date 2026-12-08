@@ -13,7 +13,7 @@ use crate::{
     providers::clamp_thinking_level_for_model,
     session::{
         BuiltWorkspaceTools, SessionOpenOverrides, active_branch_from_entries,
-        apply_model_endpoint_overrides, apply_session_model_on_open, restore_branch_preferences,
+        apply_model_endpoint_overrides, apply_session_model_on_open, restore_record_preferences,
         scan_session_records, set_model_atomic,
     },
 };
@@ -423,11 +423,7 @@ impl Sessions {
                     continue;
                 }
                 let store = Arc::new(JsonlSessionStore::new(&rec.path));
-                let prefs = restore_branch_preferences(
-                    rec.header.as_ref(),
-                    &rec.active_branch,
-                    auth.store(),
-                );
+                let prefs = restore_record_preferences(&rec, auth.store());
                 let meta = if let Ok(Some(mut sidecar)) = read_optional::<Metadata>(&rec.meta_path)
                     && sidecar.session_id == rec.id
                 {
@@ -1078,12 +1074,7 @@ impl Session {
             // A newly opened session can set its baseline. Later append instructions stay at
             // the tail so a load/fork never rewrites the established model request prefix or
             // duplicates the base prompt.
-            if self.kit.entries().iter().any(|entry| {
-                matches!(
-                    entry.payload,
-                    jimu_session::SessionEntryPayload::Message { .. }
-                )
-            }) {
+            if self.kit.has_messages() {
                 if prompt.mode == acp::SystemPromptMode::Override {
                     return Err(invalid(
                         "Start a new session to replace its system instructions.",

@@ -23,7 +23,7 @@ use jimu_ai::{BoxFuture, CancelToken};
 use jimu_kit::KitSession;
 #[cfg(not(target_os = "ios"))]
 use jimu_kit::SkillWatcher;
-use jimu_session::{JsonlSessionStore, SessionEntryPayload, SessionStore};
+use jimu_session::{JsonlSessionStore, SessionStore};
 #[cfg(not(target_os = "ios"))]
 use jimu_tools::{MonitorManager, ProcessSessionManager};
 use jimu_tui::{
@@ -736,11 +736,7 @@ impl TuiSessionManager {
         // Check the entire session tree rather than `visible_messages()` so rewinding before the
         // first user turn never deletes a file containing sibling branches. Keep the advisory
         // `.lock` file stable on disk so concurrent Unix `flock` callers never race on inodes.
-        let has_any_message = session
-            .entries()
-            .iter()
-            .any(|entry| matches!(entry.payload, SessionEntryPayload::Message { .. }));
-        if !has_any_message {
+        if !session.has_messages() {
             let _ = fs::remove_file(path);
         }
     }
@@ -861,7 +857,7 @@ impl JimuSessionController for TuiSessionManager {
 
     fn list_sessions(&self) -> TuiBoxFuture<'_, Result<Vec<SessionOption>, String>> {
         Box::pin(async move {
-            let Some(dir) = &self.sessions_dir else {
+            let Some(dir) = self.sessions_dir.clone() else {
                 return Ok(Vec::new());
             };
             let current_id = self
@@ -870,7 +866,10 @@ impl JimuSessionController for TuiSessionManager {
                 .unwrap_or_else(|e| e.into_inner())
                 .id
                 .clone();
-            Ok(scan_sessions(dir, &current_id, &self.cwd))
+            let cwd = self.cwd.clone();
+            tokio::task::spawn_blocking(move || scan_sessions(&dir, &current_id, &cwd))
+                .await
+                .map_err(|err| format!("failed to scan sessions: {err}"))
         })
     }
 
@@ -1364,9 +1363,7 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
                     && !resume_active_session
                         .read()
                         .unwrap_or_else(|e| e.into_inner())
-                        .entries()
-                        .iter()
-                        .any(|entry| matches!(entry.payload, SessionEntryPayload::Message { .. }));
+                        .has_messages();
                 if is_untouched_initial {
                     argv.extend(resume_initial_model.iter().cloned());
                 }

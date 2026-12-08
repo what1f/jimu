@@ -214,7 +214,20 @@ fn matcher_matches(matcher: Option<&str>, candidate: &str) -> bool {
     else {
         return true;
     };
-    Regex::new(pattern).is_ok_and(|re| re.is_match(candidate))
+    static REGEX_CACHE: std::sync::OnceLock<Mutex<HashMap<String, Option<Regex>>>> =
+        std::sync::OnceLock::new();
+    let cache = REGEX_CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(compiled) = guard.get(pattern) {
+        return compiled.as_ref().is_some_and(|re| re.is_match(candidate));
+    }
+    if guard.len() >= 256 {
+        guard.clear();
+    }
+    let compiled = Regex::new(pattern).ok();
+    let matched = compiled.as_ref().is_some_and(|re| re.is_match(candidate));
+    guard.insert(pattern.to_owned(), compiled);
+    matched
 }
 
 #[derive(Debug, Default, Deserialize)]

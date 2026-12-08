@@ -78,7 +78,7 @@ impl SseParser {
             &combined
         };
 
-        let mut decoded = String::new();
+        let mut decoded = String::with_capacity(bytes.len());
         let mut offset = 0;
         while offset < bytes.len() {
             match std::str::from_utf8(&bytes[offset..]) {
@@ -112,38 +112,56 @@ impl SseParser {
         decoded
     }
 
-    fn push_str(&mut self, text: &str, out: &mut VecDeque<SseEvent>) {
-        let mut chars = text.chars().peekable();
+    fn push_str(&mut self, mut text: &str, out: &mut VecDeque<SseEvent>) {
         if self.pending_cr {
             self.pending_cr = false;
-            if chars.peek() == Some(&'\n') {
-                chars.next();
+            if let Some(rest) = text.strip_prefix('\n') {
+                text = rest;
             }
             let line = std::mem::take(&mut self.line_buf);
             self.process_line(&line, out);
+            // Reuse `line` capacity (capped at 64 KiB so giant frames don't pin peak heap).
+            let mut reused = line;
+            reused.clear();
+            if reused.capacity() > 64 * 1024 {
+                reused.shrink_to(4096);
+            }
+            self.line_buf = reused;
         }
 
-        while let Some(ch) = chars.next() {
-            match ch {
-                '\n' => {
-                    let line = std::mem::take(&mut self.line_buf);
-                    self.process_line(&line, out);
-                }
-                '\r' => {
-                    if chars.peek() == Some(&'\n') {
-                        chars.next();
-                        let line = std::mem::take(&mut self.line_buf);
-                        self.process_line(&line, out);
-                    } else if chars.peek().is_none() {
-                        // Could be CRLF split across chunks; wait for next chunk or EOF.
-                        self.pending_cr = true;
-                    } else {
-                        let line = std::mem::take(&mut self.line_buf);
-                        self.process_line(&line, out);
-                    }
-                }
-                other => self.line_buf.push(other),
+        while !text.is_empty() {
+            let Some(pos) = text.find(['\n', '\r']) else {
+                self.line_buf.push_str(text);
+                break;
+            };
+            let segment = &text[..pos];
+            let delim = text.as_bytes()[pos];
+            let rest = &text[pos + 1..];
+
+            if delim == b'\r' && rest.is_empty() {
+                self.line_buf.push_str(segment);
+                self.pending_cr = true;
+                break;
             }
+
+            if self.line_buf.is_empty() {
+                self.process_line(segment, out);
+            } else {
+                self.line_buf.push_str(segment);
+                let mut line = std::mem::take(&mut self.line_buf);
+                self.process_line(&line, out);
+                line.clear();
+                if line.capacity() > 64 * 1024 {
+                    line.shrink_to(4096);
+                }
+                self.line_buf = line;
+            }
+
+            text = if delim == b'\r' {
+                rest.strip_prefix('\n').unwrap_or(rest)
+            } else {
+                rest
+            };
         }
     }
 
@@ -180,12 +198,23 @@ impl SseParser {
         if !self.has_data && self.event_name.is_none() {
             return None;
         }
+        let data = match self.data_lines.len() {
+            0 => String::new(),
+            1 => self.data_lines.pop().unwrap_or_default(),
+            _ => {
+                let joined = self.data_lines.join("\n");
+                self.data_lines.clear();
+                if self.data_lines.capacity() > 64 {
+                    self.data_lines.shrink_to(8);
+                }
+                joined
+            }
+        };
         let ev = SseEvent {
             event: self.event_name.take(),
-            data: self.data_lines.join("\n"),
+            data,
             id: self.event_id.take(),
         };
-        self.data_lines.clear();
         self.has_data = false;
         Some(ev)
     }

@@ -29,11 +29,39 @@ impl<R: tokio::io::AsyncRead + Unpin> JsonlReader<R> {
     /// - `Ok(Some(Ok(line)))` for a valid UTF-8 record
     /// - `Ok(Some(Err(msg)))` for invalid UTF-8 bytes in a record (caller emits a parse error)
     pub async fn next_record(&mut self) -> io::Result<Option<Result<String, String>>> {
+        const MAX_RECORD_BYTES: usize = 64 * 1024 * 1024;
         loop {
             self.buf.clear();
-            let n = self.reader.read_until(b'\n', &mut self.buf).await?;
-            if n == 0 {
-                return Ok(None);
+            let mut too_long = false;
+            loop {
+                let chunk = self.reader.fill_buf().await?;
+                if chunk.is_empty() {
+                    if self.buf.is_empty() && !too_long {
+                        return Ok(None);
+                    }
+                    break;
+                }
+                let nl = chunk.iter().position(|&b| b == b'\n');
+                let take = nl.map_or(chunk.len(), |i| i + 1);
+                if !too_long {
+                    if self.buf.len().saturating_add(take) > MAX_RECORD_BYTES {
+                        too_long = true;
+                        self.buf.clear();
+                        self.buf.shrink_to(4096);
+                    } else {
+                        self.buf.extend_from_slice(&chunk[..take]);
+                    }
+                }
+                self.reader.consume(take);
+                if nl.is_some() {
+                    break;
+                }
+            }
+            if too_long {
+                return Ok(Some(Err(format!(
+                    "JSONL record exceeded {} byte safety limit",
+                    MAX_RECORD_BYTES
+                ))));
             }
 
             if self.buf.last() == Some(&b'\n') {

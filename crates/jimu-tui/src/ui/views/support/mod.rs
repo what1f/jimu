@@ -21,14 +21,14 @@ pub(super) mod syntax {
     #[cfg(feature = "syntax")]
     pub use crate::engine::render::syntax::get_syntect;
     #[cfg(feature = "syntax")]
-    pub type Highlighter = Option<syntect::easy::HighlightLines<'static>>;
+    pub type Highlighter = Option<crate::engine::render::syntax::OwnedHighlighter>;
     #[cfg(not(feature = "syntax"))]
     pub type Highlighter = ();
 
     pub fn by_path(path: &Path) -> Highlighter {
         #[cfg(feature = "syntax")]
         {
-            get_syntect().highlight_lines_by_file_path(path)
+            crate::engine::render::syntax::OwnedHighlighter::by_file_path(path)
         }
         #[cfg(not(feature = "syntax"))]
         {
@@ -38,7 +38,7 @@ pub(super) mod syntax {
     pub fn by_token(token: &str) -> Highlighter {
         #[cfg(feature = "syntax")]
         {
-            get_syntect().highlight_lines_for_token(token)
+            crate::engine::render::syntax::OwnedHighlighter::by_token(token)
         }
         #[cfg(not(feature = "syntax"))]
         {
@@ -48,12 +48,11 @@ pub(super) mod syntax {
     pub fn paint(text: &str, highlighter: &mut Highlighter, fallback: Style) -> Vec<Span<'static>> {
         #[cfg(feature = "syntax")]
         {
-            crate::engine::render::syntax::highlight_line(
-                text,
-                highlighter,
-                get_syntect(),
-                fallback,
-            )
+            if let Some(hl) = highlighter.as_mut() {
+                hl.highlight_line(text, fallback)
+            } else {
+                vec![Span::styled(text.to_owned(), fallback)]
+            }
         }
         #[cfg(not(feature = "syntax"))]
         {
@@ -78,13 +77,12 @@ pub(super) mod tool_label {
     }
 }
 
-pub(super) fn markdown_syntax() -> Option<&'static crate::engine::markdown::Syntect> {
-    #[cfg(feature = "syntax")]
-    {
-        Some(syntax::get_syntect())
-    }
-    #[cfg(not(feature = "syntax"))]
-    {
-        None
-    }
+#[cfg(feature = "syntax")]
+pub(super) fn markdown_syntax() -> Option<std::sync::Arc<crate::engine::markdown::Syntect>> {
+    Some(syntax::get_syntect())
+}
+
+#[cfg(not(feature = "syntax"))]
+pub(super) fn markdown_syntax() -> Option<std::sync::Arc<crate::engine::markdown::Syntect>> {
+    None
 }

@@ -33,6 +33,9 @@ pub(super) struct Transcript {
     tools: HashMap<String, (EntryId, ToolBlockData)>,
     agents: HashMap<String, EntryId>,
     pending: Option<(EntryId, String, String)>,
+    /// When true (during a multi-event drain batch), streaming deltas buffer source text without
+    /// running markdown render until `flush_deferred_deltas()` runs once before painting.
+    pub defer_deltas: bool,
 }
 
 impl Transcript {
@@ -186,17 +189,30 @@ impl Transcript {
             (id, trimmed)
         };
         if thinking {
-            self.state.push_chunk_to_thinking(id, chunk);
+            if self.defer_deltas {
+                self.state.push_chunk_to_thinking_deferred(id, chunk);
+            } else {
+                self.state.push_chunk_to_thinking(id, chunk);
+            }
+        } else if self.defer_deltas {
+            self.state.push_chunk_to_agent_deferred(id, chunk);
         } else {
             self.state.push_chunk_to_agent(id, chunk);
         }
     }
 
+    pub fn flush_deferred_deltas(&mut self) {
+        for &id in self.messages.values() {
+            self.state.flush_deferred_entry(id);
+        }
+    }
+
     fn finish_entry(&mut self, thinking: bool, id: EntryId) {
         if thinking {
-            let is_empty = self.state.get_by_id(id).is_some_and(
-                |e| matches!(&e.block, RenderBlock::Thinking(t) if t.text().trim().is_empty()),
-            );
+            let is_empty = self
+                .state
+                .get_by_id(id)
+                .is_some_and(|e| matches!(&e.block, RenderBlock::Thinking(t) if t.is_blank()));
             if is_empty {
                 self.state.remove_entry(id);
                 return;
@@ -209,15 +225,16 @@ impl Transcript {
             let RenderBlock::AgentMessage(msg) = &e.block else {
                 return None;
             };
-            let raw = msg.text();
-            let trimmed = strip_leading_blank_lines(raw.trim_end());
-            if trimmed.is_empty() {
-                Some(None)
-            } else if trimmed.len() < raw.len() {
-                Some(Some(trimmed.to_owned()))
-            } else {
-                None
-            }
+            msg.content().with_source(|raw| {
+                let trimmed = strip_leading_blank_lines(raw.trim_end());
+                if trimmed.is_empty() {
+                    Some(None)
+                } else if trimmed.len() < raw.len() {
+                    Some(Some(trimmed.to_owned()))
+                } else {
+                    None
+                }
+            })
         });
 
         match trimmed_replacement {
@@ -290,22 +307,22 @@ impl Transcript {
                 let id = self.state.start_tool(data.clone(), renderers);
                 self.tools.insert(call_id, (id, data));
             }
-            TuiEvent::ToolUpdate {
-                call_id,
-                mut output,
-            } => {
+            TuiEvent::ToolUpdate { call_id, output } => {
                 if let Some((id, data)) = self.tools.get_mut(&call_id) {
                     if matches!(data.block, ToolCallBlock::Execute(_)) {
-                        accumulate_output(data, &mut output);
+                        // Append streaming stdout directly onto the scrollback block in-place
+                        // (O(chunk) instead of O(U × N) full buffer + ToolBlockData cloning).
+                        self.state.append_execute_output(*id, &output.text);
+                    } else {
+                        let delegated = matches!(data.block, ToolCallBlock::UseTool(_));
+                        *data = tool_data_with_delegation(
+                            data.name.clone(),
+                            data.args.clone(),
+                            Some(output),
+                            delegated,
+                        );
+                        self.state.update_tool(*id, data.clone(), renderers, false);
                     }
-                    let delegated = matches!(data.block, ToolCallBlock::UseTool(_));
-                    *data = tool_data_with_delegation(
-                        data.name.clone(),
-                        data.args.clone(),
-                        Some(output),
-                        delegated,
-                    );
-                    self.state.update_tool(*id, data.clone(), renderers, false);
                 }
             }
             TuiEvent::ToolEnd {
@@ -331,7 +348,15 @@ impl Transcript {
                         output.text = text.to_owned();
                     }
                     if output.text.is_empty() {
-                        accumulate_output(&previous, &mut output);
+                        if let Some(entry) = self.state.get_by_id_mut(id)
+                            && let RenderBlock::ToolCall(ToolCallBlock::Execute(exec)) =
+                                &mut entry.block
+                            && let Some(streamed) = exec.output.take()
+                        {
+                            output.text = streamed;
+                        } else {
+                            accumulate_output(&previous, &mut output);
+                        }
                     }
                 }
                 let is_local_bash = effective_name.as_deref() == Some("!");
@@ -382,13 +407,19 @@ impl Transcript {
                     }
                     self.state.set_entry_running(id, running);
                     self.state.mark_height_dirty(id);
+                    if !running {
+                        self.agents.remove(&update.id);
+                    }
                 } else {
                     let entry = if running {
                         ScrollbackEntry::running(block)
                     } else {
                         ScrollbackEntry::new(block)
                     };
-                    self.agents.insert(update.id, self.state.push(entry));
+                    let id = self.state.push(entry);
+                    if running {
+                        self.agents.insert(update.id, id);
+                    }
                 }
             }
             TuiEvent::TurnEnded => {
@@ -397,6 +428,7 @@ impl Transcript {
                 for (_, (id, _)) in self.tools.drain() {
                     self.state.finish_running(id);
                 }
+                self.agents.clear();
             }
             TuiEvent::SessionNotice { level, message } => self.notice(level, message),
             TuiEvent::Error(message) => self.notice(NoticeLevel::Error, message),

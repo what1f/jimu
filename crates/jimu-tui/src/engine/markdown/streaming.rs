@@ -45,6 +45,74 @@ pub(crate) struct FrozenState {
     pub(crate) next_link_id: u32,
 }
 
+/// Incremental fast-append metadata for a still-open top-level fenced code block at the end of
+/// the unfrozen tail. Lets streaming chunks append 1–2 lines in O(1) instead of re-parsing and
+/// re-rendering the entire open code block on every token.
+struct OpenFenceFast {
+    tail_start: usize,
+    start_in_tail: usize,
+    fence_char: u8,
+    fence_len: usize,
+    fence_info: String,
+    body_output_line_start: usize,
+    body_source_line_start: usize,
+    next_link_id: u32,
+    prev_source_len: usize,
+}
+
+fn detect_open_top_level_fence(tail: &str, start_in_tail: usize) -> Option<(u8, usize)> {
+    if start_in_tail == 0 || tail.as_bytes().get(start_in_tail - 1) != Some(&b'\n') {
+        return None;
+    }
+    let opener_end = start_in_tail - 1;
+    let before_opener_end = tail.get(..opener_end)?;
+    let opener_start = before_opener_end.rfind('\n').map_or(0, |p| p + 1);
+    // Conservative check: only enable fast path when nothing preceding the fence in `tail`
+    // could be an open blockquote/list container.
+    let prefix = tail.get(..opener_start)?;
+    if !prefix.is_empty() && !prefix.trim().is_empty() {
+        return None;
+    }
+    let opener = tail.get(opener_start..opener_end)?.trim_end_matches('\r');
+    let leading_spaces = opener.bytes().take_while(|&b| b == b' ').count();
+    if leading_spaces > 3 {
+        return None;
+    }
+    let rest = opener.as_bytes().get(leading_spaces..)?;
+    let fence_char = *rest.first()?;
+    if fence_char != b'`' && fence_char != b'~' {
+        return None;
+    }
+    let fence_len = rest.iter().take_while(|&&b| b == fence_char).count();
+    if fence_len < 3 {
+        return None;
+    }
+    Some((fence_char, fence_len))
+}
+
+fn may_contain_closing_fence(slice: &str, fence_char: u8, fence_len: usize) -> bool {
+    for line in slice.split('\n') {
+        let trimmed = line.trim_end_matches('\r');
+        let spaces = trimmed.bytes().take_while(|&b| b == b' ').count();
+        if spaces > 3 {
+            continue;
+        }
+        let Some(rest) = trimmed.as_bytes().get(spaces..) else {
+            continue;
+        };
+        let run = rest.iter().take_while(|&&b| b == fence_char).count();
+        let after = rest.get(run..).unwrap_or(&[]);
+        if run >= fence_len && after.iter().all(|&b| b == b' ' || b == b'\t') {
+            return true;
+        }
+        // Also bail out if a partial line at EOF starts with >=1 fence_char (could become a closing fence).
+        if run > 0 && after.is_empty() {
+            return true;
+        }
+    }
+    false
+}
+
 /// Incremental markdown renderer that efficiently handles streaming input.
 ///
 /// Maintains frozen (stable) content and only re-renders the unfrozen tail, reducing render time for long streaming content.
@@ -77,6 +145,9 @@ pub struct StreamingMarkdownRenderer {
     /// Incremental highlighter for the trailing still-open fenced code block.
     /// Cleared (so it rebuilds) on any state reset that would change output: theme/style, pretty mode, table width, soft-break mode, or `clear()`.
     open_code: Option<OpenCodeHighlighter>,
+
+    /// Fast-path state for appending to a top-level open fenced code block in O(1).
+    open_fence_fast: Option<OpenFenceFast>,
 
     /// Streaming LaTeX delimiter normalizer.
     /// Rewrites `\(…\)` / `\[…\]` / `\begin{equation}` into the canonical `$` / `$$` forms before text is appended to `source`.
@@ -127,6 +198,7 @@ impl StreamingMarkdownRenderer {
             max_table_width: None,
             collapse_soft_breaks: true,
             open_code: None,
+            open_fence_fast: None,
             normalizer: LatexDelimiterNormalizer::new(),
         }
     }
@@ -140,18 +212,23 @@ impl StreamingMarkdownRenderer {
         self.output.clear();
         // Theme/style change alters colors, so any cached highlight is stale.
         self.open_code = None;
+        self.open_fence_fast = None;
     }
 
     /// Set the maximum width for rendered tables.
     /// When set, column widths are shrunk proportionally so the table fits within the given number of display columns.
-    /// If the width changes, frozen state is reset to ensure consistent rendering.
+    /// If the width changes and the source may contain tables or mermaid diagrams, resets frozen state.
     pub fn set_max_table_width(&mut self, width: Option<usize>) {
         if self.max_table_width != width {
             self.max_table_width = width;
-            // Reset frozen state since table formatting may change
-            self.frozen = FrozenState::default();
-            self.output.clear();
-            self.open_code = None;
+            // Only tables and mermaid diagrams depend on `max_table_width`. Skipping invalidation
+            // for plain prose / code blocks avoids redundant full re-renders on first paint.
+            if self.source.contains('|') || self.source.contains("mermaid") {
+                self.frozen = FrozenState::default();
+                self.output.clear();
+                self.open_code = None;
+                self.open_fence_fast = None;
+            }
         }
     }
 
@@ -163,7 +240,17 @@ impl StreamingMarkdownRenderer {
             self.frozen = FrozenState::default();
             self.output.clear();
             self.open_code = None;
+            self.open_fence_fast = None;
         }
+    }
+
+    /// Push a complete document into `source` (flushing the LaTeX normalizer) without rendering yet.
+    /// Used for lazy construction of historical or collapsed markdown blocks.
+    pub fn push_complete_deferred(&mut self, text: &str) {
+        let normalized = self.normalizer.push(text);
+        self.source.push_str(&normalized);
+        let flushed = self.normalizer.finish();
+        self.source.push_str(&flushed);
     }
 
     /// Push a new chunk of markdown text (no rendering).
@@ -198,6 +285,75 @@ impl StreamingMarkdownRenderer {
 
     /// Internal: render the unfrozen tail and update frozen state.
     fn rerender_tail(&mut self, syntect: Option<&Syntect>) {
+        if let (Some(syn), Some(fast), Some(oc)) = (
+            syntect,
+            self.open_fence_fast.as_mut(),
+            self.open_code.as_mut(),
+        ) {
+            let body_abs_start = fast.tail_start + fast.start_in_tail;
+            if self.source.len() >= fast.prev_source_len
+                && body_abs_start <= self.source.len()
+                && let Some(prev_body) = self.source.get(body_abs_start..fast.prev_source_len)
+                && let Some(body) = self.source.get(body_abs_start..)
+            {
+                let check_start = prev_body
+                    .rfind('\n')
+                    .map_or(body_abs_start, |p| body_abs_start + p + 1);
+                if let Some(touched) = self.source.get(check_start..)
+                    && !may_contain_closing_fence(touched, fast.fence_char, fast.fence_len)
+                    && let Some((prev_committed, newly_committed, tentative)) =
+                        oc.highlight_open_delta(syn, &fast.fence_info, fast.start_in_tail, body)
+                {
+                    let keep_lines = fast.body_output_line_start + prev_committed;
+                    self.output.lines.truncate(keep_lines);
+                    self.output.line_source_map.truncate(keep_lines);
+                    self.output.hyperlinks.retain(|h| h.line_index < keep_lines);
+
+                    let mut scratch_spans = Vec::new();
+                    let mut line_no = prev_committed;
+                    for hl_line in &newly_committed {
+                        crate::engine::markdown::render::push_highlighted_code_line(
+                            hl_line,
+                            self.style,
+                            fast.body_source_line_start + line_no,
+                            &mut self.output.lines,
+                            &mut self.output.line_source_map,
+                            &mut scratch_spans,
+                        );
+                        line_no += 1;
+                    }
+                    if let Some(hl_line) = tentative.as_ref() {
+                        crate::engine::markdown::render::push_highlighted_code_line(
+                            hl_line,
+                            self.style,
+                            fast.body_source_line_start + line_no,
+                            &mut self.output.lines,
+                            &mut self.output.line_source_map,
+                            &mut scratch_spans,
+                        );
+                    }
+                    let new_slice = self.output.lines.get(keep_lines..).unwrap_or(&[]);
+                    let (extra_links, post_scan_next_id) =
+                        crate::engine::markdown::url_scan::detect_plain_urls_with_offset(
+                            new_slice,
+                            keep_lines,
+                            &self.output.hyperlinks,
+                            fast.next_link_id,
+                        );
+                    if !extra_links.is_empty() {
+                        self.output.hyperlinks.extend(extra_links);
+                        self.output
+                            .hyperlinks
+                            .sort_by_key(|h| (h.line_index, h.column_range.start));
+                        fast.next_link_id = post_scan_next_id;
+                    }
+                    fast.prev_source_len = self.source.len();
+                    return;
+                }
+            }
+            self.open_fence_fast = None;
+        }
+
         // Truncate output to frozen state (discard stale tail)
         self.output.lines.truncate(self.frozen.lines_len);
         self.output.line_source_map.truncate(self.frozen.lines_len);
@@ -309,6 +465,39 @@ impl StreamingMarkdownRenderer {
                 source_bytes: tail_start + cp.source_bytes,
                 next_link_id: post_scan_next_id,
             };
+            self.open_fence_fast = None;
+        } else if let (Some(_), Some(oc)) = (syntect, self.open_code.as_ref())
+            && !oc.fence_info().is_empty()
+            && let Some((fence_char, fence_len)) =
+                detect_open_top_level_fence(tail, oc.start_in_tail())
+        {
+            let body = tail.get(oc.start_in_tail()..).unwrap_or("");
+            let body_lines = if body.is_empty() {
+                0
+            } else {
+                body.split_terminator('\n').count()
+            };
+            if self.output.lines.len() >= frozen_lines + body_lines {
+                let body_output_line_start = self.output.lines.len() - body_lines;
+                let body_source_line_start = tail
+                    .get(..oc.start_in_tail())
+                    .map_or(0, |s| s.bytes().filter(|&b| b == b'\n').count());
+                self.open_fence_fast = Some(OpenFenceFast {
+                    tail_start,
+                    start_in_tail: oc.start_in_tail(),
+                    fence_char,
+                    fence_len,
+                    fence_info: oc.fence_info().to_owned(),
+                    body_output_line_start,
+                    body_source_line_start,
+                    next_link_id: post_scan_next_id,
+                    prev_source_len: self.source.len(),
+                });
+            } else {
+                self.open_fence_fast = None;
+            }
+        } else {
+            self.open_fence_fast = None;
         }
     }
 
@@ -334,6 +523,26 @@ impl StreamingMarkdownRenderer {
         self.frozen.lines_len
     }
 
+    /// Number of output lines at the prefix that are stable across the next streaming chunk
+    /// (frozen lines, plus committed `\n`-terminated lines inside an active top-level open code fence).
+    pub fn stable_lines_count(&self) -> usize {
+        if let (Some(fast), Some(oc)) = (self.open_fence_fast.as_ref(), self.open_code.as_ref()) {
+            (fast.body_output_line_start + oc.committed_lines_len()).min(self.output.lines.len())
+        } else {
+            self.frozen.lines_len
+        }
+    }
+
+    /// Release all rendered output, scratch buffers, and incremental highlighters while keeping
+    /// `source` intact so the block can be transparently re-rendered if scrolled back into view.
+    pub fn evict_render_output(&mut self) {
+        self.output = MarkdownRenderOutput::new();
+        self.buffers = MarkdownBuffers::new();
+        self.frozen = FrozenState::default();
+        self.open_code = None;
+        self.open_fence_fast = None;
+    }
+
     /// Reset the renderer, clearing all accumulated content.
     /// Also resets `max_table_width` to `None` for symmetry with the freshly-constructed state.
     /// Otherwise a later `set_max_table_width(Some(prev_width))` is silently a no-op (no state reset) because the equality check sees no change.
@@ -343,6 +552,7 @@ impl StreamingMarkdownRenderer {
         self.frozen = FrozenState::default();
         self.max_table_width = None;
         self.open_code = None;
+        self.open_fence_fast = None;
         self.normalizer.reset();
     }
 
@@ -356,6 +566,7 @@ impl StreamingMarkdownRenderer {
             self.frozen = FrozenState::default();
             self.output.clear();
             self.open_code = None;
+            self.open_fence_fast = None;
         }
     }
 
@@ -375,52 +586,73 @@ impl StreamingMarkdownRenderer {
     /// `render()` also runs the URL detector and sort, so `finish()` adds nothing those calls didn't already produce.
     pub fn finish(&mut self, syntect: Option<&Syntect>) -> MarkdownRenderView<'_> {
         // Flush any bytes the normalizer held back at the last chunk boundary (e.g. a trailing partial delimiter).
-        // The full re-render must see the complete, normalized source
         let flushed = self.normalizer.finish();
         self.source.push_str(&flushed);
 
-        // Do a full re-render of the entire source, preserving max_table_width.
-        let mut buffers = MarkdownBuffers::new();
-        let (full_output, _, full_next_link_id) = render_markdown_ratatui_with_link_id(
-            &self.source,
-            self.style,
-            self.pretty,
-            &mut buffers,
-            syntect,
-            self.max_table_width,
-            // The full render restarts link IDs at 0, so our counter must also reset to the post-render value
-            0,
-            self.collapse_soft_breaks,
-            // finish() is a full batch re-render: never use the incremental cache.
-            None,
-        );
+        // If we already incrementally rendered this document and nothing in the document could
+        // retroactively change frozen prefix blocks (reference-link definitions `]:` or footnotes `[^`),
+        // finalize via `rerender_tail` so already-highlighted frozen/open code blocks are reused in O(1).
+        let can_finalize_incrementally = !self.output.lines.is_empty()
+            && (self.frozen.source_bytes == 0
+                || (!self.source.contains("]:") && !self.source.contains("[^")));
 
-        self.output = full_output;
+        if can_finalize_incrementally {
+            // Clear `open_fence_fast` so `rerender_tail` performs a full tail parse (emitting
+            // final code_blocks metadata, closing borders, etc.) while still reusing `open_code`.
+            self.open_fence_fast = None;
+            self.rerender_tail(syntect);
+            self.frozen = FrozenState {
+                lines_len: self.output.lines.len(),
+                source_bytes: self.source.len(),
+                next_link_id: self.frozen.next_link_id,
+            };
+        } else {
+            // Do a full re-render of the entire source, preserving max_table_width.
+            let mut buffers = MarkdownBuffers::new();
+            let (full_output, _, full_next_link_id) = render_markdown_ratatui_with_link_id(
+                &self.source,
+                self.style,
+                self.pretty,
+                &mut buffers,
+                syntect,
+                self.max_table_width,
+                // The full render restarts link IDs at 0, so our counter must also reset to the post-render value
+                0,
+                self.collapse_soft_breaks,
+                // finish() cold/full batch re-render: do not reuse stale incremental cache.
+                None,
+            );
 
-        // Scan rendered lines for plain, non-md URLs that pulldown-cmark didn't emit as Tag::Link
-        // Dedup against existing hyperlinks by (line_index, column_range) overlap to avoid double-linking
-        let (extra_links, post_scan_next_id) = crate::engine::markdown::url_scan::detect_plain_urls(
-            &self.output.lines,
-            &self.output.hyperlinks,
-            full_next_link_id,
-        );
-        self.output.hyperlinks.extend(extra_links);
+            self.output = full_output;
 
-        // Sort hyperlinks by (line_index, column_range.start) so downstream consumers see a well-ordered list
-        self.output
-            .hyperlinks
-            .sort_by_key(|h| (h.line_index, h.column_range.start));
+            // Scan rendered lines for plain, non-md URLs that pulldown-cmark didn't emit as Tag::Link
+            // Dedup against existing hyperlinks by (line_index, column_range) overlap to avoid double-linking
+            let (extra_links, post_scan_next_id) =
+                crate::engine::markdown::url_scan::detect_plain_urls(
+                    &self.output.lines,
+                    &self.output.hyperlinks,
+                    full_next_link_id,
+                );
+            self.output.hyperlinks.extend(extra_links);
 
-        // Mark everything as frozen (streaming is complete)
-        self.frozen = FrozenState {
-            lines_len: self.output.lines.len(),
-            source_bytes: self.source.len(),
-            next_link_id: post_scan_next_id,
-        };
+            // Sort hyperlinks by (line_index, column_range.start) so downstream consumers see a well-ordered list
+            self.output
+                .hyperlinks
+                .sort_by_key(|h| (h.line_index, h.column_range.start));
 
-        // Streaming is over: release the highlighter caches (open-block state and closed-fence memo) rather than keep them for the block's lifetime
-        // They are lazily rebuilt if rendering ever resumes
+            // Mark everything as frozen (streaming is complete)
+            self.frozen = FrozenState {
+                lines_len: self.output.lines.len(),
+                source_bytes: self.source.len(),
+                next_link_id: post_scan_next_id,
+            };
+        }
+
+        // Streaming is over: release scratch buffers and highlighter caches rather than keeping
+        // them pinned for the block's lifetime.
+        self.buffers = MarkdownBuffers::new();
         self.open_code = None;
+        self.open_fence_fast = None;
 
         self.output.as_view()
     }

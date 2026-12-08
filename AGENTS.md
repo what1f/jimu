@@ -89,6 +89,10 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
    - **零孤儿进程与控制终端隔离**：所有子进程（`exec_command`、`monitor`、stdio MCP、`command_tools`、`hooks`、`status_line`、TUI `!cmd`）在 Unix 非 PTY 模式下必须通过 `setsid()`（`EPERM` 时回退 `setpgid(0, 0)`）脱离宿主控制终端 `/dev/tty` 并独立成进程组，防止交互式子 shell 抢占前台进程组触发 `SIGTTIN` 挂起宿主 TUI；超时、取消或会话关闭时对整个负进程组发送 `SIGKILL` 并回收句柄。
    - **取消收尾义务**：`Agent` 非流式与流式运行统一走 `SharedRunDriver`；`abort()` 即使在事件流未被外部轮询时也必须推进底层取消收尾，清理未消费的 `steer` 队列，确保紧接着的下一轮调用绝不误报 `Busy`。
    - **网络与文件安全**：Swift `URLSession` 必须使用无痕会话（`ephemeral`、`urlCache = nil`）。`web_fetch` 逐跳检查目标，默认限制为公网访问，仅对域名解析结果放行 `198.18.0.0/15` TUN Fake-IP。ACP 的本地访问许可只覆盖同一协议、主机和端口。IPv4 和 IPv6 链路本地地址始终拦截。本地主机名的解析结果可丢弃 IPv6 链路本地地址，再用剩余地址执行审批和访问。`write`/`edit` 遇到软链接时写入真实目标文件而非破坏软链接本身。
+6. **低内存稳态与零放大热路径**：
+   - **冷会话按偏移按需分页**：`jimu-session` 通过 `EntryLocation` 与 `SessionStore::{load_indexed, append_entry_located, read_entry_at}` 为 JSONL 落盘会话建立轻量元数据索引，压缩后及回合落稳时自动驱逐冷/已落盘消息体（`evict_cold_entries` / `evict_disk_backed_messages`）；`usage_summary`、`context_usage`、`has_messages`、`active_window_message_count` 走元数据零克隆缓存，全量/增量读取通过 `entries()` / `entries_since()` / `active_branch_since()` 按需水合。
+   - **流式增量不整包拷贝**：`AgentEvent::MessageUpdate` 仅携带 `{ delta }`（严禁按 token 克隆整条 `AssistantMessage`）；`jimu-ai` 各线协议适配器在发起网络 `.await` 前主动释放 `Context` 与临时 `serde_json::Value` DOM，避免流式挂起期间保活多份请求副本。
+   - **TUI 语法高亮与滚屏缓存有界可回收**：`jimu-tui` 全局共享单份 `Arc<SyntaxSet>`（所有主题复用，编译语法按 LRU 上限轮换并在空闲 10s 后整体释放，触发平台内存归还 `reclaim_allocator_memory()`）；Inline 提交与 Fullscreen 视口外滚屏条目主动释放排版/Markdown 渲染缓存，流式文本增量按帧合批渲染且绝不在 `MessageUpdate` / `ToolExecutionUpdate` 增量上重算遥测。
 
 ---
 

@@ -186,11 +186,12 @@ pub(crate) fn optional_usize(args: &Value, name: &str) -> Result<Option<usize>, 
 }
 
 pub(crate) fn search_limit(args: &Value) -> Result<usize, String> {
+    const MAX_SEARCH_LIMIT: usize = 10_000;
     let limit = optional_usize(args, "limit")?.unwrap_or(DEFAULT_LIMIT);
     if limit == 0 {
         return Err("limit must be at least 1".into());
     }
-    Ok(limit)
+    Ok(limit.min(MAX_SEARCH_LIMIT))
 }
 
 pub(crate) fn search_walk(

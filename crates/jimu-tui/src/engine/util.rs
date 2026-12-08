@@ -4,6 +4,35 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+/// Hint the platform allocator to return unused freed heap pages back to the OS.
+///
+/// On macOS, `libmalloc` retains freed `Malloc Small` magazine pages as dirty/reclaimable until
+/// pressure relief runs; calling this after releasing large caches (such as compiled `SyntaxSet`
+/// regexes or off-screen scrollback render caches) drops Physical Footprint immediately.
+pub fn reclaim_allocator_memory() {
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: Passing NULL requests pressure relief across all malloc zones; goal = 0
+        // instructs libmalloc to release as many unused pages as possible.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: Standard glibc hint to release free top-of-heap memory back to the kernel.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}
+
 /// Human-readable size in powers of 1024: integral bytes (`512 B`), one
 /// decimal above (`1.5 MB`). Every output fits nine columns.
 pub fn format_bytes(bytes: u64) -> String {

@@ -204,6 +204,12 @@ impl ScrollbackState {
             self.set_commit_scan_cursor(index);
             emit(id, &rows)?;
             self.mark_committed(index);
+            // Entry is now painted into native terminal scrollback; release heavyweight render
+            // caches (cached_output, wrap cache, markdown output/buffers/open_code) immediately.
+            // If the user switches to fullscreen or copies later, caches rebuild transparently.
+            if let Some(entry) = self.get(index) {
+                entry.evict_render_cache();
+            }
             if matches!(mode, DisplayMode::Collapsed | DisplayMode::Truncated) {
                 self.record_committed_for_expand(id);
             }

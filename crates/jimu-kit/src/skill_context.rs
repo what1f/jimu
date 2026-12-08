@@ -1,8 +1,8 @@
 use crate::skills::{Skill, SkillCatalog, escape_xml};
 use jimu_ai::ContentPart;
 use jimu_session::{
-    SessionEntry, SessionEntryPayload, SessionError, SessionManager,
-    context_block_to_agent_message, estimate_agent_message_tokens,
+    SessionEntry, SessionError, SessionManager, context_block_to_agent_message,
+    estimate_agent_message_tokens,
 };
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
@@ -27,35 +27,19 @@ pub struct SkillContextState {
 
 impl SkillContextState {
     pub fn from_branch(session: &SessionManager) -> Self {
-        let branch = session.active_branch();
-        let previous_catalog = branch.iter().rev().find_map(|entry| match &entry.payload {
-            SessionEntryPayload::ContextBlock {
-                name,
-                text,
-                ephemeral: false,
-            } if name == SKILLS_CONTEXT_NAME => Some(text),
-            _ => None,
-        });
-        let entries = branch
-            .iter()
-            .rev()
-            .find_map(|entry| match &entry.payload {
-                SessionEntryPayload::Custom { custom_type, data }
-                    if custom_type == SKILL_STATE_ENTRY =>
-                {
-                    serde_json::from_value::<BTreeMap<String, KnownSkillLocation>>(data.clone())
-                        .ok()
-                        .map(Some)
-                }
-                SessionEntryPayload::Compaction { .. } => Some(None),
-                _ => None,
-            })
-            .flatten();
+        let has_named_context = session
+            .latest_named_context_on_branch(SKILLS_CONTEXT_NAME)
+            .is_some();
+        let entries = session
+            .latest_custom_since_compaction(SKILL_STATE_ENTRY)
+            .and_then(|data| {
+                serde_json::from_value::<BTreeMap<String, KnownSkillLocation>>(data).ok()
+            });
         Self {
             persisted_entries: entries.clone(),
             entries,
             pending_mention: None,
-            has_named_context: previous_catalog.is_some(),
+            has_named_context,
         }
     }
 }

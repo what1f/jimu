@@ -122,9 +122,19 @@ pub(crate) fn process_image_bytes(
         return Err("The image is incomplete or damaged.".into());
     }
 
-    let decoded =
-        image::load_from_memory(bytes).map_err(|e| format!("Could not decode image: {e}"))?;
-    validate_frames(bytes, format).map_err(|e| format!("Could not decode image frame: {e}"))?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(16_384);
+    limits.max_image_height = Some(16_384);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+
+    let mut reader = image::ImageReader::new(Cursor::new(bytes));
+    reader.set_format(format);
+    reader.limits(limits.clone());
+    let decoded = reader
+        .decode()
+        .map_err(|e| format!("Could not decode image: {e}"))?;
+    validate_frames(bytes, format, limits)
+        .map_err(|e| format!("Could not decode image frame: {e}"))?;
     let original = decoded.dimensions();
     let long_side = original.0.max(original.1);
     let mut side = long_side.min(cfg.max_dimension);
@@ -171,20 +181,32 @@ pub(crate) fn process_image_bytes(
     })
 }
 
-// load_from_memory decodes the default image. Check subsequent animation frames before forwarding the original bytes.
-fn validate_frames(bytes: &[u8], format: ImageFormat) -> image::ImageResult<()> {
+// Validate animation frames under explicit memory/frame caps before forwarding original bytes.
+fn validate_frames(
+    bytes: &[u8],
+    format: ImageFormat,
+    limits: image::Limits,
+) -> image::ImageResult<()> {
+    use image::ImageDecoder;
+    const MAX_VALIDATED_FRAMES: usize = 256;
     let input = Cursor::new(bytes);
     let mut frames = match format {
-        ImageFormat::Gif => image::codecs::gif::GifDecoder::new(input)?.into_frames(),
+        ImageFormat::Gif => {
+            let mut decoder = image::codecs::gif::GifDecoder::new(input)?;
+            decoder.set_limits(limits)?;
+            decoder.into_frames()
+        }
         ImageFormat::WebP => {
-            let decoder = image::codecs::webp::WebPDecoder::new(input)?;
+            let mut decoder = image::codecs::webp::WebPDecoder::new(input)?;
+            decoder.set_limits(limits)?;
             if !decoder.has_animation() {
                 return Ok(());
             }
             decoder.into_frames()
         }
         ImageFormat::Png => {
-            let decoder = image::codecs::png::PngDecoder::new(input)?;
+            let mut decoder = image::codecs::png::PngDecoder::new(input)?;
+            decoder.set_limits(limits)?;
             if !decoder.is_apng()? {
                 return Ok(());
             }
@@ -192,5 +214,8 @@ fn validate_frames(bytes: &[u8], format: ImageFormat) -> image::ImageResult<()> 
         }
         _ => return Ok(()),
     };
-    frames.try_for_each(|frame| frame.map(drop))
+    for frame in frames.by_ref().take(MAX_VALIDATED_FRAMES) {
+        let _ = frame?;
+    }
+    Ok(())
 }

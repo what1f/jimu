@@ -254,7 +254,6 @@ pub enum AgentEvent {
         message: AgentMessage,
     },
     MessageUpdate {
-        message: AssistantMessage,
         assistant_message_event: AssistantMessageEvent,
     },
     MessageEnd {

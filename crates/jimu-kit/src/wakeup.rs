@@ -165,11 +165,18 @@ pub struct BackgroundEventSender {
     state: Arc<Mutex<InboxState>>,
 }
 
+/// Maximum queued background notifications retained while paused or busy before dropping oldest.
+const MAX_PENDING_NOTIFICATIONS: usize = 256;
+
 impl BackgroundEventSender {
     /// Enqueue a notification. Wake subscribers when a background turn can start.
     pub fn send(&self, notification: BackgroundNotification) {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let was_ready = state.ready();
+        if state.pending.len() >= MAX_PENDING_NOTIFICATIONS {
+            let excess = state.pending.len() + 1 - MAX_PENDING_NOTIFICATIONS;
+            state.pending.drain(..excess);
+        }
         state.pending.push(notification);
         state.notify_if_ready(was_ready);
     }

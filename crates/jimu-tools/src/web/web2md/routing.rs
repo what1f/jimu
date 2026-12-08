@@ -78,6 +78,11 @@ pub struct ParseContext {
 }
 
 impl ParseContext {
+    pub async fn take_document(&mut self) -> Result<Dom, Web2MdError> {
+        let _ = self.document().await?;
+        self.dom.take().ok_or(Web2MdError::NotHtml)
+    }
+
     pub async fn document(&mut self) -> Result<&Dom, Web2MdError> {
         if self.dom.is_none() {
             let page = self.download().await?;
@@ -286,7 +291,7 @@ impl Web2Md {
                 return Ok(Some(document));
             }
         }
-        let dom = context.document().await?;
+        let dom = context.take_document().await?;
         Ok(generic::extract(dom))
     }
 }

@@ -327,6 +327,47 @@ fn blockquote_prefix_len(flat: &str) -> usize {
     len
 }
 
+/// Fast-path line display width check without allocating `flat: String` or calling `textwrap`.
+fn try_single_line_fast_path<'a>(
+    line: &'a Line<'a>,
+    rt_opts: &RtOptions<'a>,
+    initial_width_available: usize,
+) -> Option<(Vec<Line<'a>>, Vec<Option<String>>)> {
+    let mut total_width = 0usize;
+    let mut has_any = false;
+    let mut ends_with_space = false;
+    for span in &line.spans {
+        let s = span.content.as_ref();
+        if s.is_empty() {
+            continue;
+        }
+        has_any = true;
+        if s.as_bytes()
+            .iter()
+            .any(|&b| b == b'\n' || b == b'\r' || b == b'\t')
+        {
+            return None;
+        }
+        total_width += unicode_width::UnicodeWidthStr::width(s);
+        if total_width > initial_width_available {
+            return None;
+        }
+        ends_with_space = s.ends_with(' ');
+    }
+    if !has_any || ends_with_space {
+        return None;
+    }
+    if rt_opts.initial_indent.spans.is_empty() {
+        Some((vec![line.clone()], vec![None]))
+    } else {
+        let mut out = rt_opts.initial_indent.clone();
+        out.style = line.style;
+        out.alignment = line.alignment;
+        out.spans.extend(line.spans.iter().cloned());
+        Some((vec![out], vec![None]))
+    }
+}
+
 /// First line is `None`. Continuation joiners are the exact substring skipped at the wrap boundary (often spaces, possibly empty).
 pub fn word_wrap_line_with_joiners<'a, O>(
     line: &'a Line<'a>,
@@ -341,6 +382,16 @@ where
     if is_table_line(line) {
         let fitted = fit_line_to_width(line.clone(), rt_opts.width);
         return (vec![fitted], vec![None]);
+    }
+
+    let initial_width_available = rt_opts
+        .width
+        .saturating_sub(rt_opts.initial_indent.width())
+        .max(1);
+
+    // Fast path: 85–95% of code and short prose lines fit on a single line with no wrap needed.
+    if let Some(fast) = try_single_line_fast_path(line, &rt_opts, initial_width_available) {
+        return fast;
     }
 
     let (flat, span_bounds) = flatten_line_and_bounds(line);
@@ -365,10 +416,6 @@ where
     let mut joiners: Vec<Option<String>> = Vec::new();
 
     // The first output line uses the initial indent and a reduced available width.
-    let initial_width_available = opts
-        .width
-        .saturating_sub(rt_opts.initial_indent.width())
-        .max(1);
     let initial_wrapped = wrap_ranges_trim(&flat, opts.clone().width(initial_width_available));
     let Some(first_line_range) = initial_wrapped.first() else {
         out.push(rt_opts.initial_indent.clone());
@@ -397,6 +444,12 @@ where
         None => 0,
     };
     let joiner_end = base.saturating_add(skip_leading_spaces);
+    let Some(remaining) = flat.get(joiner_end..) else {
+        return (out, joiners);
+    };
+    if remaining.is_empty() {
+        return (out, joiners);
+    }
     let joiner_first = match flat.get(base..joiner_end) {
         Some(s) => s.to_string(),
         None => String::new(),
@@ -407,9 +460,30 @@ where
         .width
         .saturating_sub(rt_opts.subsequent_indent.width())
         .max(1);
-    let Some(remaining) = flat.get(base..) else {
+
+    // When initial and subsequent widths match, reuse `initial_wrapped[1..]` directly instead of
+    // running `textwrap::wrap` a second time over the rest of the line.
+    if subsequent_width_available == initial_width_available && initial_wrapped.len() > 1 {
+        let mut prev_end = first_line_range.end;
+        for r in initial_wrapped.iter().skip(1) {
+            if r.is_empty() {
+                continue;
+            }
+            let joiner = flat.get(prev_end..r.start).unwrap_or("").to_string();
+            prev_end = r.end;
+            let subsequent_line = build_wrapped_line_from_range(
+                rt_opts.subsequent_indent.clone(),
+                line,
+                &span_bounds,
+                r,
+                &mut span_cursor,
+            );
+            out.push(subsequent_line);
+            joiners.push(Some(joiner));
+        }
         return (out, joiners);
-    };
+    }
+
     let remaining_wrapped = wrap_ranges_trim(remaining, opts.width(subsequent_width_available));
 
     let mut prev_end = 0usize;
@@ -501,6 +575,41 @@ where
         let (wrapped, wrapped_joiners) = word_wrap_line_with_joiners(line_input.as_ref(), opts);
         for (l, j) in wrapped.into_iter().zip(wrapped_joiners) {
             out.push(super::line_utils::line_to_static(&l));
+            joiners.push(j);
+        }
+    }
+
+    (out, joiners)
+}
+
+/// Zero-intermediate-clone variant of [`word_wrap_lines_with_joiners`] for `&[Line<'static>]`
+/// slices (avoids `.to_vec()` + `line_to_static` double-cloning on every wrap pass).
+pub fn word_wrap_static_slice_with_joiners(
+    lines: &[Line<'static>],
+    width: usize,
+) -> (Vec<Line<'static>>, Vec<Option<String>>) {
+    let base_opts: RtOptions<'static> = width.into();
+    let mut out: Vec<Line<'static>> = Vec::with_capacity(lines.len());
+    let mut joiners: Vec<Option<String>> = Vec::with_capacity(lines.len());
+
+    for line in lines {
+        let (wrapped, wrapped_joiners) = word_wrap_line_with_joiners(line, base_opts.clone());
+        for (l, j) in wrapped.into_iter().zip(wrapped_joiners) {
+            // Convert any borrowed Cow spans (from `slice_line_spans`) to owned `'static` spans,
+            // while moving already-owned `'static` spans without re-allocating.
+            let owned_spans: Vec<Span<'static>> = l
+                .spans
+                .into_iter()
+                .map(|s| Span {
+                    style: s.style,
+                    content: Cow::Owned(s.content.into_owned()),
+                })
+                .collect();
+            out.push(Line {
+                style: l.style,
+                alignment: l.alignment,
+                spans: owned_spans,
+            });
             joiners.push(j);
         }
     }

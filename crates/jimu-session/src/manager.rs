@@ -1,11 +1,12 @@
 use crate::compaction::{
     CompactionConfig, CompactionInput, CompactionOutput, CompactionResult, CompactionStrategy,
     ContextTokenEstimate, ContextUsage, DefaultCompactionStrategy, cap_summary_length,
-    compaction_threshold, effective_reserve_tokens, estimate_context_tokens,
-    estimate_context_tokens_for_model, select_first_kept_entry_id, should_compact,
+    compaction_threshold, effective_reserve_tokens, estimate_agent_message_tokens,
+    estimate_context_tokens_for_model, estimate_server_tools_tokens, select_first_kept_entry_id,
+    should_compact,
 };
 use crate::error::SessionError;
-use crate::store::{MemorySessionStore, SessionStore};
+use crate::store::{EntryLocation, MemorySessionStore, SessionStore};
 use crate::types::{
     CURRENT_SESSION_VERSION, CompactionCheckpoint, ModelUsageSummary, ReconstructedContext,
     SessionEntry, SessionEntryPayload, SessionEvent, SessionHeader, SessionModelMetadata,
@@ -14,14 +15,14 @@ use crate::types::{
 };
 use jimu_agent::AgentMessage;
 use jimu_ai::{
-    ContentPart, Message, Model, SimpleStreamOptions, StreamProvider, TextContent, ThinkingLevel,
-    ToolDefinition, UserMessage,
+    ContentPart, Message, Model, SimpleStreamOptions, StopReason, StreamProvider, TextContent,
+    ThinkingLevel, ToolDefinition, Usage, UserMessage,
 };
 use serde_json::Value;
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
-use std::sync::Arc;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use uuid::Uuid;
 
 /// Identifier returned by [`SessionManager::subscribe`].
@@ -101,10 +102,258 @@ enum PendingEphemeral {
     Meta(Vec<ContentPart>),
 }
 
+/// Lightweight per-entry index metadata kept permanently in RAM (~120 B/entry) so usage summaries,
+/// token estimates, context utilization, and compaction checks run in O(branch) with zero cloning
+/// and zero disk reads even after heavyweight pre-compaction or idle message payloads are evicted.
+#[derive(Debug, Clone)]
+struct EntryMeta {
+    is_message: bool,
+    is_compaction: bool,
+    is_system_baseline: bool,
+    is_evictable: bool,
+    /// True if this entry emits a message into `reconstruct_context().messages`
+    /// (`Message` or `ContextBlock`).
+    emits_message: bool,
+    /// Local token estimate of this entry's LLM-visible message (or baseline/compaction message).
+    estimated_tokens: u64,
+    /// For non-aborted, non-error assistant messages with reported usage: `(reported, output_tokens)`.
+    assistant_anchor: Option<(u64, u64)>,
+    /// Usage record on Assistant message or Compaction entry (for `usage_summary`).
+    usage: Option<Usage>,
+    /// Model ID on Assistant message or `ModelChange` entry.
+    model_id: Option<String>,
+    is_model_change: bool,
+    is_assistant: bool,
+    compaction_first_kept: Option<String>,
+}
+
+impl EntryMeta {
+    fn from_payload(payload: &SessionEntryPayload, timestamp: u64) -> Self {
+        match payload {
+            SessionEntryPayload::SystemBaseline {
+                system_prompt,
+                tools,
+            } => {
+                let msg = baseline_to_system_message(system_prompt, tools, timestamp);
+                Self {
+                    is_message: false,
+                    is_compaction: false,
+                    is_system_baseline: true,
+                    is_evictable: false,
+                    emits_message: false,
+                    estimated_tokens: estimate_agent_message_tokens(&msg),
+                    assistant_anchor: None,
+                    usage: None,
+                    model_id: None,
+                    is_model_change: false,
+                    is_assistant: false,
+                    compaction_first_kept: None,
+                }
+            }
+            SessionEntryPayload::Message { message } => {
+                let est = estimate_agent_message_tokens(message);
+                let mut assistant_anchor = None;
+                let mut usage = None;
+                let mut model_id = None;
+                let mut is_assistant = false;
+                if let AgentMessage::Llm(Message::Assistant(a)) = message {
+                    is_assistant = true;
+                    usage = Some(a.usage.clone());
+                    if !a.model.is_empty() {
+                        model_id = Some(a.model.clone());
+                    }
+                    if a.stop_reason != StopReason::Aborted && a.stop_reason != StopReason::Error {
+                        let prompt_sum = a
+                            .usage
+                            .input
+                            .saturating_add(a.usage.cache_read)
+                            .saturating_add(a.usage.cache_write);
+                        let (reported, assistant_output) = if prompt_sum > 0 {
+                            let out = if a.usage.output > 0 {
+                                a.usage.output
+                            } else {
+                                est
+                            };
+                            (prompt_sum, out)
+                        } else if a.usage.total_tokens > 0 {
+                            (a.usage.total_tokens, 0)
+                        } else {
+                            (0, 0)
+                        };
+                        if reported > 0 {
+                            assistant_anchor = Some((reported, assistant_output));
+                        }
+                    }
+                }
+                Self {
+                    is_message: true,
+                    is_compaction: false,
+                    is_system_baseline: false,
+                    is_evictable: true,
+                    emits_message: true,
+                    estimated_tokens: est,
+                    assistant_anchor,
+                    usage,
+                    model_id,
+                    is_model_change: false,
+                    is_assistant,
+                    compaction_first_kept: None,
+                }
+            }
+            SessionEntryPayload::ContextBlock {
+                name,
+                text,
+                ephemeral,
+            } => {
+                let msg = context_block_to_agent_message(name, text, timestamp);
+                Self {
+                    is_message: false,
+                    is_compaction: false,
+                    is_system_baseline: false,
+                    // Keep persistent named context blocks hot (tiny, needed for branch tracking);
+                    // allow evicting ephemeral context blocks (e.g. expanded skill/tool blobs).
+                    is_evictable: *ephemeral,
+                    emits_message: true,
+                    estimated_tokens: estimate_agent_message_tokens(&msg),
+                    assistant_anchor: None,
+                    usage: None,
+                    model_id: None,
+                    is_model_change: false,
+                    is_assistant: false,
+                    compaction_first_kept: None,
+                }
+            }
+            SessionEntryPayload::Compaction {
+                summary,
+                first_kept_entry_id,
+                usage,
+                ..
+            } => {
+                let msg = compaction_summary_to_agent_message(summary, timestamp);
+                Self {
+                    is_message: false,
+                    is_compaction: true,
+                    is_system_baseline: false,
+                    is_evictable: false,
+                    emits_message: false,
+                    estimated_tokens: estimate_agent_message_tokens(&msg),
+                    assistant_anchor: None,
+                    usage: usage.clone(),
+                    model_id: None,
+                    is_model_change: false,
+                    is_assistant: false,
+                    compaction_first_kept: Some(first_kept_entry_id.clone()),
+                }
+            }
+            SessionEntryPayload::ModelChange { model_id, .. } => Self {
+                is_message: false,
+                is_compaction: false,
+                is_system_baseline: false,
+                is_evictable: false,
+                emits_message: false,
+                estimated_tokens: 0,
+                assistant_anchor: None,
+                usage: None,
+                model_id: (!model_id.is_empty()).then(|| model_id.clone()),
+                is_model_change: true,
+                is_assistant: false,
+                compaction_first_kept: None,
+            },
+            SessionEntryPayload::ThinkingChange { .. } => Self {
+                is_message: false,
+                is_compaction: false,
+                is_system_baseline: false,
+                is_evictable: false,
+                emits_message: false,
+                estimated_tokens: 0,
+                assistant_anchor: None,
+                usage: None,
+                model_id: None,
+                is_model_change: false,
+                is_assistant: false,
+                compaction_first_kept: None,
+            },
+            SessionEntryPayload::Custom { .. } => Self {
+                is_message: false,
+                is_compaction: false,
+                is_system_baseline: false,
+                is_evictable: true,
+                emits_message: false,
+                estimated_tokens: 0,
+                assistant_anchor: None,
+                usage: None,
+                model_id: None,
+                is_model_change: false,
+                is_assistant: false,
+                compaction_first_kept: None,
+            },
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct EntrySlot {
+    id: String,
+    parent_id: Option<String>,
+    timestamp: u64,
+    location: Option<EntryLocation>,
+    meta: EntryMeta,
+    payload: Option<SessionEntryPayload>,
+}
+
+impl EntrySlot {
+    fn from_entry(entry: SessionEntry, location: Option<EntryLocation>) -> Self {
+        let meta = EntryMeta::from_payload(&entry.payload, entry.timestamp);
+        Self {
+            id: entry.id,
+            parent_id: entry.parent_id,
+            timestamp: entry.timestamp,
+            location,
+            meta,
+            payload: Some(entry.payload),
+        }
+    }
+
+    fn materialize(&self, store: &dyn SessionStore) -> SessionEntry {
+        if let Some(payload) = &self.payload {
+            return SessionEntry {
+                id: self.id.clone(),
+                parent_id: self.parent_id.clone(),
+                timestamp: self.timestamp,
+                payload: payload.clone(),
+            };
+        }
+        if let Some(loc) = self.location
+            && let Ok(entry) = store.read_entry_at(loc)
+        {
+            return entry;
+        }
+        // Unreachable for healthy stores; return an empty custom tombstone if disk disappeared.
+        SessionEntry {
+            id: self.id.clone(),
+            parent_id: self.parent_id.clone(),
+            timestamp: self.timestamp,
+            payload: SessionEntryPayload::Custom {
+                custom_type: "evicted_missing".to_string(),
+                data: Value::Null,
+            },
+        }
+    }
+
+    fn evict(&mut self) -> bool {
+        if self.location.is_some() && self.meta.is_evictable && self.payload.is_some() {
+            self.payload = None;
+            true
+        } else {
+            false
+        }
+    }
+}
+
 pub struct SessionManager {
     store: Arc<dyn SessionStore>,
     header: SessionHeader,
-    entries: Vec<SessionEntry>,
+    entries: Vec<EntrySlot>,
     by_id: HashMap<String, usize>,
     leaf_id: Option<String>,
 
@@ -123,6 +372,10 @@ pub struct SessionManager {
 
     listeners: Vec<(SessionSubscriptionId, SessionListener)>,
     next_sub_id: AtomicU64,
+
+    /// Memoized `usage_summary()` and base `estimate_tokens_fast(None)` invalidated on `append_payload` / `fork`.
+    cached_usage_summary: Mutex<Option<SessionUsageSummary>>,
+    cached_base_tokens: Mutex<Option<(ContextTokenEstimate, bool, usize)>>,
 }
 
 impl SessionManager {
@@ -134,7 +387,7 @@ impl SessionManager {
     /// Open an existing store (replaying entries and setting `leaf_id` to the latest entry) or
     /// initialize a new session with `SessionHeader` + `SystemBaseline`.
     pub fn open(store: Arc<dyn SessionStore>, config: SessionConfig) -> Result<Self, SessionError> {
-        let (existing_header, existing_entries) = store.load()?;
+        let (existing_header, existing_entries) = store.load_indexed()?;
 
         let header = match existing_header {
             Some(h) => h,
@@ -155,10 +408,12 @@ impl SessionManager {
         };
 
         let mut by_id = HashMap::with_capacity(existing_entries.len());
-        for (idx, entry) in existing_entries.iter().enumerate() {
+        let mut slots = Vec::with_capacity(existing_entries.len());
+        for (idx, (entry, location)) in existing_entries.into_iter().enumerate() {
             by_id.insert(entry.id.clone(), idx);
+            slots.push(EntrySlot::from_entry(entry, location));
         }
-        let leaf_id = existing_entries.last().map(|e| e.id.clone());
+        let leaf_id = slots.last().map(|e| e.id.clone());
 
         let strategy = config
             .compaction_strategy
@@ -167,7 +422,7 @@ impl SessionManager {
         let mut manager = Self {
             store,
             header,
-            entries: existing_entries,
+            entries: slots,
             by_id,
             leaf_id,
             desired_context: Vec::new(),
@@ -178,6 +433,8 @@ impl SessionManager {
             compaction_strategy: strategy,
             listeners: Vec::new(),
             next_sub_id: AtomicU64::new(1),
+            cached_usage_summary: Mutex::new(None),
+            cached_base_tokens: Mutex::new(None),
         };
 
         if manager.entries.is_empty() {
@@ -187,6 +444,7 @@ impl SessionManager {
             })?;
         } else {
             manager.rebuild_context_tracking_from_branch();
+            manager.evict_cold_entries();
         }
 
         Ok(manager)
@@ -206,12 +464,224 @@ impl SessionManager {
         self.leaf_id.as_deref()
     }
 
-    pub fn entries(&self) -> &[SessionEntry] {
-        &self.entries
+    /// Total number of entries in the session tree (O(1), zero disk I/O).
+    pub fn entry_count(&self) -> usize {
+        self.entries.len()
     }
 
-    pub fn entry(&self, id: &str) -> Option<&SessionEntry> {
-        self.by_id.get(id).map(|&idx| &self.entries[idx])
+    /// Whether any entry in the session tree is a `Message` (O(N), zero clones, zero disk I/O).
+    pub fn has_messages(&self) -> bool {
+        self.entries.iter().any(|slot| slot.meta.is_message)
+    }
+
+    /// Whether any entry in the session tree is a `SystemBaseline` (O(N), zero clones, zero disk I/O).
+    pub fn has_system_baseline(&self) -> bool {
+        self.entries.iter().any(|slot| slot.meta.is_system_baseline)
+    }
+
+    /// Return the latest persistent `ContextBlock` text for `name` along the active branch without
+    /// hydrating or cloning any `Message` payloads.
+    pub fn latest_named_context_on_branch(&self, name: &str) -> Option<String> {
+        for idx in self.active_branch_indices().into_iter().rev() {
+            if let Some(SessionEntryPayload::ContextBlock {
+                name: block_name,
+                text,
+                ephemeral: false,
+            }) = &self.entries[idx].payload
+                && block_name == name
+            {
+                return Some(text.clone());
+            }
+        }
+        None
+    }
+
+    /// Return the latest `Custom` payload matching `custom_type` on the active branch since the
+    /// latest `Compaction` (returning `None` if a compaction occurs more recently), without
+    /// hydrating or cloning any `Message` payloads.
+    pub fn latest_custom_since_compaction(&self, custom_type: &str) -> Option<Value> {
+        for idx in self.active_branch_indices().into_iter().rev() {
+            let slot = &self.entries[idx];
+            if slot.meta.is_compaction {
+                return None;
+            }
+            if slot.meta.is_message || slot.meta.is_system_baseline || slot.meta.is_model_change {
+                continue;
+            }
+            let owned_payload;
+            let payload = if let Some(p) = &slot.payload {
+                p
+            } else {
+                owned_payload = slot.materialize(self.store.as_ref()).payload;
+                &owned_payload
+            };
+            if let SessionEntryPayload::Custom {
+                custom_type: ct,
+                data,
+            } = payload
+                && ct == custom_type
+            {
+                return Some(data.clone());
+            }
+        }
+        None
+    }
+
+    /// Return the latest `SystemBaseline` tool definitions along the active branch without
+    /// reconstructing or cloning any `Message` payloads.
+    pub fn latest_baseline_tools(&self) -> Vec<ToolDefinition> {
+        for idx in self.active_branch_indices().into_iter().rev() {
+            if let Some(SessionEntryPayload::SystemBaseline { tools, .. }) =
+                &self.entries[idx].payload
+            {
+                return tools.clone();
+            }
+        }
+        Vec::new()
+    }
+
+    /// Number of LLM-visible messages in the active post-compaction window (zero clones, zero disk I/O).
+    pub fn active_window_message_count(&self) -> usize {
+        let branch = self.active_branch_indices();
+        let latest_comp = branch
+            .iter()
+            .rposition(|&idx| self.entries[idx].meta.is_compaction);
+        let mut count = 1usize; // SystemBaseline at index 0
+        if let Some(comp_pos) = latest_comp {
+            count += 1; // Compaction summary message
+            let first_kept = self.entries[branch[comp_pos]]
+                .meta
+                .compaction_first_kept
+                .as_deref()
+                .unwrap_or("");
+            if !first_kept.is_empty()
+                && let Some(kept_start) = branch[..comp_pos]
+                    .iter()
+                    .position(|&idx| self.entries[idx].id == first_kept)
+            {
+                count += branch[kept_start..comp_pos]
+                    .iter()
+                    .filter(|&&idx| self.entries[idx].meta.emits_message)
+                    .count();
+            }
+            count += branch[comp_pos + 1..]
+                .iter()
+                .filter(|&&idx| self.entries[idx].meta.emits_message)
+                .count();
+        } else {
+            count += branch
+                .iter()
+                .filter(|&&idx| self.entries[idx].meta.emits_message)
+                .count();
+        }
+        count
+    }
+
+    /// Return all session entries in write order, transparently hydrating any cold disk-backed
+    /// payloads on demand.
+    pub fn entries(&self) -> Vec<SessionEntry> {
+        self.entries
+            .iter()
+            .map(|slot| slot.materialize(self.store.as_ref()))
+            .collect()
+    }
+
+    /// Return entries appended strictly after `since_id` (or all entries if `since_id` is `None`),
+    /// hydrating ONLY the returned slice from disk.
+    pub fn entries_since(&self, since_id: Option<&str>) -> Vec<SessionEntry> {
+        let slice = match since_id {
+            Some(id) => match self.by_id.get(id) {
+                Some(&idx) => &self.entries[idx + 1..],
+                None => return Vec::new(),
+            },
+            None => &self.entries[..],
+        };
+        slice
+            .iter()
+            .map(|slot| slot.materialize(self.store.as_ref()))
+            .collect()
+    }
+
+    /// Walk backwards from the active leaf until `stop_at_id` (exclusive), hydrating ONLY the
+    /// entries in that suffix and returning them in reverse chronological order (leaf first).
+    pub fn active_branch_since(&self, stop_at_id: Option<&str>) -> Vec<SessionEntry> {
+        let mut out = Vec::new();
+        let mut cursor = self.leaf_id.as_deref();
+        while let Some(id) = cursor {
+            if stop_at_id == Some(id) {
+                break;
+            }
+            let Some(&idx) = self.by_id.get(id) else {
+                break;
+            };
+            let slot = &self.entries[idx];
+            out.push(slot.materialize(self.store.as_ref()));
+            cursor = slot.parent_id.as_deref();
+        }
+        out
+    }
+
+    /// Look up a single entry by ID, hydrating from disk on demand if cold.
+    pub fn entry(&self, id: &str) -> Option<SessionEntry> {
+        self.by_id
+            .get(id)
+            .map(|&idx| self.entries[idx].materialize(self.store.as_ref()))
+    }
+
+    /// Evict heavyweight payloads (`Message`, `Custom`, ephemeral `ContextBlock`) for all
+    /// disk-backed entries outside the active post-compaction window (pre-compaction history and
+    /// inactive sibling branches). Hydrated transparently from JSONL on demand.
+    pub fn evict_cold_entries(&mut self) -> usize {
+        let branch = self.active_branch_indices();
+        let mut hot: HashSet<usize> = HashSet::new();
+        if let Some(comp_pos) = branch
+            .iter()
+            .rposition(|&idx| self.entries[idx].meta.is_compaction)
+        {
+            let first_kept = self.entries[branch[comp_pos]]
+                .meta
+                .compaction_first_kept
+                .as_deref()
+                .unwrap_or("");
+            if !first_kept.is_empty()
+                && let Some(kept_start) = branch[..comp_pos]
+                    .iter()
+                    .position(|&idx| self.entries[idx].id == first_kept)
+            {
+                for &idx in &branch[kept_start..comp_pos] {
+                    hot.insert(idx);
+                }
+            }
+            for &idx in &branch[comp_pos + 1..] {
+                hot.insert(idx);
+            }
+        } else {
+            for &idx in &branch {
+                hot.insert(idx);
+            }
+        }
+        let mut evicted = 0usize;
+        for (idx, slot) in self.entries.iter_mut().enumerate() {
+            if !hot.contains(&idx) && slot.evict() {
+                evicted += 1;
+            }
+        }
+        evicted
+    }
+
+    /// Evict ALL disk-backed heavyweight payloads (including active-window `Message` payloads) so
+    /// hosts that already hold the active message list in `Agent` avoid storing a 2nd copy in RAM.
+    /// Metadata (`usage_summary`, `context_usage`, `estimate_tokens`, `needs_compaction`) stays hot
+    /// and payloads hydrate transparently from JSONL whenever `reconstruct_context`/`fork`/`entries`
+    /// is called.
+    pub fn evict_disk_backed_messages(&mut self) -> usize {
+        let mut evicted = 0usize;
+        for slot in &mut self.entries {
+            if slot.evict() {
+                evicted += 1;
+            }
+        }
+        evicted
     }
 
     pub fn compaction_config(&self) -> &CompactionConfig {
@@ -261,14 +731,28 @@ impl SessionManager {
             timestamp: now_ms(),
             payload,
         };
-        self.store.append_entry(&entry)?;
+        let location = self.store.append_entry_located(&entry)?;
         let idx = self.entries.len();
         self.by_id.insert(entry.id.clone(), idx);
         self.leaf_id = Some(entry.id.clone());
-        self.entries.push(entry.clone());
-        self.emit(SessionEvent::EntryAppended {
-            entry: entry.clone(),
-        });
+        let mut slot = EntrySlot::from_entry(entry.clone(), location);
+        // If backed by a random-access store (JSONL), we can keep freshly appended messages hot
+        // until compaction/idle eviction, or keep small metadata hot unconditionally.
+        let _ = &mut slot;
+        self.entries.push(slot);
+        *self
+            .cached_usage_summary
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .cached_base_tokens
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        if !self.listeners.is_empty() {
+            self.emit(SessionEvent::EntryAppended {
+                entry: entry.clone(),
+            });
+        }
         Ok(entry)
     }
 
@@ -452,12 +936,43 @@ impl SessionManager {
         }
         let from_leaf_id = self.leaf_id.clone();
         self.leaf_id = Some(entry_id.to_string());
+        *self
+            .cached_usage_summary
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = None;
+        *self
+            .cached_base_tokens
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner()) = None;
         self.rebuild_context_tracking_from_branch();
         self.emit(SessionEvent::Forked {
             from_leaf_id,
             to_leaf_id: entry_id.to_string(),
         });
         Ok(())
+    }
+
+    fn branch_indices_to(&self, target_id: Option<&str>) -> Vec<usize> {
+        let mut path = Vec::new();
+        let mut current = target_id;
+        let mut guard_steps = 0;
+        while let Some(id) = current {
+            let Some(&idx) = self.by_id.get(id) else {
+                break;
+            };
+            path.push(idx);
+            current = self.entries[idx].parent_id.as_deref();
+            guard_steps += 1;
+            if guard_steps > self.entries.len() {
+                break;
+            }
+        }
+        path.reverse();
+        path
+    }
+
+    fn active_branch_indices(&self) -> Vec<usize> {
+        self.branch_indices_to(self.leaf_id.as_deref())
     }
 
     /// Return the linear entry path from root to `leaf_id` (inclusive).
@@ -467,23 +982,10 @@ impl SessionManager {
 
     /// Return the linear entry path from root to the given entry ID (inclusive).
     pub fn branch_to(&self, target_id: Option<&str>) -> Vec<SessionEntry> {
-        let mut path = Vec::new();
-        let mut current = target_id;
-        let mut guard_steps = 0;
-        while let Some(id) = current {
-            let Some(&idx) = self.by_id.get(id) else {
-                break;
-            };
-            let entry = &self.entries[idx];
-            path.push(entry.clone());
-            current = entry.parent_id.as_deref();
-            guard_steps += 1;
-            if guard_steps > self.entries.len() {
-                break;
-            }
-        }
-        path.reverse();
-        path
+        self.branch_indices_to(target_id)
+            .into_iter()
+            .map(|idx| self.entries[idx].materialize(self.store.as_ref()))
+            .collect()
     }
 
     /// Build a defensive copy of the full session branch tree.
@@ -498,16 +1000,17 @@ impl SessionManager {
 
         fn build_node(
             idx: usize,
-            entries: &[SessionEntry],
+            entries: &[EntrySlot],
+            store: &dyn SessionStore,
             children_map: &HashMap<Option<&str>, Vec<usize>>,
         ) -> SessionTreeNode {
-            let entry = entries[idx].clone();
+            let entry = entries[idx].materialize(store);
             let children = children_map
                 .get(&Some(entry.id.as_str()))
                 .map(|child_indices| {
                     child_indices
                         .iter()
-                        .map(|&c_idx| build_node(c_idx, entries, children_map))
+                        .map(|&c_idx| build_node(c_idx, entries, store, children_map))
                         .collect()
                 })
                 .unwrap_or_default();
@@ -519,7 +1022,9 @@ impl SessionManager {
             .map(|roots| {
                 roots
                     .iter()
-                    .map(|&r_idx| build_node(r_idx, &self.entries, &children_map))
+                    .map(|&r_idx| {
+                        build_node(r_idx, &self.entries, self.store.as_ref(), &children_map)
+                    })
                     .collect()
             })
             .unwrap_or_default()
@@ -536,7 +1041,7 @@ impl SessionManager {
     ///   appended after the compaction (never stacking old summaries).
     /// - `ContextBlock` entries render as `<system-reminder name="{name}">\n{text}\n</system-reminder>`.
     pub fn reconstruct_context(&self) -> ReconstructedContext {
-        let branch = self.active_branch();
+        let branch_indices = self.active_branch_indices();
 
         let mut system_prompt = String::new();
         let mut tools: Vec<ToolDefinition> = Vec::new();
@@ -551,20 +1056,30 @@ impl SessionManager {
             .initial_thinking
             .map(|level| (level, self.header.initial_fast.unwrap_or(false)));
         let mut all_branch_context_blocks: BTreeMap<String, String> = BTreeMap::new();
-        let mut latest_compaction_idx: Option<usize> = None;
+        let mut latest_compaction_pos: Option<usize> = None;
 
-        for (idx, entry) in branch.iter().enumerate() {
-            match &entry.payload {
+        // First pass reads ONLY non-evictable metadata entries (SystemBaseline, ModelChange,
+        // ThinkingChange, persistent ContextBlock, Compaction) — zero pre-compaction message reads.
+        for (pos, &slot_idx) in branch_indices.iter().enumerate() {
+            let slot = &self.entries[slot_idx];
+            if slot.meta.is_compaction {
+                latest_compaction_pos = Some(pos);
+                continue;
+            }
+            let Some(payload) = &slot.payload else {
+                continue;
+            };
+            match payload {
                 SessionEntryPayload::SystemBaseline {
                     system_prompt: sp,
                     tools: t,
                 } => {
                     system_prompt = sp.clone();
                     tools = t.clone();
-                    baseline_timestamp = entry.timestamp;
+                    baseline_timestamp = slot.timestamp;
                 }
                 SessionEntryPayload::ModelChange { .. } => {
-                    if let Some(meta) = entry.payload.model_change_metadata() {
+                    if let Some(meta) = payload.model_change_metadata() {
                         model = Some((meta.provider.clone(), meta.model_id.clone()));
                         model_metadata = Some(meta);
                     }
@@ -579,14 +1094,12 @@ impl SessionManager {
                 } => {
                     all_branch_context_blocks.insert(name.clone(), text.clone());
                 }
-                SessionEntryPayload::Compaction { .. } => {
-                    latest_compaction_idx = Some(idx);
-                }
                 SessionEntryPayload::Message { .. }
                 | SessionEntryPayload::Custom { .. }
                 | SessionEntryPayload::ContextBlock {
                     ephemeral: true, ..
-                } => {}
+                }
+                | SessionEntryPayload::Compaction { .. } => {}
             }
         }
 
@@ -601,11 +1114,22 @@ impl SessionManager {
         let mut visible_context_blocks: BTreeMap<String, String> = BTreeMap::new();
         let mut latest_compaction: Option<CompactionCheckpoint> = None;
 
-        let push_entry_message =
-            |entry: &SessionEntry,
+        let push_slot_message =
+            |slot: &EntrySlot,
+             store: &dyn SessionStore,
              messages: &mut Vec<AgentMessage>,
              visible_ctx: &mut BTreeMap<String, String>| {
-                match &entry.payload {
+                if !slot.meta.emits_message {
+                    return;
+                }
+                let owned_payload;
+                let payload = if let Some(p) = &slot.payload {
+                    p
+                } else {
+                    owned_payload = slot.materialize(store).payload;
+                    &owned_payload
+                };
+                match payload {
                     SessionEntryPayload::Message { message } => {
                         messages.push(message.clone());
                     }
@@ -617,7 +1141,7 @@ impl SessionManager {
                         if !ephemeral {
                             visible_ctx.insert(name.clone(), text.clone());
                         }
-                        messages.push(context_block_to_agent_message(name, text, entry.timestamp));
+                        messages.push(context_block_to_agent_message(name, text, slot.timestamp));
                     }
                     SessionEntryPayload::SystemBaseline { .. }
                     | SessionEntryPayload::ModelChange { .. }
@@ -627,17 +1151,17 @@ impl SessionManager {
                 }
             };
 
-        if let Some(comp_idx) = latest_compaction_idx {
-            let comp_entry = &branch[comp_idx];
-            if let SessionEntryPayload::Compaction {
+        if let Some(comp_pos) = latest_compaction_pos {
+            let comp_slot = &self.entries[branch_indices[comp_pos]];
+            if let Some(SessionEntryPayload::Compaction {
                 summary,
                 first_kept_entry_id,
                 tokens_before,
                 usage,
-            } = &comp_entry.payload
+            }) = &comp_slot.payload
             {
                 latest_compaction = Some(CompactionCheckpoint {
-                    entry_id: comp_entry.id.clone(),
+                    entry_id: comp_slot.id.clone(),
                     summary: summary.clone(),
                     first_kept_entry_id: first_kept_entry_id.clone(),
                     tokens_before: *tokens_before,
@@ -645,28 +1169,43 @@ impl SessionManager {
                 });
                 messages.push(compaction_summary_to_agent_message(
                     summary,
-                    comp_entry.timestamp,
+                    comp_slot.timestamp,
                 ));
 
-                // Replay kept tail prior to compaction (if first_kept_entry_id resolves before comp_idx).
+                // Replay kept tail prior to compaction (if first_kept_entry_id resolves before comp_pos).
                 if !first_kept_entry_id.is_empty()
-                    && let Some(kept_start) = branch[..comp_idx]
+                    && let Some(kept_start) = branch_indices[..comp_pos]
                         .iter()
-                        .position(|e| e.id == *first_kept_entry_id)
+                        .position(|&idx| self.entries[idx].id == *first_kept_entry_id)
                 {
-                    for entry in &branch[kept_start..comp_idx] {
-                        push_entry_message(entry, &mut messages, &mut visible_context_blocks);
+                    for &idx in &branch_indices[kept_start..comp_pos] {
+                        push_slot_message(
+                            &self.entries[idx],
+                            self.store.as_ref(),
+                            &mut messages,
+                            &mut visible_context_blocks,
+                        );
                     }
                 }
             }
 
             // Replay all entries appended AFTER the latest compaction.
-            for entry in &branch[comp_idx + 1..] {
-                push_entry_message(entry, &mut messages, &mut visible_context_blocks);
+            for &idx in &branch_indices[comp_pos + 1..] {
+                push_slot_message(
+                    &self.entries[idx],
+                    self.store.as_ref(),
+                    &mut messages,
+                    &mut visible_context_blocks,
+                );
             }
         } else {
-            for entry in &branch {
-                push_entry_message(entry, &mut messages, &mut visible_context_blocks);
+            for &idx in &branch_indices {
+                push_slot_message(
+                    &self.entries[idx],
+                    self.store.as_ref(),
+                    &mut messages,
+                    &mut visible_context_blocks,
+                );
             }
         }
 
@@ -683,42 +1222,177 @@ impl SessionManager {
         }
     }
 
-    /// Estimate current context tokens from the reconstructed branch.
+    /// Zero-clone token estimation over the active post-compaction branch using precomputed
+    /// `EntryMeta` (bit-for-bit identical to `estimate_context_tokens_for_model(&reconstruct_context().messages, model)`).
+    fn estimate_tokens_fast(&self, model: Option<&Model>) -> (ContextTokenEstimate, bool, usize) {
+        let base = {
+            let guard = self
+                .cached_base_tokens
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            *guard
+        };
+        let (mut est, has_compaction, msg_count) = match base {
+            Some(cached) => cached,
+            None => {
+                let computed = self.compute_base_tokens_fast();
+                *self
+                    .cached_base_tokens
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(computed);
+                computed
+            }
+        };
+        if est.last_usage_index.is_none()
+            && let Some(m) = model
+            && !m.server_tools.is_empty()
+        {
+            let server_tools_tokens = estimate_server_tools_tokens(&m.server_tools);
+            est.total_tokens = est.total_tokens.saturating_add(server_tools_tokens);
+            est.trailing_tokens = est.trailing_tokens.saturating_add(server_tools_tokens);
+        }
+        (est, has_compaction, msg_count)
+    }
+
+    fn compute_base_tokens_fast(&self) -> (ContextTokenEstimate, bool, usize) {
+        let branch = self.active_branch_indices();
+        let mut latest_baseline_tokens: u64 = 0;
+        let mut latest_compaction_pos: Option<usize> = None;
+
+        for (pos, &idx) in branch.iter().enumerate() {
+            let meta = &self.entries[idx].meta;
+            if meta.is_system_baseline {
+                latest_baseline_tokens = meta.estimated_tokens;
+            }
+            if meta.is_compaction {
+                latest_compaction_pos = Some(pos);
+            }
+        }
+
+        // Assemble `(estimated_tokens, assistant_anchor)` for the exact LLM-visible message list.
+        // Index 0 is always the SystemBaseline message.
+        let mut active_items: Vec<(u64, Option<(u64, u64)>)> = Vec::with_capacity(branch.len() + 1);
+        active_items.push((latest_baseline_tokens, None));
+
+        if let Some(comp_pos) = latest_compaction_pos {
+            let comp_slot = &self.entries[branch[comp_pos]];
+            active_items.push((comp_slot.meta.estimated_tokens, None));
+            let first_kept = comp_slot
+                .meta
+                .compaction_first_kept
+                .as_deref()
+                .unwrap_or("");
+            if !first_kept.is_empty()
+                && let Some(kept_start) = branch[..comp_pos]
+                    .iter()
+                    .position(|&idx| self.entries[idx].id == first_kept)
+            {
+                for &idx in &branch[kept_start..comp_pos] {
+                    let meta = &self.entries[idx].meta;
+                    if meta.emits_message {
+                        active_items.push((meta.estimated_tokens, meta.assistant_anchor));
+                    }
+                }
+            }
+            for &idx in &branch[comp_pos + 1..] {
+                let meta = &self.entries[idx].meta;
+                if meta.emits_message {
+                    active_items.push((meta.estimated_tokens, meta.assistant_anchor));
+                }
+            }
+        } else {
+            for &idx in &branch {
+                let meta = &self.entries[idx].meta;
+                if meta.emits_message {
+                    active_items.push((meta.estimated_tokens, meta.assistant_anchor));
+                }
+            }
+        }
+
+        let msg_count = active_items.len();
+        let has_compaction = latest_compaction_pos.is_some();
+
+        for (idx, &(_, anchor)) in active_items.iter().enumerate().rev() {
+            if let Some((reported, assistant_output)) = anchor {
+                let trailing: u64 = active_items[idx + 1..]
+                    .iter()
+                    .map(|&(toks, _)| toks)
+                    .fold(assistant_output, u64::saturating_add);
+                return (
+                    ContextTokenEstimate {
+                        total_tokens: reported.saturating_add(trailing),
+                        reported_tokens: reported,
+                        trailing_tokens: trailing,
+                        last_usage_index: Some(idx),
+                    },
+                    has_compaction,
+                    msg_count,
+                );
+            }
+        }
+
+        let estimated: u64 = active_items
+            .iter()
+            .map(|&(toks, _)| toks)
+            .fold(0u64, u64::saturating_add);
+        (
+            ContextTokenEstimate {
+                total_tokens: estimated,
+                reported_tokens: 0,
+                trailing_tokens: estimated,
+                last_usage_index: None,
+            },
+            has_compaction,
+            msg_count,
+        )
+    }
+
+    /// Estimate current context tokens from the reconstructed branch (zero clones, zero disk I/O).
     pub fn estimate_tokens(&self) -> ContextTokenEstimate {
-        let ctx = self.reconstruct_context();
-        estimate_context_tokens(&ctx.messages)
+        self.estimate_tokens_fast(None).0
     }
 
     /// Estimate current context tokens from the reconstructed branch under `model`, charging for
     /// `model.server_tools` when no provider-reported usage anchors the branch yet.
     pub fn estimate_tokens_for_model(&self, model: &Model) -> ContextTokenEstimate {
-        let ctx = self.reconstruct_context();
-        estimate_context_tokens_for_model(&ctx.messages, model)
+        self.estimate_tokens_fast(Some(model)).0
     }
 
-    /// Aggregate session token and cost usage:
+    /// Aggregate session token and cost usage (zero clones of entries/messages, zero disk I/O):
     /// - `total_*_tokens`, `total_cost_usd`, and `by_model` span the entire session tree
     ///   (all branches and pre-compaction turns), attributing each entry to its branch's effective
     ///   model along its ancestor chain.
     /// - `last_*_tokens` and `active_model` strictly reflect the active branch (`root -> leaf_id`)
     ///   so sibling branches never pollute latest-turn stats after a fork.
     pub fn usage_summary(&self) -> SessionUsageSummary {
+        if let Some(cached) = self
+            .cached_usage_summary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            return cached.clone();
+        }
         let mut summary = SessionUsageSummary::default();
-        let mut by_model: BTreeMap<String, ModelUsageSummary> = BTreeMap::new();
-        let initial_model = self
+        let mut by_model: BTreeMap<&str, ModelUsageSummary> = BTreeMap::new();
+        let initial_model: &str = self
             .header
             .initial_model
             .as_ref()
-            .map(|m| m.model_id.clone())
-            .filter(|m| !m.is_empty());
+            .map(|m| m.model_id.as_str())
+            .filter(|m| !m.is_empty())
+            .unwrap_or("");
 
-        let mut effective_model_by_id: HashMap<&str, String> =
+        // Map entry ID slice -> effective model ID slice (zero heap String clones per entry!).
+        let mut effective_model_by_id: HashMap<&str, &str> =
             HashMap::with_capacity(self.entries.len());
 
-        let record_usage = |summary: &mut SessionUsageSummary,
-                            by_model: &mut BTreeMap<String, ModelUsageSummary>,
-                            u: &jimu_ai::Usage,
-                            model_key: &str| {
+        fn record_usage<'a>(
+            summary: &mut SessionUsageSummary,
+            by_model: &mut BTreeMap<&'a str, ModelUsageSummary>,
+            u: &Usage,
+            model_key: &'a str,
+        ) {
             summary.total_input_tokens = summary.total_input_tokens.saturating_add(u.input);
             summary.total_output_tokens = summary.total_output_tokens.saturating_add(u.output);
             summary.total_cache_read_input_tokens = summary
@@ -732,13 +1406,12 @@ impl SessionManager {
             if !model_key.is_empty()
                 && (u.input > 0 || u.output > 0 || u.cache_read > 0 || u.cache_write > 0)
             {
-                let bucket =
-                    by_model
-                        .entry(model_key.to_owned())
-                        .or_insert_with(|| ModelUsageSummary {
-                            model_id: model_key.to_owned(),
-                            ..ModelUsageSummary::default()
-                        });
+                let bucket = by_model
+                    .entry(model_key)
+                    .or_insert_with(|| ModelUsageSummary {
+                        model_id: model_key.to_owned(),
+                        ..ModelUsageSummary::default()
+                    });
                 bucket.input_tokens = bucket.input_tokens.saturating_add(u.input);
                 bucket.output_tokens = bucket.output_tokens.saturating_add(u.output);
                 bucket.cache_read_input_tokens =
@@ -748,83 +1421,77 @@ impl SessionManager {
                     .saturating_add(u.cache_write);
                 bucket.cost_usd += u.cost_total;
             }
-        };
-
-        for entry in &self.entries {
-            let parent_model = entry
-                .parent_id
-                .as_deref()
-                .and_then(|pid| effective_model_by_id.get(pid))
-                .cloned()
-                .or_else(|| initial_model.clone())
-                .unwrap_or_default();
-
-            let current_model = match &entry.payload {
-                SessionEntryPayload::ModelChange { model_id, .. } if !model_id.is_empty() => {
-                    model_id.clone()
-                }
-                SessionEntryPayload::Message {
-                    message: AgentMessage::Llm(Message::Assistant(a)),
-                } => {
-                    let model_key = if a.model.is_empty() {
-                        parent_model
-                    } else {
-                        a.model.clone()
-                    };
-                    record_usage(&mut summary, &mut by_model, &a.usage, &model_key);
-                    model_key
-                }
-                SessionEntryPayload::Compaction { usage: Some(u), .. } => {
-                    record_usage(&mut summary, &mut by_model, u, &parent_model);
-                    parent_model
-                }
-                _ => parent_model,
-            };
-
-            effective_model_by_id.insert(entry.id.as_str(), current_model);
         }
 
-        let mut active_model = initial_model;
-        for entry in self.active_branch() {
-            match &entry.payload {
-                SessionEntryPayload::ModelChange { model_id, .. } if !model_id.is_empty() => {
-                    active_model = Some(model_id.clone());
+        for slot in &self.entries {
+            let parent_model = slot
+                .parent_id
+                .as_deref()
+                .and_then(|pid| effective_model_by_id.get(pid).copied())
+                .unwrap_or(initial_model);
+
+            let current_model = if slot.meta.is_model_change {
+                slot.meta.model_id.as_deref().unwrap_or(parent_model)
+            } else if slot.meta.is_assistant {
+                let model_key = slot.meta.model_id.as_deref().unwrap_or(parent_model);
+                if let Some(u) = &slot.meta.usage {
+                    record_usage(&mut summary, &mut by_model, u, model_key);
                 }
-                SessionEntryPayload::Message {
-                    message: AgentMessage::Llm(Message::Assistant(a)),
-                } => {
-                    if !a.model.is_empty() {
-                        active_model = Some(a.model.clone());
-                    }
-                    let u = &a.usage;
-                    if u.input > 0 || u.output > 0 || u.cache_read > 0 || u.cache_write > 0 {
-                        summary.last_input_tokens = u.input;
-                        summary.last_output_tokens = u.output;
-                        summary.last_cache_read_input_tokens = u.cache_read;
-                        summary.last_cache_creation_input_tokens = u.cache_write;
-                    }
+                model_key
+            } else if slot.meta.is_compaction {
+                if let Some(u) = &slot.meta.usage {
+                    record_usage(&mut summary, &mut by_model, u, parent_model);
                 }
-                _ => {}
+                parent_model
+            } else {
+                parent_model
+            };
+
+            effective_model_by_id.insert(slot.id.as_str(), current_model);
+        }
+
+        let mut active_model: Option<&str> = (!initial_model.is_empty()).then_some(initial_model);
+        for idx in self.active_branch_indices() {
+            let meta = &self.entries[idx].meta;
+            if meta.is_model_change {
+                if let Some(m) = meta.model_id.as_deref() {
+                    active_model = Some(m);
+                }
+            } else if meta.is_assistant {
+                if let Some(m) = meta.model_id.as_deref() {
+                    active_model = Some(m);
+                }
+                if let Some(u) = &meta.usage
+                    && (u.input > 0 || u.output > 0 || u.cache_read > 0 || u.cache_write > 0)
+                {
+                    summary.last_input_tokens = u.input;
+                    summary.last_output_tokens = u.output;
+                    summary.last_cache_read_input_tokens = u.cache_read;
+                    summary.last_cache_creation_input_tokens = u.cache_write;
+                }
             }
         }
 
-        summary.active_model = active_model;
+        summary.active_model = active_model.map(str::to_owned);
         summary.by_model = by_model.into_values().collect();
+        *self
+            .cached_usage_summary
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(summary.clone());
         summary
     }
 
-    /// Snapshot current context-window utilization for `model`.
+    /// Snapshot current context-window utilization for `model` (zero clones, zero disk I/O).
     ///
     /// Returns `None` when `model.context_window == 0`.
     pub fn context_usage(&self, model: &Model) -> Option<ContextUsage> {
         if model.context_window == 0 {
             return None;
         }
-        let ctx = self.reconstruct_context();
-        let est = estimate_context_tokens_for_model(&ctx.messages, model);
-        let tokens = if ctx.latest_compaction.is_some() && est.reported_tokens == 0 {
+        let (est, has_compaction, msg_count) = self.estimate_tokens_fast(Some(model));
+        let tokens = if has_compaction && est.reported_tokens == 0 {
             None
-        } else if est.reported_tokens > 0 || !ctx.messages.is_empty() {
+        } else if est.reported_tokens > 0 || msg_count > 0 {
             Some(est.total_tokens)
         } else {
             Some(0)
@@ -867,25 +1534,51 @@ impl SessionManager {
         model: &Model,
         options: SimpleStreamOptions,
     ) -> Option<PreparedCompaction> {
-        let branch = self.active_branch();
+        let branch_indices = self.active_branch_indices();
         // Avoid compacting an empty session or one whose leaf is already a compaction checkpoint.
-        if branch.is_empty()
-            || matches!(
-                branch.last().map(|e| &e.payload),
-                Some(SessionEntryPayload::Compaction { .. })
-            )
+        if branch_indices.is_empty()
+            || branch_indices
+                .last()
+                .is_some_and(|&idx| self.entries[idx].meta.is_compaction)
         {
             return None;
         }
 
+        if self.active_window_message_count() <= 1 {
+            return None;
+        }
+
         let reconstructed = self.reconstruct_context();
-        // Need at least one non-system message to summarize.
         if reconstructed.messages.len() <= 1 {
             return None;
         }
 
         let tokens_before =
             estimate_context_tokens_for_model(&reconstructed.messages, model).total_tokens;
+        // Only materialize entries from the active post-compaction window for `select_first_kept_entry_id`
+        // and custom compaction strategies (never hydrating already-compacted history).
+        let active_start = branch_indices
+            .iter()
+            .rposition(|&idx| self.entries[idx].meta.is_compaction)
+            .map_or(0, |comp_pos| {
+                let first_kept = self.entries[branch_indices[comp_pos]]
+                    .meta
+                    .compaction_first_kept
+                    .as_deref()
+                    .unwrap_or("");
+                if !first_kept.is_empty() {
+                    branch_indices[..comp_pos]
+                        .iter()
+                        .position(|&idx| self.entries[idx].id == first_kept)
+                        .unwrap_or(comp_pos)
+                } else {
+                    comp_pos
+                }
+            });
+        let branch: Vec<SessionEntry> = branch_indices[active_start..]
+            .iter()
+            .map(|&idx| self.entries[idx].materialize(self.store.as_ref()))
+            .collect();
         let first_kept_entry_id =
             select_first_kept_entry_id(&branch, self.compaction_config.keep_recent_tokens);
         let previous_summary = reconstructed
@@ -945,6 +1638,8 @@ impl SessionManager {
 
         // Mark compacted-away named context blocks for automatic restoration before next turn.
         self.requeue_missing_context_blocks_after_compaction();
+        // Immediately evict pre-compaction disk-backed message payloads from RAM.
+        self.evict_cold_entries();
 
         self.emit(SessionEvent::CompactionEnd {
             summary: output.summary.clone(),
@@ -1008,18 +1703,80 @@ impl SessionManager {
 
     // ---- Internal Context Block Tracking ----
 
+    /// Collect `(all_branch_context_blocks, visible_context_blocks)` along the active branch
+    /// without reconstructing or cloning any `Message` payloads.
+    fn collect_branch_context_blocks(
+        &self,
+    ) -> (BTreeMap<String, String>, BTreeMap<String, String>) {
+        let branch = self.active_branch_indices();
+        let mut all_blocks = BTreeMap::new();
+        let mut latest_compaction_pos = None;
+        for (pos, &idx) in branch.iter().enumerate() {
+            let slot = &self.entries[idx];
+            if slot.meta.is_compaction {
+                latest_compaction_pos = Some(pos);
+            } else if let Some(SessionEntryPayload::ContextBlock {
+                name,
+                text,
+                ephemeral: false,
+            }) = &slot.payload
+            {
+                all_blocks.insert(name.clone(), text.clone());
+            }
+        }
+
+        let mut visible_blocks = BTreeMap::new();
+        let record_visible = |idx: usize, visible: &mut BTreeMap<String, String>| {
+            if let Some(SessionEntryPayload::ContextBlock {
+                name,
+                text,
+                ephemeral: false,
+            }) = &self.entries[idx].payload
+            {
+                visible.insert(name.clone(), text.clone());
+            }
+        };
+
+        if let Some(comp_pos) = latest_compaction_pos {
+            let first_kept = self.entries[branch[comp_pos]]
+                .meta
+                .compaction_first_kept
+                .as_deref()
+                .unwrap_or("");
+            if !first_kept.is_empty()
+                && let Some(kept_start) = branch[..comp_pos]
+                    .iter()
+                    .position(|&idx| self.entries[idx].id == first_kept)
+            {
+                for &idx in &branch[kept_start..comp_pos] {
+                    record_visible(idx, &mut visible_blocks);
+                }
+            }
+            for &idx in &branch[comp_pos + 1..] {
+                record_visible(idx, &mut visible_blocks);
+            }
+        } else {
+            for &idx in &branch {
+                record_visible(idx, &mut visible_blocks);
+            }
+        }
+
+        (all_blocks, visible_blocks)
+    }
+
     fn rebuild_context_tracking_from_branch(&mut self) {
-        let reconstructed = self.reconstruct_context();
+        let (all_branch_context_blocks, visible_context_blocks) =
+            self.collect_branch_context_blocks();
 
         // Preserve any host-set desired_context, merging in branch-known persistent named context blocks.
-        for (name, text) in &reconstructed.all_branch_context_blocks {
+        for (name, text) in &all_branch_context_blocks {
             if !self.desired_context.iter().any(|(k, _)| k == name) {
                 self.desired_context.push((name.clone(), text.clone()));
             }
         }
 
         self.active_context_hashes.clear();
-        for (name, text) in &reconstructed.visible_context_blocks {
+        for (name, text) in &visible_context_blocks {
             self.active_context_hashes
                 .insert(name.clone(), sha256_bytes(text));
         }
@@ -1035,9 +1792,9 @@ impl SessionManager {
     }
 
     fn requeue_missing_context_blocks_after_compaction(&mut self) {
-        let reconstructed = self.reconstruct_context();
+        let (_, visible_context_blocks) = self.collect_branch_context_blocks();
         self.active_context_hashes.clear();
-        for (name, text) in &reconstructed.visible_context_blocks {
+        for (name, text) in &visible_context_blocks {
             self.active_context_hashes
                 .insert(name.clone(), sha256_bytes(text));
         }

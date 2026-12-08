@@ -30,14 +30,33 @@ pub(crate) fn detect_plain_urls_with_offset(
 ) -> (Vec<HyperlinkTarget>, u32) {
     let mut result = Vec::new();
     let mut current_id = next_id;
+    let mut line_text = String::new();
+    let mut finder: Option<LinkFinder> = None;
 
     for (i, line) in lines.iter().enumerate() {
+        // `LinkFinder` with Url + Email only matches schemes containing `:` or emails containing `@`.
+        // Skipping lines without either byte avoids joining spans and running linkify on ~99% of lines.
+        let might_have_link = line
+            .spans
+            .iter()
+            .any(|s| s.content.as_bytes().iter().any(|&b| b == b':' || b == b'@'));
+        if !might_have_link {
+            continue;
+        }
         let line_index = line_index_offset + i;
         // Scan the joined line so a URL split across style spans
         // (pretty-mode link coloring) is one target, not a truncated prefix.
-        let line_text: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
+        line_text.clear();
+        for span in &line.spans {
+            line_text.push_str(span.content.as_ref());
+        }
 
-        for_each_plain_link(&line_text, |range, url| {
+        let lf = finder.get_or_insert_with(|| {
+            let mut f = LinkFinder::new();
+            f.kinds(&[LinkKind::Url, LinkKind::Email]);
+            f
+        });
+        for_each_plain_link_with(lf, &line_text, |range, url| {
             let col_start = unicode_display_width(line_text.get(..range.start).unwrap_or(""));
             let col_end =
                 col_start + unicode_display_width(line_text.get(range.clone()).unwrap_or(""));
@@ -66,10 +85,20 @@ pub(crate) fn detect_plain_urls_with_offset(
 
 /// Call `f` with the byte range and destination of every plain URL or email
 /// in `text`. Emails become `mailto:`; scp remotes (`git@host:path`) are skipped.
-pub(crate) fn for_each_plain_link(text: &str, mut f: impl FnMut(Range<usize>, String)) {
+pub(crate) fn for_each_plain_link(text: &str, f: impl FnMut(Range<usize>, String)) {
+    if !text.as_bytes().iter().any(|&b| b == b':' || b == b'@') {
+        return;
+    }
     let mut finder = LinkFinder::new();
     finder.kinds(&[LinkKind::Url, LinkKind::Email]);
+    for_each_plain_link_with(&finder, text, f);
+}
 
+fn for_each_plain_link_with(
+    finder: &LinkFinder,
+    text: &str,
+    mut f: impl FnMut(Range<usize>, String),
+) {
     for link in finder.links(text) {
         let start = link.start();
         let end = link.end();

@@ -514,6 +514,35 @@ impl ExecuteToolCallBlock {
         {
             lines.push(BlockLine::separator(Line::from("")));
 
+            let wrap_width = width.saturating_sub(2 + result_pad).max(20);
+            let pad = " ".repeat(result_pad);
+            let apply_pad = |mut line: BlockLine| -> BlockLine {
+                if result_pad == 0 {
+                    return line;
+                }
+                line.content.spans.insert(0, Span::raw(pad.clone()));
+                crate::ui::scrollback::types::shift_selection_metadata_for_prefix(&mut line, 1);
+                line
+            };
+
+            // Fast head+tail path for Truncated mode: avoid running full VTE `TermSink`
+            // (~24 B/char) and word-wrapping over thousands of hidden middle lines.
+            if let Some((first, last)) = truncate
+                && let Some(fast_lines) = try_render_truncated_fast(
+                    output,
+                    theme.primary(),
+                    theme.muted(),
+                    theme.bg_dark,
+                    wrap_width,
+                    first,
+                    last,
+                    &apply_pad,
+                )
+            {
+                lines.extend(fast_lines);
+                return BlockOutput { lines };
+            }
+
             // Default foreground for the output body
             // Under the terminal-native (minimal) palette, muted used to collapse to ANSI bright black and washed out on many dark profiles
             // Content must track the terminal's default fg (`primary` / Reset); labels / chrome stay on `muted`/`dim`
@@ -526,19 +555,7 @@ impl ExecuteToolCallBlock {
                 .map(|rl| rl.line)
                 .collect();
 
-            let (wrapped, joiners) = word_wrap_lines_with_joiners(
-                styled_lines,
-                width.saturating_sub(2 + result_pad).max(20),
-            );
-            let pad = " ".repeat(result_pad);
-            let apply_pad = |mut line: BlockLine| -> BlockLine {
-                if result_pad == 0 {
-                    return line;
-                }
-                line.content.spans.insert(0, Span::raw(pad.clone()));
-                crate::ui::scrollback::types::shift_selection_metadata_for_prefix(&mut line, 1);
-                line
-            };
+            let (wrapped, joiners) = word_wrap_lines_with_joiners(styled_lines, wrap_width);
             let total = wrapped.len();
 
             // Apply truncation if specified and content exceeds limits
@@ -599,6 +616,158 @@ impl ExecuteToolCallBlock {
 
         BlockOutput { lines }
     }
+}
+
+/// Returns `true` if `output` contains carriage returns, backspaces, or non-SGR CSI cursor/erase
+/// sequences that can rewrite previous lines (requiring full VTE emulation).
+fn has_cursor_rewriting_controls(output: &str) -> bool {
+    let bytes = output.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\r' | 0x08 | 0x0b | 0x0c => return true,
+            0x1b => {
+                if bytes.get(i + 1) == Some(&b'[') {
+                    i += 2;
+                    while i < bytes.len() && (0x20..=0x3f).contains(&bytes[i]) {
+                        i += 1;
+                    }
+                    // SGR ends with `m`; any other CSI final byte moves/erases screen state.
+                    if bytes.get(i) != Some(&b'm') {
+                        return true;
+                    }
+                } else {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    false
+}
+
+/// Zero-alloc wrapped row count estimate for a single line containing optional ANSI SGR escapes.
+fn wrapped_rows_for_sgr_line(line: &str, wrap_width: usize) -> usize {
+    use unicode_width::UnicodeWidthChar;
+    let bytes = line.as_bytes();
+    let mut i = 0;
+    let mut col = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == 0x1b && bytes.get(i + 1) == Some(&b'[') {
+            i += 2;
+            while i < bytes.len() && bytes[i] != b'm' {
+                i += 1;
+            }
+            if i < bytes.len() {
+                i += 1;
+            }
+            continue;
+        }
+        let b = bytes[i];
+        if b < 0x80 {
+            if b == b'\t' {
+                col = (col / 8 + 1) * 8;
+            } else {
+                col += 1;
+            }
+            i += 1;
+        } else if let Some(ch) = line[i..].chars().next() {
+            col += ch.width().unwrap_or(0);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    if col == 0 {
+        1
+    } else {
+        col.div_ceil(wrap_width.max(1))
+    }
+}
+
+/// Render ONLY head `first` + tail `last` lines through `TermSink` and `word_wrap` when output
+/// clearly exceeds truncation limits and has no cursor-rewriting controls.
+#[allow(clippy::too_many_arguments)]
+fn try_render_truncated_fast(
+    output: &str,
+    primary: ratatui::style::Style,
+    muted: ratatui::style::Style,
+    bg_dark: ratatui::style::Color,
+    wrap_width: usize,
+    first: usize,
+    last: usize,
+    apply_pad: &impl Fn(BlockLine) -> BlockLine,
+) -> Option<Vec<BlockLine>> {
+    let threshold = first + last;
+    if threshold == 0 {
+        return None;
+    }
+    // Strip a single trailing newline to mirror `TermSink::finish`.
+    let trimmed = output.strip_suffix('\n').unwrap_or(output);
+    let raw_lines: Vec<&str> = trimmed.split('\n').collect();
+    if raw_lines.len() <= threshold + 4 {
+        return None;
+    }
+    if has_cursor_rewriting_controls(trimmed) {
+        return None;
+    }
+
+    // Take `first` raw head lines and `last` raw tail lines (since wrapping only increases line
+    // count, these always contain at least `first` wrapped head rows and `last` wrapped tail rows).
+    let head_raw = raw_lines[..first].join("\n");
+    let head_styled: Vec<Line<'static>> =
+        crate::engine::render::terminal_output::render_terminal_lines(&head_raw, primary)
+            .into_iter()
+            .map(|rl| rl.line)
+            .collect();
+    let (head_wrapped, head_joiners) = word_wrap_lines_with_joiners(head_styled, wrap_width);
+
+    let tail_start_idx = raw_lines.len() - last;
+    let tail_raw = raw_lines[tail_start_idx..].join("\n");
+    let tail_styled: Vec<Line<'static>> =
+        crate::engine::render::terminal_output::render_terminal_lines(&tail_raw, primary)
+            .into_iter()
+            .map(|rl| rl.line)
+            .collect();
+    let (tail_wrapped, tail_joiners) = word_wrap_lines_with_joiners(tail_styled, wrap_width);
+
+    let middle_rows: usize = raw_lines[first..tail_start_idx]
+        .iter()
+        .map(|l| wrapped_rows_for_sgr_line(l, wrap_width))
+        .sum();
+    let total = head_wrapped.len() + middle_rows + tail_wrapped.len();
+    if total <= threshold {
+        return None;
+    }
+
+    let mut out = Vec::with_capacity(threshold + 1);
+    for (wrapped_line, joiner) in head_wrapped.into_iter().zip(head_joiners).take(first) {
+        out.push(apply_pad(
+            BlockLine::styled(wrapped_line)
+                .with_panel_background(bg_dark)
+                .with_selection_range(Some(EXECUTE_STDOUT_RANGE_BASE))
+                .with_joiner(joiner),
+        ));
+    }
+    let hidden = total - threshold;
+    out.push(apply_pad(
+        BlockLine::separator(Line::from(Span::styled(
+            format!("\u{2026} +{hidden} lines"),
+            muted,
+        )))
+        .with_panel_background(bg_dark),
+    ));
+    let tail_skip = tail_wrapped.len().saturating_sub(last);
+    for (wrapped_line, joiner) in tail_wrapped.into_iter().zip(tail_joiners).skip(tail_skip) {
+        out.push(apply_pad(
+            BlockLine::styled(wrapped_line)
+                .with_panel_background(bg_dark)
+                .with_selection_range(Some(EXECUTE_STDOUT_RANGE_BASE + 1))
+                .with_joiner(joiner),
+        ));
+    }
+    Some(out)
 }
 
 /// Drop a leading `Run` / `Running` word (case-insensitive) plus following whitespace so Label headers do not read `Run Run the tests`.

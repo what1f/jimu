@@ -991,7 +991,8 @@ fn rendered_option_description_lines(option: &QuestionOption, width: usize) -> V
     renderer.push(&option.description);
     // finish() (not render()) so the LaTeX-delimiter normalizer flushes any
     // trailing held-back bytes for this complete, one-shot description.
-    renderer.finish(markdown_syntax());
+    let syn = markdown_syntax();
+    renderer.finish(syn.as_deref());
     let view = renderer.view();
     let lines_owned: Vec<Line<'static>> = view
         .lines

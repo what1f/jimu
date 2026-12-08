@@ -740,6 +740,17 @@ impl ScrollbackState {
         false
     }
 
+    /// Flush deferred markdown rendering for a single streaming entry.
+    pub fn flush_deferred_entry(&mut self, id: EntryId) {
+        if let Some(entry) = self.entries.get_mut(&id) {
+            match &mut entry.block {
+                RenderBlock::AgentMessage(msg) => msg.content_mut().flush_deferred(),
+                RenderBlock::Thinking(block) => block.flush_deferred(),
+                _ => {}
+            }
+        }
+    }
+
     /// Push streaming output to an execute block entry. Returns true if successful, false if the entry doesn't exist or
     /// isn't an execute block.
     pub fn set_execute_output(&mut self, id: EntryId, output: &str) -> bool {
@@ -1106,13 +1117,23 @@ impl ScrollbackState {
         if let Some(entry) = self.get_by_id_mut(id) {
             entry.is_running = false;
             entry.finished_at = Some(Instant::now());
+            // Resolve target display mode first so collapsing thinking blocks skip an unused full
+            // markdown re-render and immediately evict all streaming caches.
+            let will_collapse_thinking = matches!(entry.block, RenderBlock::Thinking(_))
+                && !(respect_manual_folds && entry.display_mode_pinned)
+                && entry.display_mode != DisplayMode::Expanded
+                && thinking_mode == DisplayMode::Collapsed;
             // Finish streaming renderers (final safety re-render)
             match &mut entry.block {
                 RenderBlock::AgentMessage(msg) => msg.finish(),
                 RenderBlock::Thinking(thinking) => {
                     // finish() freezes the local started_at timer into elapsed_time_ms
                     // Only use server time as a fallback when no local timer exists (e.g., during replay)
-                    thinking.finish();
+                    if will_collapse_thinking {
+                        thinking.finish_collapsed();
+                    } else {
+                        thinking.finish();
+                    }
                     if thinking.elapsed_time_ms().is_none()
                         && let Some(time_ms) = thinking_time_ms
                     {

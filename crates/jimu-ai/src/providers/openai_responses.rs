@@ -377,19 +377,22 @@ pub(crate) fn stream_with_profile(
         let cancel = options.cancel.clone();
         let output = new_assistant_message(&model, options.reasoning);
 
-        let body_val = build_request_body_with_profile(&model, &context, &options, &profile);
-        let body_bytes = match serde_json::to_vec(&body_val) {
-            Ok(v) => Bytes::from(v),
-            Err(err) => {
-                emit_protocol_error(
-                    &sink,
-                    output,
-                    "serialization_error",
-                    format!("failed to serialize {} request: {err}", profile.label),
-                    &cancel,
-                    started_at,
-                );
-                return;
+        let body_bytes = {
+            let body_val = build_request_body_with_profile(&model, &context, &options, &profile);
+            drop(context);
+            match serde_json::to_vec(&body_val) {
+                Ok(v) => Bytes::from(v),
+                Err(err) => {
+                    emit_protocol_error(
+                        &sink,
+                        output,
+                        "serialization_error",
+                        format!("failed to serialize {} request: {err}", profile.label),
+                        &cancel,
+                        started_at,
+                    );
+                    return;
+                }
             }
         };
 

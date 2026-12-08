@@ -80,7 +80,7 @@ pub(super) const MEASURE_MARGIN_ENTRIES: usize = 8;
 
 /// Entries kept (not swept) on each side of the measurement window when evicting off-screen render caches.
 /// Several screens' worth: normal paging never touches a cold entry, while the bulk of a long session's rendered output can be reclaimed.
-pub(super) const EVICT_KEEP_MARGIN_ENTRIES: usize = 128;
+pub(super) const EVICT_KEEP_MARGIN_ENTRIES: usize = 32;
 
 /// On a bottom-pinned full rebuild (resume) we eagerly measure this many pages of entries ABOVE the viewport.
 /// An immediate scroll-up lands on already exact heights, so nothing snaps from estimate to exact and nothing jumps.

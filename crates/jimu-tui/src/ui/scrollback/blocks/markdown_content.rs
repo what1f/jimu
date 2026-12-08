@@ -8,19 +8,19 @@ use std::cell::RefCell;
 
 use ratatui::text::Line;
 
-use crate::engine::render::wrapping::word_wrap_lines_with_joiners;
+use crate::engine::render::wrapping::word_wrap_static_slice_with_joiners;
 use crate::ui::scrollback::types::{BlockLine, BlockOutput};
 
 use super::quote_bar::QuoteBarStrip;
 
 pub(crate) const MARKDOWN_BODY_RANGE: u16 = 0;
 #[cfg(feature = "syntax")]
-fn highlight_syntax() -> Option<&'static crate::engine::markdown::Syntect> {
+fn highlight_syntax() -> Option<std::sync::Arc<crate::engine::markdown::Syntect>> {
     Some(crate::engine::render::syntax::get_syntect())
 }
 
 #[cfg(not(feature = "syntax"))]
-fn highlight_syntax() -> Option<&'static crate::engine::markdown::Syntect> {
+fn highlight_syntax() -> Option<std::sync::Arc<crate::engine::markdown::Syntect>> {
     None
 }
 use crate::engine::markdown::StreamingMarkdownRenderer;
@@ -32,13 +32,19 @@ use crate::engine::theme::{ThemeKind, cache as theme_cache, md_style};
 #[derive(Debug, Clone)]
 struct RenderState {
     renderer: StreamingMarkdownRenderer,
+    /// True once streaming is complete (or constructed from complete text). Finished blocks
+    /// always use `renderer.finish()` on lazy rebuild so `open_code` and `buffers` are never
+    /// pinned after rendering.
+    finished: bool,
+    /// True when `renderer.view()` matches `renderer.source()` for the current theme/style/width.
+    rendered: bool,
     /// Cached word-wrap result keyed on `(width, generation, theme)`.
     cache_width: usize,
     cache_generation: u64,
     cache_theme: ThemeKind,
     cache_lines: Vec<Line<'static>>,
     cache_joiners: Vec<Option<String>>,
-    /// Number of pre-wrap (renderer output) lines that were frozen at the time we last wrapped.
+    /// Number of pre-wrap (renderer output) lines that were stable at the time we last wrapped.
     /// Lines `0..frozen_pre_wrap_count` are stable and their wrapped output is cached in `cache_lines[0..frozen_wrapped_count]`.
     frozen_pre_wrap_count: usize,
     /// Number of post-wrap lines produced by the frozen prefix.
@@ -92,13 +98,15 @@ impl MarkdownContent {
         renderer.set_collapse_soft_breaks(collapse_soft_breaks);
         let text = text.into();
         let expanded = crate::ui::scrollback::appearance::expand_tabs(&text);
-        renderer.push(&expanded);
-        // finish() (not render()) so the streaming LaTeX-delimiter normalizer flushes any trailing held-back delimiter bytes
-        // This is a complete, one-shot document
-        renderer.finish(highlight_syntax());
+        // Lazy construction: store normalized source only and render on first visible access.
+        // Restoring hundreds of historical messages or collapsed thinking blocks pays zero
+        // markdown parse / syntect / wrap memory until actually painted.
+        renderer.push_complete_deferred(&expanded);
         Self {
             state: RefCell::new(RenderState {
                 renderer,
+                finished: true,
+                rendered: false,
                 cache_width: 0,
                 cache_generation: 0,
                 cache_theme: theme_cache::current_kind(),
@@ -117,6 +125,8 @@ impl MarkdownContent {
         Self {
             state: RefCell::new(RenderState {
                 renderer: StreamingMarkdownRenderer::new(md_style::style(), true),
+                finished: false,
+                rendered: false,
                 cache_width: 0,
                 cache_generation: 0,
                 cache_theme: theme_cache::current_kind(),
@@ -133,30 +143,94 @@ impl MarkdownContent {
     /// Append a streaming chunk and re-render.
     pub fn push_chunk(&mut self, chunk: &str) {
         let expanded = crate::ui::scrollback::appearance::expand_tabs(chunk);
-        self.state
-            .get_mut()
-            .renderer
-            .push_and_render(&expanded, highlight_syntax());
+        let syn = highlight_syntax();
+        let state = self.state.get_mut();
+        state.finished = false;
+        state.renderer.push_and_render(&expanded, syn.as_deref());
+        state.rendered = true;
         self.generation += 1;
     }
 
     /// Append a chunk without rendering immediately.
     ///
-    /// Used for historical replay during `session/load` so the pager can batch markdown work and render once after replay completes.
+    /// Used for historical replay during `session/load` and per-frame streaming delta batching so
+    /// the pager renders once per frame instead of once per token delta.
     pub fn push_chunk_deferred(&mut self, chunk: &str) {
         let expanded = crate::ui::scrollback::appearance::expand_tabs(chunk);
-        self.state.get_mut().renderer.push(&expanded);
+        let state = self.state.get_mut();
+        state.finished = false;
+        state.renderer.push(&expanded);
+        state.rendered = false;
         self.generation += 1;
     }
 
-    /// Finish streaming: full re-render for correctness.
+    /// Render any chunks buffered via [`push_chunk_deferred`](Self::push_chunk_deferred).
+    pub fn flush_deferred(&mut self) {
+        let state = self.state.get_mut();
+        if !state.rendered {
+            let syn = highlight_syntax();
+            if state.finished {
+                state.renderer.finish(syn.as_deref());
+            } else {
+                state.renderer.render(syn.as_deref());
+            }
+            state.rendered = true;
+        }
+    }
+
+    /// Mark streaming finished without performing a full render, and drop any transient render
+    /// caches. Used when a `ThinkingBlock` collapses on finish so collapsed blocks keep zero
+    /// rendered lines in RAM.
+    pub fn finish_evicted(&mut self) {
+        let state = self.state.get_mut();
+        state.finished = true;
+        state.renderer.evict_render_output();
+        state.rendered = false;
+        state.cache_lines = Vec::new();
+        state.cache_joiners = Vec::new();
+        state.cache_generation = u64::MAX;
+        state.frozen_pre_wrap_count = 0;
+        state.frozen_wrapped_count = 0;
+        self.generation += 1;
+    }
+
+    /// Finish streaming: full re-render for correctness (releasing scratch buffers & highlighters).
     pub fn finish(&mut self) {
         let state = self.state.get_mut();
-        state.renderer.finish(highlight_syntax());
+        state.finished = true;
+        let syn = highlight_syntax();
+        state.renderer.finish(syn.as_deref());
+        state.rendered = true;
         // finish() does a full re-render; reset frozen tracking so the next ensure_wrapped re-wraps everything from the new output
         state.frozen_pre_wrap_count = 0;
         state.frozen_wrapped_count = 0;
         self.generation += 1;
+    }
+
+    /// Borrow the source markdown text without cloning.
+    pub fn with_source<R>(&self, f: impl FnOnce(&str) -> R) -> R {
+        f(self.state.borrow().renderer.source())
+    }
+
+    fn ensure_rendered_state(state: &mut RenderState) {
+        let current_theme = theme_cache::current_kind();
+        if state.cache_theme != current_theme {
+            state.renderer.set_style(md_style::style());
+            state.cache_theme = current_theme;
+            state.cache_generation = u64::MAX;
+            state.frozen_pre_wrap_count = 0;
+            state.frozen_wrapped_count = 0;
+            state.rendered = false;
+        }
+        if !state.rendered {
+            let syn = highlight_syntax();
+            if state.finished {
+                state.renderer.finish(syn.as_deref());
+            } else {
+                state.renderer.render(syn.as_deref());
+            }
+            state.rendered = true;
+        }
     }
 
     /// Get the source markdown text.
@@ -173,7 +247,8 @@ impl MarkdownContent {
     ///
     /// Useful for copy-to-clipboard in pretty mode.
     pub fn rendered_plain_text(&self) -> String {
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
+        Self::ensure_rendered_state(&mut state);
         let view = state.renderer.view();
         let mut result = String::new();
         for (i, line) in view.lines.iter().enumerate() {
@@ -191,14 +266,18 @@ impl MarkdownContent {
     /// Each entry maps a pre-wrap rendered line to the source line it came from.
     /// Used for cursor stability when toggling raw/pretty mode.
     pub fn line_source_map(&self) -> Vec<usize> {
-        self.state.borrow().renderer.view().line_source_map.to_vec()
+        let mut state = self.state.borrow_mut();
+        Self::ensure_rendered_state(&mut state);
+        state.renderer.view().line_source_map.to_vec()
     }
 
     /// Get the pre-wrap rendered lines (before word wrapping).
     /// Returns cloned lines from the markdown renderer's current output.
     /// These are styled `Line<'static>` objects at their natural width, suitable for feeding into a ListPane which handles its own wrapping.
     pub fn pre_wrap_lines(&self) -> Vec<Line<'static>> {
-        self.state.borrow().renderer.view().lines.to_vec()
+        let mut state = self.state.borrow_mut();
+        Self::ensure_rendered_state(&mut state);
+        state.renderer.view().lines.to_vec()
     }
 
     /// Access the pre-wrap hyperlink targets via a closure, avoiding allocation.
@@ -206,7 +285,8 @@ impl MarkdownContent {
         &self,
         f: impl FnOnce(&[crate::engine::markdown::HyperlinkTarget]) -> R,
     ) -> R {
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
+        Self::ensure_rendered_state(&mut state);
         f(state.renderer.view().hyperlinks)
     }
 
@@ -214,7 +294,8 @@ impl MarkdownContent {
         &self,
         f: impl FnOnce(&[crate::engine::markdown::TableCopyMeta]) -> R,
     ) -> R {
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
+        Self::ensure_rendered_state(&mut state);
         f(state.renderer.view().tables)
     }
 
@@ -222,7 +303,8 @@ impl MarkdownContent {
     /// Avoids allocation (no source rebuild) so the caption path can call it every frame.
     /// The detection skeleton with the diagram source lives in [`mermaid_content`](Self::mermaid_content).
     pub fn mermaid_block_ranges(&self) -> Vec<std::ops::Range<usize>> {
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
+        Self::ensure_rendered_state(&mut state);
         super::mermaid_content::mermaid_block_ranges(&state.renderer.view())
     }
 
@@ -230,7 +312,8 @@ impl MarkdownContent {
     /// Call at construction/finish (never per streaming chunk) to capture the detected diagrams.
     /// Detection only; rendering is lazy, driven by the affordance row on click.
     pub fn mermaid_content(&self) -> super::mermaid_content::MermaidContent {
-        let state = self.state.borrow();
+        let mut state = self.state.borrow_mut();
+        Self::ensure_rendered_state(&mut state);
         super::mermaid_content::MermaidContent::from_view(&state.renderer.view())
     }
 
@@ -246,14 +329,22 @@ impl MarkdownContent {
         self.current_raw
     }
 
-    /// Drop the word-wrap cache (`cache_lines` / `cache_joiners`). Only entries near the viewport need it hot.
+    /// Drop ALL rebuildable render caches (`cache_lines`, `cache_joiners`, `renderer.output`,
+    /// `renderer.buffers`, and `renderer.open_code`), leaving only the raw markdown `source`.
+    /// Only entries near the viewport need rendered lines hot.
     pub fn evict_wrap_cache(&self) {
         let mut state = self.state.borrow_mut();
-        if state.cache_lines.is_empty() && state.cache_joiners.is_empty() {
+        if state.cache_lines.is_empty()
+            && state.cache_joiners.is_empty()
+            && !state.rendered
+            && state.renderer.view().lines.is_empty()
+        {
             return;
         }
         state.cache_lines = Vec::new();
         state.cache_joiners = Vec::new();
+        state.renderer.evict_render_output();
+        state.rendered = false;
         state.cache_generation = u64::MAX; // force rebuild on next use
         state.frozen_pre_wrap_count = 0;
         state.frozen_wrapped_count = 0;
@@ -265,7 +356,13 @@ impl MarkdownContent {
             self.current_raw = raw;
             let state = self.state.get_mut();
             state.renderer.set_pretty(!raw);
-            state.renderer.render(highlight_syntax());
+            let syn = highlight_syntax();
+            if state.finished {
+                state.renderer.finish(syn.as_deref());
+            } else {
+                state.renderer.render(syn.as_deref());
+            }
+            state.rendered = true;
             // set_pretty resets renderer frozen state
             state.frozen_pre_wrap_count = 0;
             state.frozen_wrapped_count = 0;
@@ -274,7 +371,7 @@ impl MarkdownContent {
     }
 
     /// Ensure the wrap cache is populated for the given width. Uses incremental wrapping: only re-wraps lines after the
-    /// renderer's frozen boundary.
+    /// renderer's stable prefix boundary.
     fn ensure_wrapped(&self, width: usize) {
         let mut state = self.state.borrow_mut();
         let current_theme = theme_cache::current_kind();
@@ -285,67 +382,80 @@ impl MarkdownContent {
             state.renderer.set_style(md_style::style());
             state.cache_theme = current_theme;
             state.cache_generation = u64::MAX; // force cache miss
-            // set_style resets renderer frozen state, so our tracking is stale
             state.frozen_pre_wrap_count = 0;
             state.frozen_wrapped_count = 0;
+            state.rendered = false;
         }
 
-        if state.cache_width == width && state.cache_generation == self.generation {
+        if state.rendered && state.cache_width == width && state.cache_generation == self.generation
+        {
             return;
         }
 
-        // Width or theme changed: full re-wrap (frozen cache invalid)
+        // Width changed: full re-wrap (frozen cache invalid)
         let width_changed = state.cache_width != width;
         if width_changed {
             state.frozen_pre_wrap_count = 0;
             state.frozen_wrapped_count = 0;
         }
 
-        // Update table width and re-render (only re-renders tail internally).
+        // Update table width; only re-render when table width actually invalidated output or we
+        // haven't rendered yet (or are still streaming).
+        let prev_lines_empty = state.renderer.view().lines.is_empty();
         state.renderer.set_max_table_width(Some(width));
-        state.renderer.render(highlight_syntax());
+        let table_invalidated = !prev_lines_empty && state.renderer.view().lines.is_empty();
+        if !state.rendered || table_invalidated {
+            let syn = highlight_syntax();
+            if state.finished {
+                state.renderer.finish(syn.as_deref());
+            } else {
+                state.renderer.render(syn.as_deref());
+            }
+            state.rendered = true;
+        }
 
-        let frozen_count = state.renderer.frozen_lines_count();
+        let stable_count = state.renderer.stable_lines_count();
+        if stable_count < state.frozen_pre_wrap_count {
+            state.frozen_pre_wrap_count = 0;
+            state.frozen_wrapped_count = 0;
+        }
 
-        // Only two ranges need wrapping. We clone the line slices we need *before* mutating
-        // cache_lines, because view() borrows the renderer immutably.
-
-        // Step 1: Wrap any newly frozen lines
-        let new_frozen_wrapped = if frozen_count > state.frozen_pre_wrap_count {
+        // Step 1: Wrap any newly stable lines (zero intermediate `.to_vec()` clone).
+        let new_frozen_wrapped = if stable_count > state.frozen_pre_wrap_count {
             state
                 .renderer
                 .view()
                 .lines
-                .get(state.frozen_pre_wrap_count..frozen_count)
-                .map(|new_frozen| word_wrap_lines_with_joiners(new_frozen.to_vec(), width))
+                .get(state.frozen_pre_wrap_count..stable_count)
+                .map(|new_frozen| word_wrap_static_slice_with_joiners(new_frozen, width))
         } else {
             None
         };
 
-        // Step 2: Wrap the tail (unfrozen) lines
+        // Step 2: Wrap the tail (unstable) lines
         let total_lines = state.renderer.view().lines.len();
-        let tail_wrapped = if frozen_count < total_lines {
+        let tail_wrapped = if stable_count < total_lines {
             state
                 .renderer
                 .view()
                 .lines
-                .get(frozen_count..)
-                .map(|tail| word_wrap_lines_with_joiners(tail.to_vec(), width))
+                .get(stable_count..)
+                .map(|tail| word_wrap_static_slice_with_joiners(tail, width))
         } else {
             None
         };
 
         // Now mutate the cache (no more borrows of view/renderer)
-        // Truncate the stale tail, keeping only the previously frozen wrapped output
+        // Truncate the stale tail, keeping only the previously stable wrapped output
         let frozen_wc = state.frozen_wrapped_count;
         state.cache_lines.truncate(frozen_wc);
         state.cache_joiners.truncate(frozen_wc);
 
-        // Append newly frozen wrapped lines
+        // Append newly stable wrapped lines
         if let Some((new_lines, new_joiners)) = new_frozen_wrapped {
             state.cache_lines.extend(new_lines);
             state.cache_joiners.extend(new_joiners);
-            state.frozen_pre_wrap_count = frozen_count;
+            state.frozen_pre_wrap_count = stable_count;
             state.frozen_wrapped_count = state.cache_lines.len();
         }
 
@@ -417,17 +527,12 @@ impl MarkdownContent {
 /// part of the logical pre-wrap content, so hyperlink column mapping must exclude it. Returns 0 for lines without
 /// recognizable indent prefixes.
 pub(super) fn compute_subsequent_indent_width(line: &Line<'_>) -> usize {
-    use unicode_width::UnicodeWidthStr;
-
-    // Flatten the line's spans into plain text
-    let flat: String = line.spans.iter().map(|s| s.content.as_ref()).collect();
-
-    // Blockquote/list lines start with one or more "│ " (U+2502 + space) prefixes
+    // Zero-alloc scan across spans: blockquote/list lines start with one or more "│ " (width 2).
     let mut width = 0;
-    let mut chars = flat.chars();
+    let mut chars = line.spans.iter().flat_map(|s| s.content.chars());
     while let Some('\u{2502}') = chars.next() {
         if chars.next() == Some(' ') {
-            width += UnicodeWidthStr::width("\u{2502} ");
+            width += 2;
         } else {
             break;
         }

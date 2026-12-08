@@ -499,9 +499,21 @@ where
                     }
                 }
 
-                let mut cloned_msg = assistant.clone();
-                cloned_msg.content = transformed_content;
-                first_pass.push(Message::Assistant(cloned_msg));
+                first_pass.push(Message::Assistant(AssistantMessage {
+                    content: transformed_content,
+                    api: assistant.api.clone(),
+                    provider: assistant.provider.clone(),
+                    model: assistant.model.clone(),
+                    endpoint: assistant.endpoint.clone(),
+                    thinking_level: assistant.thinking_level,
+                    usage: assistant.usage.clone(),
+                    stop_reason: assistant.stop_reason,
+                    error_message: assistant.error_message.clone(),
+                    diagnostics: assistant.diagnostics.clone(),
+                    response_id: assistant.response_id.clone(),
+                    duration_ms: assistant.duration_ms,
+                    timestamp: assistant.timestamp,
+                }));
             }
         }
     }

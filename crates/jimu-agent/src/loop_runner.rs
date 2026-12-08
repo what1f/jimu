@@ -435,8 +435,9 @@ pub(crate) async fn agent_loop_with_queues(
                 }
             }
 
-            // Run transform_context middleware chain
-            let mut transformed_messages = request_snapshot.messages.clone();
+            // Move `request_snapshot.messages` into `transformed_messages` (avoiding an extra full
+            // transcript clone) and drop `transformed_messages` right after converting to LLM format.
+            let mut transformed_messages = std::mem::take(&mut request_snapshot.messages);
             if !cancel.is_cancelled() {
                 for mw in &config.middlewares {
                     transformed_messages = mw
@@ -450,6 +451,7 @@ pub(crate) async fn agent_loop_with_queues(
 
             // Stream assistant response
             let assistant_msg = if cancel.is_cancelled() {
+                drop(transformed_messages);
                 let aborted = make_aborted_assistant(
                     &request_snapshot.model,
                     request_snapshot.thinking_level,
@@ -482,6 +484,8 @@ pub(crate) async fn agent_loop_with_queues(
                         tools_overridden,
                     )
                 };
+                // Drop `transformed_messages` before async key resolution and LLM streaming.
+                drop(transformed_messages);
 
                 let resolved_api_key = match &config.get_api_key {
                     Some(resolver) => {
@@ -541,6 +545,9 @@ pub(crate) async fn agent_loop_with_queues(
 
                     let event_stream =
                         provider.stream(&request_snapshot.model, &transcript, stream_options);
+                    // Drop `transcript` before awaiting the full streaming response so the agent
+                    // loop does not pin a duplicate copy across the network I/O duration.
+                    drop(transcript);
                     stream_assistant_response(
                         event_stream,
                         &request_snapshot.model,
@@ -605,7 +612,11 @@ pub(crate) async fn agent_loop_with_queues(
                 let tool_snapshot = AgentContextSnapshot {
                     system_prompt: request_snapshot.system_prompt.clone(),
                     tools: request_snapshot.tools.clone(),
-                    messages: current_messages.clone(),
+                    messages: if config.middlewares.is_empty() {
+                        Vec::new()
+                    } else {
+                        current_messages.clone()
+                    },
                     model: request_snapshot.model.clone(),
                     thinking_level: request_snapshot.thinking_level,
                     fast: request_snapshot.fast,
@@ -638,22 +649,26 @@ pub(crate) async fn agent_loop_with_queues(
             }
 
             // Run finish_turn middleware chain BEFORE TurnEnd
-            let finish_snapshot = AgentContextSnapshot {
-                system_prompt: request_snapshot.system_prompt,
-                tools: request_snapshot.tools,
-                messages: current_messages.clone(),
-                model: request_snapshot.model,
-                thinking_level: request_snapshot.thinking_level,
-                fast: request_snapshot.fast,
+            let decisions = if config.middlewares.is_empty() {
+                FinishTurnDecisions::default()
+            } else {
+                let finish_snapshot = AgentContextSnapshot {
+                    system_prompt: request_snapshot.system_prompt,
+                    tools: request_snapshot.tools,
+                    messages: current_messages.clone(),
+                    model: request_snapshot.model,
+                    thinking_level: request_snapshot.thinking_level,
+                    fast: request_snapshot.fast,
+                };
+                run_finish_turn(
+                    &config.middlewares,
+                    &assistant_msg,
+                    &tool_results,
+                    &finish_snapshot,
+                    &cancel,
+                )
+                .await
             };
-            let decisions = run_finish_turn(
-                &config.middlewares,
-                &assistant_msg,
-                &tool_results,
-                &finish_snapshot,
-                &cancel,
-            )
-            .await;
 
             let had_tool_results = !tool_results.is_empty();
             emit(AgentEvent::TurnEnd {
@@ -879,7 +894,7 @@ fn ensure_block_slot(
     }
 }
 
-fn apply_stream_event(partial: &mut AssistantMessage, event: &AssistantMessageEvent) {
+pub(crate) fn apply_stream_event(partial: &mut AssistantMessage, event: &AssistantMessageEvent) {
     match event {
         AssistantMessageEvent::TextStart { content_index } => {
             ensure_block_slot(
@@ -1064,7 +1079,6 @@ async fn stream_assistant_response(
                     });
                 }
                 emit(AgentEvent::MessageUpdate {
-                    message: p.clone(),
                     assistant_message_event: AssistantMessageEvent::Start { partial: p },
                 });
             }
@@ -1113,7 +1127,6 @@ async fn stream_assistant_response(
                     });
                 }
                 emit(AgentEvent::MessageUpdate {
-                    message: message.clone(),
                     assistant_message_event: AssistantMessageEvent::Done {
                         reason: message.stop_reason,
                         message: message.clone(),
@@ -1142,7 +1155,6 @@ async fn stream_assistant_response(
                     });
                 }
                 emit(AgentEvent::MessageUpdate {
-                    message: error.clone(),
                     assistant_message_event: AssistantMessageEvent::Error {
                         reason,
                         error: error.clone(),
@@ -1163,7 +1175,6 @@ async fn stream_assistant_response(
                 }
                 apply_stream_event(p, &other);
                 emit(AgentEvent::MessageUpdate {
-                    message: p.clone(),
                     assistant_message_event: other,
                 });
             }

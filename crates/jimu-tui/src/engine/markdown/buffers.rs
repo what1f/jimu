@@ -1,10 +1,14 @@
 //! Reusable buffers and internal data types used by `MarkdownHighlighter` during markdown parsing and rendering.
 
 use std::ops::Range;
+use std::sync::Arc;
 
 use super::syntax::SyntectStyle;
 use anstyle::Style as AnsiStyle;
 use ratatui::text::{Line, Span};
+
+/// Shared per-line syntax highlight spans (Arc-backed so streaming code caches clone O(1)).
+pub type HighlightedLine = Arc<[(SyntectStyle, String)]>;
 
 /// A range of text with optional styling.
 #[derive(Debug, Clone)]
@@ -18,8 +22,8 @@ pub struct Highlight {
 /// The raw spans render to either ANSI strings or ratatui Lines on demand.
 #[derive(Debug, Clone)]
 pub struct Replace {
-    /// Raw highlighted spans; each inner Vec is one line of the code block.
-    pub highlighted: Vec<Vec<(SyntectStyle, String)>>,
+    /// Raw highlighted spans; each inner slice is one line of the code block.
+    pub highlighted: Vec<HighlightedLine>,
     /// Source byte range this replaces.
     pub range: Range<usize>,
 }

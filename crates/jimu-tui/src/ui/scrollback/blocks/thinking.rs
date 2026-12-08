@@ -169,6 +169,27 @@ impl ThinkingBlock {
         self.content.push_chunk_deferred(chunk);
     }
 
+    /// Render any deferred streaming chunks accumulated during an event batch.
+    pub fn flush_deferred(&mut self) {
+        self.content.flush_deferred();
+    }
+
+    /// Finish streaming without re-rendering markdown and evict render caches (for blocks
+    /// collapsing immediately on finish).
+    pub fn finish_collapsed(&mut self) {
+        self.content.finish_evicted();
+        if self.elapsed_time_ms.is_none()
+            && let Some(start) = self.started_at
+        {
+            self.elapsed_time_ms = Some(start.elapsed().as_millis() as i64);
+        }
+    }
+
+    /// Zero-alloc check whether the thinking source contains only whitespace.
+    pub fn is_blank(&self) -> bool {
+        self.content.with_source(|s| s.trim().is_empty())
+    }
+
     /// Finish streaming and do a full re-render for safety.
     /// Freezes the local elapsed time from `started_at`.
     /// The collapsed view then shows the actual wall-clock duration the user experienced, not the server-reported delta.

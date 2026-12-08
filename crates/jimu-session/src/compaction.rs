@@ -526,14 +526,25 @@ impl CompactionStrategy for DefaultCompactionStrategy {
         provider: &'a dyn StreamProvider,
         input: CompactionInput,
     ) -> BoxFuture<'a, Result<CompactionOutput, SessionError>> {
+        // Drop unused `branch_entries` synchronously before creating the async state machine so
+        // pre-compaction history is not pinned in RAM across the compaction LLM call.
+        let CompactionInput {
+            model,
+            mut transcript,
+            branch_entries: _,
+            previous_summary,
+            first_kept_entry_id,
+            tokens_before: _,
+            config,
+            options,
+        } = input;
         Box::pin(async move {
-            let mut prompt = if input.previous_summary.is_some() {
+            let mut prompt = if previous_summary.is_some() {
                 UPDATE_SUMMARIZATION_PROMPT.to_string()
             } else {
                 INITIAL_SUMMARIZATION_PROMPT.to_string()
             };
-            if let Some(extra) = input
-                .config
+            if let Some(extra) = config
                 .custom_instructions
                 .as_deref()
                 .filter(|s| !s.trim().is_empty())
@@ -543,11 +554,12 @@ impl CompactionStrategy for DefaultCompactionStrategy {
             }
 
             // Preserve exact leading SystemMessage, resident tools, and all prior messages byte-for-byte.
-            let mut ctx = input.transcript;
-            ctx.messages
+            transcript
+                .messages
                 .push(Message::User(UserMessage::text(prompt, now_ms())));
+            let ctx = transcript;
 
-            let mut response = complete(provider, &input.model, &ctx, input.options.clone()).await;
+            let mut response = complete(provider, &model, &ctx, options.clone()).await;
 
             // If the transcript already exceeded the provider's hard context limit (reactive
             // compaction recovery), progressively trim a working copy of the middle conversation
@@ -557,21 +569,20 @@ impl CompactionStrategy for DefaultCompactionStrategy {
                     .error_message
                     .as_deref()
                     .is_some_and(is_context_overflow_error)
-                && !input.options.cancel.is_cancelled()
+                && !options.cancel.is_cancelled()
             {
                 let mut trimmed = ctx;
                 for pass in 0..3u8 {
                     if !trim_transcript_for_overflow_compaction(&mut trimmed, pass) {
                         break;
                     }
-                    response =
-                        complete(provider, &input.model, &trimmed, input.options.clone()).await;
+                    response = complete(provider, &model, &trimmed, options.clone()).await;
                     if response.stop_reason != StopReason::Error
                         || !response
                             .error_message
                             .as_deref()
                             .is_some_and(is_context_overflow_error)
-                        || input.options.cancel.is_cancelled()
+                        || options.cancel.is_cancelled()
                     {
                         break;
                     }
@@ -604,15 +615,12 @@ impl CompactionStrategy for DefaultCompactionStrategy {
                 ));
             }
 
-            let capped = cap_summary_length(
-                &raw_summary,
-                input.config.max_summary_chars,
-                input.model.context_window,
-            );
+            let capped =
+                cap_summary_length(&raw_summary, config.max_summary_chars, model.context_window);
 
             Ok(CompactionOutput {
                 summary: capped,
-                first_kept_entry_id: input.first_kept_entry_id,
+                first_kept_entry_id,
                 usage: Some(response.usage),
             })
         })

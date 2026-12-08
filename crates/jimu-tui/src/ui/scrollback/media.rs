@@ -30,20 +30,34 @@ fn strip_verbatim_prefix(path: &std::path::Path) -> PathBuf {
     }
 }
 
-/// Decode and validate the preview when an image codec is available.
+/// Read image dimensions from header bytes without decoding full pixel buffers.
 #[cfg(any(feature = "inline-image", feature = "clipboard-image"))]
 pub fn decode_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     use std::io::Cursor;
-    let decoded = image::ImageReader::new(Cursor::new(bytes))
+    image::ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .ok()?
-        .decode()
-        .ok()?;
-    Some((decoded.width(), decoded.height()))
+        .into_dimensions()
+        .ok()
 }
 
 #[cfg(not(any(feature = "inline-image", feature = "clipboard-image")))]
 pub fn decode_image_dimensions(_bytes: &[u8]) -> Option<(u32, u32)> {
+    None
+}
+
+#[cfg(any(feature = "inline-image", feature = "clipboard-image"))]
+fn decode_image_dimensions_from_path(path: &std::path::Path) -> Option<(u32, u32)> {
+    image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?
+        .into_dimensions()
+        .ok()
+}
+
+#[cfg(not(any(feature = "inline-image", feature = "clipboard-image")))]
+fn decode_image_dimensions_from_path(_path: &std::path::Path) -> Option<(u32, u32)> {
     None
 }
 
@@ -79,8 +93,7 @@ impl ScrollbackImageRef {
         if !cfg!(any(feature = "inline-image", feature = "clipboard-image")) {
             return None;
         }
-        let bytes = std::fs::read(&path).ok()?;
-        let dimensions = Some(decode_image_dimensions(&bytes)?);
+        let dimensions = Some(decode_image_dimensions_from_path(&path)?);
         Some(Self {
             path,
             dimensions,

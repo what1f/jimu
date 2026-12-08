@@ -24,8 +24,14 @@ impl AgentMessageBlock {
         let text = text.into();
         let image_refs = crate::ui::scrollback::media::extract_image_refs(&text);
         let video_refs = crate::ui::scrollback::media::extract_video_refs(&text);
+        let has_mermaid = text.contains("mermaid");
         let content = MarkdownContent::new(text);
-        let mermaid = content.mermaid_content();
+        // Only trigger eager markdown parsing when the text may actually contain a mermaid fence.
+        let mermaid = if has_mermaid {
+            content.mermaid_content()
+        } else {
+            MermaidContent::default()
+        };
         Self {
             content,
             image_refs,
@@ -67,11 +73,21 @@ impl AgentMessageBlock {
     /// Finish streaming and do a full re-render for safety.
     pub fn finish(&mut self) {
         self.content.finish();
-        let text = self.content.text();
-        self.image_refs = crate::ui::scrollback::media::extract_image_refs(&text);
-        self.video_refs = crate::ui::scrollback::media::extract_video_refs(&text);
+        let (image_refs, video_refs, has_mermaid) = self.content.with_source(|text| {
+            (
+                crate::ui::scrollback::media::extract_image_refs(text),
+                crate::ui::scrollback::media::extract_video_refs(text),
+                text.contains("mermaid"),
+            )
+        });
+        self.image_refs = image_refs;
+        self.video_refs = video_refs;
         // Detection runs once the render is final, after the renderer freezes, never per streaming chunk
-        self.mermaid = self.content.mermaid_content();
+        self.mermaid = if has_mermaid {
+            self.content.mermaid_content()
+        } else {
+            MermaidContent::default()
+        };
     }
 
     /// The detected Mermaid diagrams for this message (empty until finished or constructed from complete text).

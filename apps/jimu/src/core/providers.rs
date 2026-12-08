@@ -1342,7 +1342,9 @@ impl StreamProvider for AuthStreamProvider {
                     }
                     resolved.headers.extend(headers);
                 }
-                provider.stream(&resolved, &context, options)
+                let stream = provider.stream(&resolved, &context, options);
+                drop(context);
+                stream
             })
             .flatten(),
         )

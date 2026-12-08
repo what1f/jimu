@@ -209,15 +209,20 @@ fn render_diff_hunks_core(
             #[cfg(feature = "syntax")]
             let mut content_spans = match line.tag {
                 ChangeTag::Delete => {
-                    render_content_spans(&text, line.tag, theme, &mut old_highlighter, syntect)
+                    render_content_spans(&text, line.tag, theme, &mut old_highlighter, &syntect)
                 }
                 ChangeTag::Insert => {
-                    render_content_spans(&text, line.tag, theme, &mut new_highlighter, syntect)
+                    render_content_spans(&text, line.tag, theme, &mut new_highlighter, &syntect)
                 }
                 ChangeTag::Equal => {
-                    let spans =
-                        render_content_spans(&text, line.tag, theme, &mut new_highlighter, syntect);
-                    advance_highlighter(&mut old_highlighter, &text, syntect);
+                    let spans = render_content_spans(
+                        &text,
+                        line.tag,
+                        theme,
+                        &mut new_highlighter,
+                        &syntect,
+                    );
+                    advance_highlighter(&mut old_highlighter, &text, &syntect);
                     spans
                 }
             };

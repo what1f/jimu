@@ -8,16 +8,15 @@ use super::super::dom::Dom;
 use super::super::markdown;
 use super::{constants::CANDIDATES, metadata, removals, standardize};
 
-pub(in crate::web::web2md) fn extract(source: &Dom) -> Option<Web2MdDocument> {
-    let base = source.base_url();
-    let metadata = metadata::extract(source, &base);
-    let mut dom = source.clone();
+pub(in crate::web::web2md) fn extract(mut dom: Dom) -> Option<Web2MdDocument> {
+    let base = dom.base_url();
+    let metadata = metadata::extract(&dom, &base);
+    let url = dom.url.clone();
     removals::clean(&mut dom);
     let article = main_content(&dom)?;
     standardize::clean(&mut dom, article, &base, &metadata.title);
     let article = dom.element(article)?;
     let mut markdown = markdown::convert(article);
-    let html = article.inner_html();
 
     // Some pages put their full article in JSON-LD while the visible body is a teaser.
     if markdown.split_whitespace().count() < 50
@@ -30,8 +29,7 @@ pub(in crate::web::web2md) fn extract(source: &Dom) -> Option<Web2MdDocument> {
         return None;
     }
 
-    let mut document = Web2MdDocument::new(source.url.clone(), markdown, "generic");
-    document.html = Some(html);
+    let mut document = Web2MdDocument::new(url, markdown, "generic");
     document.title = metadata.title;
     document.author = metadata.author;
     document.site = metadata.site;

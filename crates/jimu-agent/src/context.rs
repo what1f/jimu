@@ -42,7 +42,31 @@ pub(crate) fn convert_to_llm_with_overrides(
     system_overridden: bool,
     tools_overridden: bool,
 ) -> TranscriptContext {
-    let mut llm_messages = Vec::with_capacity(messages.len() + 1);
+    let has_leading_system = messages
+        .iter()
+        .find_map(|msg| match msg {
+            AgentMessage::Llm(m) => Some(matches!(m, Message::System(_))),
+            AgentMessage::Custom {
+                include_in_llm: true,
+                ..
+            } => Some(false),
+            AgentMessage::Custom {
+                include_in_llm: false,
+                ..
+            } => None,
+        })
+        .unwrap_or(false);
+
+    let mut llm_messages = Vec::with_capacity(messages.len() + usize::from(!has_leading_system));
+    if !has_leading_system {
+        llm_messages.push(Message::System(SystemMessage {
+            content: system_prompt.to_string(),
+            sections: Vec::new(),
+            tools_added: tools.to_vec(),
+            tools_removed: Vec::new(),
+            timestamp: 0,
+        }));
+    }
     for msg in messages {
         match msg {
             AgentMessage::Llm(m) => llm_messages.push(m.clone()),
@@ -69,7 +93,7 @@ pub(crate) fn convert_to_llm_with_overrides(
         }
     }
 
-    if let Some(Message::System(first)) = llm_messages.first_mut() {
+    if has_leading_system && let Some(Message::System(first)) = llm_messages.first_mut() {
         if system_overridden || (first.content.is_empty() && !system_prompt.is_empty()) {
             first.content = system_prompt.to_string();
         }
@@ -79,19 +103,8 @@ pub(crate) fn convert_to_llm_with_overrides(
                 first.tools_removed.clear();
             }
         }
-        TranscriptContext {
-            messages: llm_messages,
-        }
-    } else {
-        let mut all = Vec::with_capacity(llm_messages.len() + 1);
-        all.push(Message::System(SystemMessage {
-            content: system_prompt.to_string(),
-            sections: Vec::new(),
-            tools_added: tools.to_vec(),
-            tools_removed: Vec::new(),
-            timestamp: 0,
-        }));
-        all.extend(llm_messages);
-        TranscriptContext { messages: all }
+    }
+    TranscriptContext {
+        messages: llm_messages,
     }
 }

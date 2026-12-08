@@ -587,12 +587,15 @@ impl TuiApp {
                     self.finish_job(outcome);
                 },
                 event=events.select_next_some()=>{
+                    self.history.defer_deltas = true;
                     if matches!(event, TuiEvent::TurnEnded) {
                         self.resume_refresh_needed = true;
                     }
                     self.event(event);
                     for n in 1..32 {
                         if let Err(e) = status.emit(self.program_status()) {
+                            self.history.defer_deltas = false;
+                            self.history.flush_deferred_deltas();
                             break 'drive Err(e);
                         }
                         // Render a newly opened request before any more events or mouse input.
@@ -606,6 +609,8 @@ impl TuiApp {
                         self.event(next);
                         burst=n==31;
                     }
+                    self.history.defer_deltas = false;
+                    self.history.flush_deferred_deltas();
                 },
                 item=input.next()=>match item {
                     Some(Ok(i))=>self.deliver_input(i),
@@ -624,6 +629,12 @@ impl TuiApp {
                     #[cfg(feature = "history-search")]
                     {
                         dirty |= self.composer.poll_history();
+                    }
+                    #[cfg(feature = "syntax")]
+                    if !self.running {
+                        crate::engine::render::syntax::release_idle_syntect(
+                            std::time::Duration::from_secs(10),
+                        );
                     }
                 }
             }

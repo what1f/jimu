@@ -143,3 +143,10 @@ CLI 宿主放弃重型嵌入式脚本运行时，统一采用「声明式配置 
 原生结果保存在助手消息的 `provider` 块，宿主可以读取 `data`。适配器只在同提供方、模型、协议和端点回放标为 `replay` 的块。引用保存在正文的 `annotations`。Anthropic 的容器 ID 用于后续请求，`pause_turn` 触发下一次生成。需要显式审批的远程 MCP 请求交给 `AgentMiddleware::approve_server_tool`。
 
 CLI 启动用本地模型配置、恢复记录和目录快照（允许过期），不等待目录网络。TUI/ACP 在后台刷新候选，不修改当前模型。RPC 按显式目录查询刷新，RPC 和单次执行在没有本地可用模型时才为 prompt 等待发现。CLI 首个实际 HTTP 请求才在阻塞线程池创建共享客户端；独立 Rust SDK 构造器不变。缓存与 `providers.json` 分开保存，账号和端点决定缓存身份。SDK 使用相同的目录解析代码，存储策略归宿主。
+
+### 3.8 低内存稳态与零放大热路径
+
+长会话与高吞吐流式场景下，引擎在每一层显式控制驻留与峰值内存：
+- **JSONL 偏移索引与冷数据驱逐（`jimu-session` / `jimu-kit`）**：落盘会话为每条日志记录字节偏移 `EntryLocation` 与轻量元数据（token 估算、计费、分支结构），压缩或回合结束后自动驱逐冷/已落盘消息体（`evict_cold_entries` / `evict_disk_backed_messages`），仅保留 `Agent` 侧单份活跃上下文；`usage_summary`、`context_usage`、`has_messages` 直接命中元数据缓存，`entries()` / `entries_since()` / `active_branch_since()` 按需读盘水合；CLI 会话目录扫描使用扁平流式扫描器跳过消息体与图片字段。
+- **单副本请求生命周期与增量流事件（`jimu-ai` / `jimu-agent`）**：`AgentEvent::MessageUpdate` 仅传递增量 `delta`（不再按 token 克隆整条 `AssistantMessage`）；`jimu-agent` 与 5 套线协议适配器在进入网络 `.await` 前提前释放历史消息副本与临时 JSON DOM，避免流式响应期间内存放大；`jimu-tools` 对图片解码设置像素与内存上限、`web_fetch`（Defuddle）按值传递 DOM 零全树克隆、`read` 达上限后走纯字节计数尾扫。
+- **有界可释放高亮与滚屏渲染缓存（`jimu-tui`）**：跨主题共享单份 `Arc<SyntaxSet>` 并限制常驻编译语法数（超限轮换、空闲 10s 自动卸载并调用 `malloc_zone_pressure_relief` / `malloc_trim` 归还 OS 物理页）；滚屏条目采用惰性解析与视口外/行内提交即驱逐，开放代码块增量追加并复用已提交高亮行，流式增量按帧合批且禁止在 token delta 上重算会话遥测。

@@ -20,6 +20,7 @@
 //!   So this is invoked once per block per render pass and only needs to persist *across* passes.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use syntect::highlighting::{
     HighlightIterator, HighlightState, Highlighter, Style as SyntectStyle,
@@ -29,8 +30,8 @@ use syntect::util::LinesWithEndings;
 
 use crate::engine::markdown::syntax::{Syntect, syntax_highlight_raw};
 
-/// Per-line highlight output: styled `(style, text)` segments for one line.
-type HlLine = Vec<(SyntectStyle, String)>;
+/// Per-line highlight output: shared styled `(style, text)` segments for one line.
+type HlLine = Arc<[(SyntectStyle, String)]>;
 
 /// Byte budget for memoized closed-fence bodies; cleared wholesale on overflow.
 /// Sized in body bytes (not entries) because pulldown can split a list-indented fence into per-line `Event::Text` fragments.
@@ -113,7 +114,52 @@ impl OpenCodeHighlighter {
             // The hit clone is the same accepted O(lines)/pass residual as the open-block return below (see TODO on `highlight`)
             return Some(hit.clone());
         }
-        let lines = syntax_highlight_raw(Some(syn), fence_info, text)?;
+        // Fast path: when a streaming open code fence just received its closing ``` line
+        // (possibly alongside a few final code lines), reuse `committed_lines` and only
+        // highlight the tiny uncommitted suffix instead of re-highlighting the entire block.
+        let lines = if fence_info == self.fence_info
+            && self.committed_len > 0
+            && self.committed_len <= text.len()
+            && self.committed_prefix_matches(text)
+        {
+            if self.committed_len == text.len() {
+                self.committed_lines.clone()
+            } else if let Some(uncommitted) = text.get(self.committed_len..) {
+                let mut out = self.committed_lines.clone();
+                let highlighter = Highlighter::new(&syn.theme);
+                let mut parse_state = self.parse_state.clone();
+                let mut highlight_state = self.highlight_state.clone();
+                let mut ok = true;
+                for line in LinesWithEndings::from(uncommitted) {
+                    match parse_state.parse_line(line, &syn.syntax_set) {
+                        Ok(ops) => {
+                            let highlighted: HlLine = HighlightIterator::new(
+                                &mut highlight_state,
+                                &ops,
+                                line,
+                                &highlighter,
+                            )
+                            .map(|(s, t)| (s, t.to_string()))
+                            .collect();
+                            out.push(highlighted);
+                        }
+                        Err(_) => {
+                            ok = false;
+                            break;
+                        }
+                    }
+                }
+                if ok {
+                    out
+                } else {
+                    syntax_highlight_raw(Some(syn), fence_info, text)?
+                }
+            } else {
+                syntax_highlight_raw(Some(syn), fence_info, text)?
+            }
+        } else {
+            syntax_highlight_raw(Some(syn), fence_info, text)?
+        };
         if self.closed_memo_bytes.saturating_add(text.len()) > CLOSED_MEMO_CAP_BYTES {
             self.closed_memo.clear();
             self.closed_memo_bytes = 0;
@@ -178,7 +224,7 @@ impl OpenCodeHighlighter {
                         return None;
                     }
                 };
-                let highlighted =
+                let highlighted: HlLine =
                     HighlightIterator::new(&mut self.highlight_state, &ops, line, &highlighter)
                         .map(|(s, t)| (s, t.to_string()))
                         .collect();
@@ -199,19 +245,89 @@ impl OpenCodeHighlighter {
                 tentative = Some(
                     HighlightIterator::new(&mut highlight_state, &ops, line, &highlighter)
                         .map(|(s, t)| (s, t.to_string()))
-                        .collect(),
+                        .collect::<HlLine>(),
                 );
             }
         }
 
-        // TODO: this clone keeps the open-block RETURN at O(lines)/pass = O(lines^2)/stream
-        // It only copies precomputed style spans; the expensive syntect parse/highlight CPU is already O(N) total
-        // The surrounding tail render and url_scan are likewise O(N)/pass, so this is tracked as an accepted residual, not a regression
         let mut out = self.committed_lines.clone();
         if let Some(last) = tentative {
             out.push(last);
         }
         Some(out)
+    }
+
+    /// Number of committed (`\n`-terminated) lines currently cached for the open block.
+    pub(crate) fn committed_lines_len(&self) -> usize {
+        self.committed_lines.len()
+    }
+
+    pub(crate) fn fence_info(&self) -> &str {
+        &self.fence_info
+    }
+
+    pub(crate) fn start_in_tail(&self) -> usize {
+        self.start_in_tail
+    }
+
+    /// Incrementally highlight ONLY the newly appended bytes of the active open code block
+    /// (since `committed_len`), returning `(prev_committed_lines_len, newly_committed_lines, tentative_line)`.
+    /// Returns `None` if the active block doesn't match or parse fails (caller falls back to full tail render).
+    pub(crate) fn highlight_open_delta(
+        &mut self,
+        syn: &Syntect,
+        fence_info: &str,
+        start_in_tail: usize,
+        text: &str,
+    ) -> Option<(usize, Vec<HlLine>, Option<HlLine>)> {
+        if fence_info != self.fence_info
+            || start_in_tail != self.start_in_tail
+            || !self.committed_prefix_matches(text)
+        {
+            return None;
+        }
+        let prev_committed = self.committed_lines.len();
+        if self.committed_len == text.len() {
+            return Some((prev_committed, Vec::new(), None));
+        }
+        let highlighter = Highlighter::new(&syn.theme);
+        let rest = text.get(self.committed_len..)?;
+        let mut newly_committed = Vec::new();
+        let mut tentative: Option<HlLine> = None;
+        for line in LinesWithEndings::from(rest) {
+            if line.ends_with('\n') {
+                let ops = match self.parse_state.parse_line(line, &syn.syntax_set) {
+                    Ok(ops) => ops,
+                    Err(_) => {
+                        self.fence_info.clear();
+                        return None;
+                    }
+                };
+                let highlighted: HlLine =
+                    HighlightIterator::new(&mut self.highlight_state, &ops, line, &highlighter)
+                        .map(|(s, t)| (s, t.to_string()))
+                        .collect();
+                self.committed_lines.push(Arc::clone(&highlighted));
+                newly_committed.push(highlighted);
+                self.committed_len += line.len();
+            } else {
+                let mut parse_state = self.parse_state.clone();
+                let mut highlight_state = self.highlight_state.clone();
+                let ops = match parse_state.parse_line(line, &syn.syntax_set) {
+                    Ok(ops) => ops,
+                    Err(_) => {
+                        self.fence_info.clear();
+                        return None;
+                    }
+                };
+                tentative = Some(
+                    HighlightIterator::new(&mut highlight_state, &ops, line, &highlighter)
+                        .map(|(s, t)| (s, t.to_string()))
+                        .collect::<HlLine>(),
+                );
+            }
+        }
+        Some((prev_committed, newly_committed, tentative))
     }
 
     /// Whether the committed prefix is still a prefix of `text` (append-only safety check).
@@ -223,7 +339,7 @@ impl OpenCodeHighlighter {
         let bytes = text.as_bytes();
         let mut pos = 0;
         for line in &self.committed_lines {
-            for (_, piece) in line {
+            for (_, piece) in line.iter() {
                 let end = pos + piece.len();
                 if bytes.get(pos..end) != Some(piece.as_bytes()) {
                     return false;

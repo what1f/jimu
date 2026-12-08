@@ -774,14 +774,7 @@ impl RpcRuntime {
             }
             RpcCommand::GetEntries { since } => {
                 let session = self.current_session();
-                let all_entries = session.entries();
-                let entries = match since.as_deref() {
-                    Some(since_id) => match all_entries.iter().position(|e| e.id == since_id) {
-                        Some(idx) => all_entries[idx + 1..].to_vec(),
-                        None => Vec::new(),
-                    },
-                    None => all_entries,
-                };
+                let entries = session.entries_since(since.as_deref());
                 let leaf_id = session.leaf_id();
                 self.writer.send_json(&RpcResponse::ok(
                     id,

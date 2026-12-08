@@ -81,6 +81,8 @@ pub async fn run_example(workspace: &std::path::Path, api_key: String) -> Result
     let session = KitSession::new(provider, cfg)?;
 
     // 4. 发起对话并消费实时事件流
+    // 注意：AgentEvent::MessageUpdate 仅携带增量 `delta`（不按 token 克隆整条消息）；
+    // 完整消息在 `MessageEnd` 或回合结束后的 `session.entries_since(...)` / `active_branch_since(...)` 中获取。
     let mut stream = session.prompt_stream("查找项目里的所有 Cargo.toml 并总结工作区结构")?;
     while let Some(event) = stream.next().await {
         if let KitEvent::Agent(agent_ev) = event {
@@ -90,6 +92,8 @@ pub async fn run_example(workspace: &std::path::Path, api_key: String) -> Result
     Ok(())
 }
 ```
+
+> **冷会话按需分页提示**：使用 `JsonlSessionStore` 时，`SessionManager` / `KitSession` 会在压缩及回合落稳后自动驱逐冷/已落盘消息体，通过字节偏移按需水合。高频只读查询优先使用零克隆接口（`has_messages()`、`entry_count()`、`usage_summary()`、`context_usage()`、`entries_since(id)`、`active_branch_since(id)`），避免不必要的全量 `entries()` 读盘。
 
 ---
 

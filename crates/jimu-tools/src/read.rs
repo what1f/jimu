@@ -219,6 +219,34 @@ fn read_text(
     loop {
         let line_no = total_lines + 1;
         let capture = line_no >= offset && ends.len() < max_lines && !full;
+        if !capture && line_no >= offset {
+            // Fast byte-only tail scan after reaching line/byte cap: avoids UTF-8 validation and
+            // per-char counting over potentially hundreds of megabytes of remaining file bytes.
+            let mut saw_any_tail = false;
+            let mut ended_with_nl = true;
+            loop {
+                if cancel.is_cancelled() {
+                    return Err("Tool call aborted".into());
+                }
+                let buf = reader
+                    .fill_buf()
+                    .map_err(|err| format!("Could not read '{shown}': {err}"))?;
+                if buf.is_empty() {
+                    break;
+                }
+                saw_any_tail = true;
+                let nl_count = buf.iter().filter(|&&b| b == b'\n').count();
+                total_lines += nl_count;
+                total_bytes += buf.len();
+                ended_with_nl = buf.last() == Some(&b'\n');
+                let len = buf.len();
+                reader.consume(len);
+            }
+            if saw_any_tail && !ended_with_nl {
+                total_lines += 1;
+            }
+            break;
+        }
         let Some((bytes, chars)) =
             read_line_prefix(&mut reader, &mut chunk, &mut prefix, capture, cancel)
                 .map_err(|err| format!("Could not read '{shown}': {err}"))?

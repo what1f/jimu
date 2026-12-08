@@ -326,7 +326,8 @@ impl PlanApprovalPane {
         let text = state.plan_content.as_deref().unwrap_or(labels.empty_plan);
         let mut renderer = StreamingMarkdownRenderer::new(md_style::style(), true);
         renderer.push(text);
-        renderer.finish(markdown_syntax());
+        let syn = markdown_syntax();
+        renderer.finish(syn.as_deref());
         let lines = renderer
             .view()
             .lines

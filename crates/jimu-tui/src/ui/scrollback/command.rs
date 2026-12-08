@@ -626,7 +626,7 @@ fn build_raw_bash_lines(
         };
         #[cfg(feature = "syntax")]
         let spans =
-            crate::engine::render::syntax::highlight_line(physical, &mut hl, syntect, fallback);
+            crate::engine::render::syntax::highlight_line(physical, &mut hl, &syntect, fallback);
         #[cfg(not(feature = "syntax"))]
         let spans = [Span::styled(physical.to_owned(), fallback)];
         if physical.is_empty() {

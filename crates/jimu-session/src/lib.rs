@@ -18,7 +18,9 @@ pub use compaction::{
 };
 pub use error::SessionError;
 pub use manager::{PreparedCompaction, SessionConfig, SessionManager, SessionSubscriptionId};
-pub use store::{JsonlSessionStore, MemorySessionStore, SessionStore};
+pub use store::{
+    EntryLocation, IndexedSessionLoad, JsonlSessionStore, MemorySessionStore, SessionStore,
+};
 pub use types::{
     CURRENT_SESSION_VERSION, CompactionCheckpoint, ModelUsageSummary, ReconstructedContext,
     SessionEntry, SessionEntryPayload, SessionEvent, SessionHeader, SessionModelMetadata,

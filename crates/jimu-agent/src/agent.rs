@@ -753,6 +753,16 @@ impl Agent {
             .clone()
     }
 
+    /// Clone only the last message in the active transcript without cloning the full `Vec<AgentMessage>`.
+    pub fn last_message(&self) -> Option<AgentMessage> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .messages
+            .last()
+            .cloned()
+    }
+
     pub fn pending_tool_calls(&self) -> Vec<String> {
         self.inner
             .lock()
@@ -1501,10 +1511,29 @@ async fn drive_prepared_run(
                 AgentEvent::MessageStart { message } => {
                     inner.streaming_message = Some(message.clone());
                 }
-                AgentEvent::MessageUpdate { message, .. } => {
-                    inner.streaming_message =
-                        Some(AgentMessage::Llm(Message::Assistant(message.clone())));
-                }
+                AgentEvent::MessageUpdate {
+                    assistant_message_event,
+                } => match assistant_message_event {
+                    jimu_ai::AssistantMessageEvent::Start { partial } => {
+                        inner.streaming_message =
+                            Some(AgentMessage::Llm(Message::Assistant(partial.clone())));
+                    }
+                    jimu_ai::AssistantMessageEvent::Done { message, .. } => {
+                        inner.streaming_message =
+                            Some(AgentMessage::Llm(Message::Assistant(message.clone())));
+                    }
+                    jimu_ai::AssistantMessageEvent::Error { error, .. } => {
+                        inner.streaming_message =
+                            Some(AgentMessage::Llm(Message::Assistant(error.clone())));
+                    }
+                    other => {
+                        if let Some(AgentMessage::Llm(Message::Assistant(partial))) =
+                            inner.streaming_message.as_mut()
+                        {
+                            crate::loop_runner::apply_stream_event(partial, other);
+                        }
+                    }
+                },
                 AgentEvent::MessageEnd { message } => {
                     inner.streaming_message = None;
                     inner.messages.push(message.clone());

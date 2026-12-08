@@ -362,6 +362,9 @@ impl Frame {
                     Record::Json(serde_json::from_slice(&self.bytes).ok())
                 };
                 self.bytes.clear();
+                if self.bytes.capacity() > 64 * 1024 {
+                    self.bytes.shrink_to(8192);
+                }
                 self.too_long = false;
                 return Ok(Some(record));
             }

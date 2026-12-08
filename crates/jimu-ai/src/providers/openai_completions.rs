@@ -395,19 +395,22 @@ pub fn stream(
         let cancel = options.cancel.clone();
         let mut output = new_assistant_message(&model, options.reasoning);
 
-        let body_val = build_request_body(&model, &context, &options);
-        let body_bytes = match serde_json::to_vec(&body_val) {
-            Ok(v) => Bytes::from(v),
-            Err(err) => {
-                emit_protocol_error(
-                    &sink,
-                    output,
-                    "serialization_error",
-                    format!("failed to serialize OpenAI Completions request: {err}"),
-                    &cancel,
-                    started_at,
-                );
-                return;
+        let body_bytes = {
+            let body_val = build_request_body(&model, &context, &options);
+            drop(context);
+            match serde_json::to_vec(&body_val) {
+                Ok(v) => Bytes::from(v),
+                Err(err) => {
+                    emit_protocol_error(
+                        &sink,
+                        output,
+                        "serialization_error",
+                        format!("failed to serialize OpenAI Completions request: {err}"),
+                        &cancel,
+                        started_at,
+                    );
+                    return;
+                }
             }
         };
 

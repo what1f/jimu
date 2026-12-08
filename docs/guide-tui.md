@@ -19,7 +19,7 @@ jimu-tui = { path = "crates/jimu-tui", features = ["jimu", "clipboard-image", "i
 
 | Feature | 默认 | 说明 |
 | :--- | :---: | :--- |
-| `syntax` | ✓ | 纯 Rust `syntect`（`default-fancy`）+ `two-face` 语法高亮（含预构建 Swift 语法） |
+| `syntax` | ✓ | 纯 Rust `syntect`（`default-fancy`）+ `two-face` 语法高亮（跨主题共享单份语法集、有界编译语法轮换、空闲 10s 自动卸载归还内存，含预构建 Swift 语法） |
 | `system-appearance` | ✓ | OSC11 + 系统暗/亮外观监听（自动在 `Light` 浅色与 `Dark` 深色间切换） |
 | `history-search` | ✓ | `Ctrl+R` 历史输入模糊搜索 |
 | `scrolling-regions` | ✓ | DECSTBM 滚动区域优化 |

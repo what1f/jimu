@@ -16,7 +16,9 @@ pub(crate) fn to_anstyle(style: SyntectStyle) -> anstyle::Style {
     match style {}
 }
 
-type HighlightedLines = Vec<Vec<(SyntectStyle, String)>>;
+use std::sync::Arc;
+
+type HighlightedLines = Vec<Arc<[(SyntectStyle, String)]>>;
 
 pub(crate) fn syntax_highlight_raw(
     _syn: Option<&Syntect>,
@@ -41,6 +43,32 @@ impl OpenCodeHighlighter {
         _body_reaches_eof: bool,
         _text: &str,
     ) -> Option<HighlightedLines> {
+        None
+    }
+
+    pub(crate) fn committed_lines_len(&self) -> usize {
+        0
+    }
+
+    pub(crate) fn fence_info(&self) -> &str {
+        ""
+    }
+
+    pub(crate) fn start_in_tail(&self) -> usize {
+        0
+    }
+
+    pub(crate) fn highlight_open_delta(
+        &mut self,
+        _syn: &Syntect,
+        _fence_info: &str,
+        _start_in_tail: usize,
+        _text: &str,
+    ) -> Option<(
+        usize,
+        HighlightedLines,
+        Option<Arc<[(SyntectStyle, String)]>>,
+    )> {
         None
     }
 }

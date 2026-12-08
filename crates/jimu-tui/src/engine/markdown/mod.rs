@@ -46,7 +46,7 @@ mod source_map;
 pub mod streaming;
 pub mod style;
 #[cfg(feature = "syntax")]
-mod syntax;
+pub(crate) mod syntax;
 #[cfg(not(feature = "syntax"))]
 #[path = "syntax_plain.rs"]
 mod syntax;

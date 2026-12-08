@@ -14,19 +14,14 @@ use crate::{
     },
     tools::{ALL_BUILTIN_TOOL_NAMES, ToolSelection},
 };
-use jimu_agent::{AgentMessage, AgentMiddleware, AgentTool};
-use jimu_ai::{
-    ApiKind, Client, ContentPart, HttpTransport, Message, Model, StreamProvider, ThinkingLevel,
-};
+use jimu_agent::{AgentMiddleware, AgentTool};
+use jimu_ai::{ApiKind, Client, HttpTransport, Model, StreamProvider, ThinkingLevel};
 use jimu_kit::{
     BackgroundEventSender, BackgroundNotification, CALL_TOOL_NAME, CODEMODE_EXEC_TOOL_NAME,
     InstructionDiscoveryConfig, KitSession, KitSessionConfig, KitToolSpec, ModelResolver,
     SkillDiscoveryConfig, WalkBoundary,
 };
-use jimu_session::{
-    JsonlSessionStore, SessionEntry, SessionEntryPayload, SessionHeader, SessionModelMetadata,
-    SessionStore,
-};
+use jimu_session::{SessionEntry, SessionEntryPayload, SessionHeader, SessionModelMetadata};
 use jimu_tools::{
     BackgroundEventCallback, BackgroundToolEvent, BuiltinToolSet, SleepTool, WakeGate,
     WebFetchConfig, WebFetchTool, WorkspaceTools, WorkspaceToolsConfig,
@@ -280,11 +275,43 @@ pub fn has_existing_session_content(jsonl_path: &Path) -> Result<bool, String> {
     }
 }
 
+/// Read ONLY the first non-empty JSONL record to extract `SessionHeader` without parsing or
+/// allocating any subsequent message/image entries.
+fn read_session_header_only(path: &Path) -> Result<Option<SessionHeader>, String> {
+    use std::io::{BufRead, BufReader};
+    #[derive(Deserialize)]
+    #[serde(tag = "record", rename_all = "snake_case")]
+    enum HeaderOnlyRecord {
+        Header(Box<SessionHeader>),
+        Entry(serde::de::IgnoredAny),
+    }
+
+    let file = fs::File::open(path).map_err(|err| err.to_string())?;
+    let mut reader = BufReader::new(file);
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let n = reader.read_line(&mut line).map_err(|err| err.to_string())?;
+        if n == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let parsed: HeaderOnlyRecord =
+            serde_json::from_str(trimmed).map_err(|err| format!("line 1: {err}"))?;
+        return match parsed {
+            HeaderOnlyRecord::Header(h) => Ok(Some(*h)),
+            HeaderOnlyRecord::Entry(_) => Ok(None),
+        };
+    }
+}
+
 /// Read the recorded working directory from a persisted JSONL session header, if present.
 pub fn read_session_cwd(jsonl_path: &Path) -> Option<PathBuf> {
     let real = canonical_jsonl_path(jsonl_path);
-    let store = JsonlSessionStore::new(&real);
-    let (header, _) = store.load().ok()?;
+    let header = read_session_header_only(&real).ok()?;
     header.and_then(|h| h.cwd).map(PathBuf::from)
 }
 
@@ -302,8 +329,7 @@ pub fn resolve_existing_session_cwd(
     if !has_existing_session_content(&real)? {
         return Ok(fallback_cwd.to_path_buf());
     }
-    let store = JsonlSessionStore::new(&real);
-    let (header, _) = store.load().map_err(|err| {
+    let header = read_session_header_only(&real).map_err(|err| {
         format!(
             "failed to read existing session `{}`: {err}",
             jsonl_path.display()
@@ -389,6 +415,30 @@ pub struct SessionOpenOverrides {
     pub max_output_tokens: Option<u32>,
     pub thinking: Option<ThinkingLevel>,
     pub fast: Option<bool>,
+}
+
+/// Resolve effective model and thinking/fast preferences from a lightweight [`SessionRecord`]
+/// without needing full deserialized `SessionEntry` history.
+pub fn restore_record_preferences(
+    record: &SessionRecord,
+    store: &ProviderStore,
+) -> BranchPreferences {
+    let latest_model = record.latest_model.as_ref().or_else(|| {
+        record
+            .header
+            .as_ref()
+            .and_then(|h| h.initial_model.as_ref())
+    });
+    let latest_thinking = record.latest_thinking.or_else(|| {
+        record.header.as_ref().and_then(|h| {
+            h.initial_thinking
+                .map(|level| (level, h.initial_fast.unwrap_or(false)))
+        })
+    });
+    BranchPreferences {
+        model: resolve_model_metadata(latest_model, store),
+        thinking: latest_thinking,
+    }
 }
 
 /// Restore the latest effective model (preserving explicit custom endpoints) and thinking/fast
@@ -1105,7 +1155,8 @@ pub struct SessionRecord {
     pub meta_path: PathBuf,
     pub cwd: Option<PathBuf>,
     pub header: Option<SessionHeader>,
-    pub active_branch: Vec<SessionEntry>,
+    pub latest_model: Option<SessionModelMetadata>,
+    pub latest_thinking: Option<(ThinkingLevel, bool)>,
     pub title: Option<String>,
     pub archived: bool,
     pub message_count: usize,
@@ -1152,24 +1203,304 @@ fn collapse_session_preview(raw: &str, max_chars: usize) -> Option<String> {
     Some(collapsed.chars().take(max_chars).collect())
 }
 
-fn first_user_preview(entries: &[SessionEntry]) -> Option<String> {
-    entries.iter().find_map(|entry| match &entry.payload {
-        SessionEntryPayload::Message {
-            message: AgentMessage::Llm(Message::User(user)),
-        } if !user.is_meta => {
-            let text = user
-                .content
-                .iter()
-                .filter_map(|part| match part {
-                    ContentPart::Text(t) if !t.text.trim().is_empty() => Some(t.text.as_str()),
-                    ContentPart::Image(_) => Some("[image]"),
-                    _ => None,
-                })
-                .collect::<Vec<_>>()
-                .join(" ");
-            collapse_session_preview(&text, 80)
+/// Flat, non-flattened serde descriptor for fast single-pass JSONL line scanning.
+///
+/// Crucially avoids `#[serde(tag)]` and `#[serde(flatten)]` (which force serde to buffer an entire
+/// multi-MB JSON line into an intermediate `serde::Content` DOM before discarding ignored fields).
+/// Unknown fields like multi-MB `message` / `toolResult` / base64 images are skipped in-place with
+/// zero heap allocation.
+#[derive(Deserialize)]
+struct FlatJsonlMeta<'a> {
+    #[serde(borrow, default)]
+    record: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    id: String,
+    #[serde(default)]
+    parent_id: Option<String>,
+    #[serde(default)]
+    timestamp: u64,
+    #[serde(borrow, default, rename = "type")]
+    entry_type: std::borrow::Cow<'a, str>,
+    #[serde(default)]
+    level: Option<ThinkingLevel>,
+    #[serde(default)]
+    fast: bool,
+}
+
+#[derive(Deserialize)]
+struct HeaderEnvelope {
+    #[serde(flatten)]
+    header: SessionHeader,
+}
+
+#[derive(Deserialize)]
+struct ModelChangeEnvelope {
+    #[serde(flatten)]
+    meta: SessionModelMetadata,
+}
+
+#[derive(Deserialize)]
+struct UserMessageEnvelope {
+    message: LightUserMessageKind,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+enum LightUserMessageKind {
+    Llm(LightUserRole),
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "role", rename_all = "camelCase")]
+enum LightUserRole {
+    User {
+        #[serde(default)]
+        content: Vec<LightContentPart>,
+        #[serde(default, rename = "isMeta")]
+        is_meta: bool,
+    },
+    #[serde(other)]
+    Other,
+}
+
+#[derive(Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+enum LightContentPart {
+    Text {
+        #[serde(default)]
+        text: String,
+    },
+    Image {
+        #[serde(default, rename = "data")]
+        _ignored_data: serde::de::IgnoredAny,
+    },
+    #[serde(other)]
+    Other,
+}
+
+struct LightEntryMeta {
+    id: String,
+    parent_id: Option<String>,
+    is_message: bool,
+    model_change: Option<SessionModelMetadata>,
+    thinking_change: Option<(ThinkingLevel, bool)>,
+    /// Byte offset and length of a candidate user message line, resolved lazily on the active branch.
+    user_loc: Option<(u64, usize)>,
+}
+
+struct ScannedSessionFile {
+    header: Option<SessionHeader>,
+    cwd: Option<PathBuf>,
+    max_entry_ts: u64,
+    message_count: usize,
+    first_preview: Option<String>,
+    latest_model: Option<SessionModelMetadata>,
+    latest_thinking: Option<(ThinkingLevel, bool)>,
+}
+
+fn extract_user_preview_from_line(trimmed: &str) -> Option<String> {
+    let env = serde_json::from_str::<UserMessageEnvelope>(trimmed).ok()?;
+    let LightUserMessageKind::Llm(LightUserRole::User {
+        content,
+        is_meta: false,
+    }) = env.message
+    else {
+        return None;
+    };
+    let mut combined = String::new();
+    for part in content {
+        match part {
+            LightContentPart::Text { text } => {
+                let t = text.trim();
+                if !t.is_empty() {
+                    if !combined.is_empty() {
+                        combined.push(' ');
+                    }
+                    combined.push_str(t);
+                }
+            }
+            LightContentPart::Image { .. } => {
+                if !combined.is_empty() {
+                    combined.push(' ');
+                }
+                combined.push_str("[image]");
+            }
+            LightContentPart::Other => {}
         }
-        _ => None,
+    }
+    collapse_session_preview(&combined, 80)
+}
+
+/// Stream-scan a single JSONL session file extracting ONLY header + lightweight entry metadata
+/// without buffering or deserializing assistant/toolResult bodies or base64 image payloads.
+fn scan_single_session_file(
+    path: &Path,
+    cwd_filter: Option<&Path>,
+    need_user_preview: bool,
+    line_buf: &mut Vec<u8>,
+) -> Option<ScannedSessionFile> {
+    use std::io::{BufRead, BufReader, Read, Seek, SeekFrom};
+    let file = fs::File::open(path).ok()?;
+    let mut reader = BufReader::with_capacity(16 * 1024, file);
+    let mut header: Option<SessionHeader> = None;
+    let mut cwd: Option<PathBuf> = None;
+    let mut header_checked = false;
+    let mut max_entry_ts: u64 = 0;
+    let mut entries: Vec<LightEntryMeta> = Vec::new();
+    let mut offset: u64 = 0;
+
+    loop {
+        line_buf.clear();
+        let line_offset = offset;
+        let bytes = reader.read_until(b'\n', line_buf).ok()?;
+        if bytes == 0 {
+            break;
+        }
+        offset = offset.saturating_add(bytes as u64);
+        let line = std::str::from_utf8(line_buf).ok()?;
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let meta: FlatJsonlMeta<'_> = serde_json::from_str(trimmed).ok()?;
+        match meta.record.as_ref() {
+            "header" => {
+                if header.is_none() {
+                    let parsed: HeaderEnvelope = serde_json::from_str(trimmed).ok()?;
+                    cwd = parsed.header.cwd.as_deref().map(PathBuf::from);
+                    header = Some(parsed.header);
+                }
+                if !header_checked {
+                    header_checked = true;
+                    if let Some(target_cwd) = cwd_filter
+                        && cwd
+                            .as_deref()
+                            .is_none_or(|candidate| !paths_same_dir(candidate, target_cwd))
+                    {
+                        return None;
+                    }
+                }
+            }
+            "entry" => {
+                if !header_checked {
+                    header_checked = true;
+                    if cwd_filter.is_some() {
+                        return None;
+                    }
+                }
+                max_entry_ts = max_entry_ts.max(meta.timestamp);
+                let mut is_message = false;
+                let mut model_change = None;
+                let mut thinking_change = None;
+                let mut user_loc = None;
+                match meta.entry_type.as_ref() {
+                    "message" => {
+                        is_message = true;
+                        // Defer preview parsing until active branch is known so abandoned sibling
+                        // branches can never shadow the active branch's first visible user turn.
+                        if need_user_preview
+                            && (trimmed.contains("\"role\":\"user\"")
+                                || trimmed.contains("\"role\": \"user\""))
+                        {
+                            user_loc = Some((line_offset, bytes));
+                        }
+                    }
+                    "model_change" => {
+                        if let Ok(env) = serde_json::from_str::<ModelChangeEnvelope>(trimmed) {
+                            model_change = Some(env.meta);
+                        }
+                    }
+                    "thinking_change" => {
+                        if let Some(level) = meta.level {
+                            thinking_change = Some((level, meta.fast));
+                        }
+                    }
+                    _ => {}
+                }
+                entries.push(LightEntryMeta {
+                    id: meta.id,
+                    parent_id: meta.parent_id,
+                    is_message,
+                    model_change,
+                    thinking_change,
+                    user_loc,
+                });
+            }
+            _ => {}
+        }
+        if line_buf.capacity() > 64 * 1024 {
+            line_buf.shrink_to(8192);
+        }
+    }
+
+    if !header_checked && cwd_filter.is_some() {
+        return None;
+    }
+
+    // Walk active branch (root -> latest entry) via index pointers without cloning payloads.
+    let mut by_id: HashMap<&str, usize> = HashMap::with_capacity(entries.len());
+    for (idx, item) in entries.iter().enumerate() {
+        by_id.insert(item.id.as_str(), idx);
+    }
+    let mut branch_indices = Vec::new();
+    let mut cur = entries.last().map(|e| e.id.as_str());
+    let mut steps = 0;
+    while let Some(id) = cur {
+        let Some(&idx) = by_id.get(id) else {
+            break;
+        };
+        branch_indices.push(idx);
+        cur = entries[idx].parent_id.as_deref();
+        steps += 1;
+        if steps > entries.len() {
+            break;
+        }
+    }
+    branch_indices.reverse();
+
+    let mut message_count = 0usize;
+    let mut first_preview: Option<String> = None;
+    let mut latest_model: Option<SessionModelMetadata> = None;
+    let mut latest_thinking: Option<(ThinkingLevel, bool)> = None;
+    let mut file = reader.into_inner();
+    for &idx in &branch_indices {
+        let item = &entries[idx];
+        if item.is_message {
+            message_count += 1;
+        }
+        if first_preview.is_none()
+            && let Some((off, len)) = item.user_loc
+        {
+            line_buf.resize(len, 0);
+            if file.seek(SeekFrom::Start(off)).is_ok()
+                && file.read_exact(line_buf).is_ok()
+                && let Ok(raw) = std::str::from_utf8(line_buf)
+            {
+                first_preview = extract_user_preview_from_line(raw.trim());
+            }
+            if line_buf.capacity() > 64 * 1024 {
+                line_buf.clear();
+                line_buf.shrink_to(8192);
+            }
+        }
+        if let Some(m) = &item.model_change {
+            latest_model = Some(m.clone());
+        }
+        if let Some(t) = item.thinking_change {
+            latest_thinking = Some(t);
+        }
+    }
+
+    Some(ScannedSessionFile {
+        header,
+        cwd,
+        max_entry_ts,
+        message_count,
+        first_preview,
+        latest_model,
+        latest_thinking,
     })
 }
 
@@ -1184,6 +1515,7 @@ pub fn scan_session_records(
         return Vec::new();
     };
     let mut records = Vec::new();
+    let mut line_buf = Vec::with_capacity(8192);
     for entry in entries.flatten() {
         let path = entry.path();
         let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
@@ -1192,32 +1524,28 @@ pub fn scan_session_records(
         let Some(id) = name.strip_suffix(".jsonl") else {
             continue;
         };
-        let store = JsonlSessionStore::new(&path);
-        let Ok((header, items)) = store.load() else {
-            continue;
-        };
-        let cwd = header
-            .as_ref()
-            .and_then(|h| h.cwd.as_deref())
-            .map(PathBuf::from);
-        if let Some(target_cwd) = cwd_filter
-            && cwd
-                .as_deref()
-                .is_none_or(|candidate| !paths_same_dir(candidate, target_cwd))
-        {
-            continue;
-        }
+        // Check cheap `.meta.json` sidecar BEFORE opening/scanning the potentially multi-MB `.jsonl`.
         let meta_path = sessions_dir.join(format!("{id}.meta.json"));
         let sidecar = read_sidecar_meta(&meta_path, id);
         if !include_archived && sidecar.archived {
             continue;
         }
-        let max_entry_ts = items.iter().map(|item| item.timestamp).max().unwrap_or(0);
-        let active_branch = active_branch_from_entries(items);
-        let message_count = active_branch
-            .iter()
-            .filter(|item| matches!(item.payload, SessionEntryPayload::Message { .. }))
-            .count();
+        let sidecar_title = sidecar
+            .title
+            .as_deref()
+            .and_then(|raw| collapse_session_preview(raw, 80));
+        let Some(ScannedSessionFile {
+            header,
+            cwd,
+            max_entry_ts,
+            message_count,
+            first_preview,
+            latest_model,
+            latest_thinking,
+        }) = scan_single_session_file(&path, cwd_filter, sidecar_title.is_none(), &mut line_buf)
+        else {
+            continue;
+        };
         let header_created_at = header.as_ref().map_or(0, |h| h.created_at);
         let created_at = sidecar
             .created_at
@@ -1235,18 +1563,15 @@ pub fn scan_session_records(
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
         }
-        let title = sidecar
-            .title
-            .as_deref()
-            .and_then(|raw| collapse_session_preview(raw, 80))
-            .or_else(|| first_user_preview(&active_branch));
+        let title = sidecar_title.or(first_preview);
         records.push(SessionRecord {
             id: id.to_owned(),
             path,
             meta_path,
             cwd,
             header,
-            active_branch,
+            latest_model,
+            latest_thinking,
             title,
             archived: sidecar.archived,
             message_count,

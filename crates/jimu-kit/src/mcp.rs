@@ -316,6 +316,9 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, v)| v.as_str())
 }
 
+/// Maximum HTTP MCP response body buffered into memory (matches `MAX_STDIO_FRAME_BYTES`).
+const MAX_HTTP_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 async fn read_all_bytes(
     mut stream: jimu_ai::ByteStream,
     cancel: &CancelToken,
@@ -326,6 +329,12 @@ async fn read_all_bytes(
             return Err(McpError::Cancelled);
         }
         let bytes = chunk?;
+        if buf.len().saturating_add(bytes.len()) > MAX_HTTP_RESPONSE_BYTES {
+            return Err(McpError::Protocol(format!(
+                "MCP HTTP response exceeded {} byte safety limit",
+                MAX_HTTP_RESPONSE_BYTES
+            )));
+        }
         buf.extend_from_slice(&bytes);
     }
     Ok(buf)

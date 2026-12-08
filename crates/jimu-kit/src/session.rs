@@ -681,14 +681,8 @@ impl KitSession {
         //   locking built-in/host tools out.
         // - Persisted slots absent from the host (e.g. offline MCP tools awaiting attach) stay
         //   occupied by `UnavailableBaselineTool` so partial reconnects keep the prefix intact.
-        let has_started = session_manager
-            .entries()
-            .iter()
-            .any(|entry| matches!(entry.payload, SessionEntryPayload::Message { .. }));
-        let has_persisted_baseline = session_manager
-            .entries()
-            .iter()
-            .any(|entry| matches!(entry.payload, SessionEntryPayload::SystemBaseline { .. }));
+        let has_started = session_manager.has_messages();
+        let has_persisted_baseline = session_manager.has_system_baseline();
         let mut unavailable_slots = HashSet::new();
         let (final_resident, final_codemode_exec_tool) = if has_started && has_persisted_baseline {
             let mut host_by_name: HashMap<String, Arc<dyn AgentTool>> = resident
@@ -797,6 +791,10 @@ impl KitSession {
             had_deferred_catalog = true;
         }
 
+        // Active messages are already extracted into `reconstructed` for `Agent`; evict disk-backed
+        // message payloads from `SessionManager` so active history is never duplicated 2× in RAM.
+        session_manager.evict_disk_backed_messages();
+
         let session = Arc::new(Mutex::new(session_manager));
         let auto_compact_guard = Arc::new(AutoCompactionGuard::new());
 
@@ -883,15 +881,37 @@ impl KitSession {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .entries()
-            .to_vec()
+    }
+
+    /// Return entries appended strictly after `since_id` (hydrating only the returned suffix).
+    pub fn entries_since(&self, since_id: Option<&str>) -> Vec<SessionEntry> {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entries_since(since_id)
+    }
+
+    /// Walk backwards from the active leaf until `stop_at_id` (exclusive), hydrating only that suffix.
+    pub fn active_branch_since(&self, stop_at_id: Option<&str>) -> Vec<SessionEntry> {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_branch_since(stop_at_id)
     }
 
     pub fn entry_count(&self) -> usize {
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .entries()
-            .len()
+            .entry_count()
+    }
+
+    /// Whether the session contains any persisted `Message` entry (zero clones, zero disk I/O).
+    pub fn has_messages(&self) -> bool {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .has_messages()
     }
 
     /// Aggregate token and cost usage across all entries in the session (including pre-compaction
@@ -1396,13 +1416,9 @@ impl KitSession {
                 .collect();
             let (has_started, baseline_defs) = {
                 let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-                let started = session
-                    .entries()
-                    .iter()
-                    .any(|entry| matches!(entry.payload, SessionEntryPayload::Message { .. }));
+                let started = session.has_messages();
                 let baseline: HashMap<String, ToolDefinition> = session
-                    .reconstruct_context()
-                    .tools
+                    .latest_baseline_tools()
                     .into_iter()
                     .map(|def| (def.name.clone(), def))
                     .collect();
@@ -2412,7 +2428,7 @@ impl KitRuntime {
                     // Steering was cancelled/removed before draining: if we paused mid-turn after
                     // tool results, resume the model loop so pending tool results are answered.
                     if !matches!(
-                        self.agent.messages().last(),
+                        self.agent.last_message(),
                         Some(AgentMessage::Llm(Message::Assistant(_))) | None
                     ) && let Ok(s) = self.agent.continue_stream()
                     {
@@ -2474,6 +2490,13 @@ impl KitRuntime {
             }
         }
 
+        // Evict freshly persisted disk-backed message payloads once the turn settles so
+        // `SessionManager` does not retain a duplicate copy alongside `Agent`.
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .evict_disk_backed_messages();
+
         if let Some(tx) = tx {
             let _ = tx.unbounded_send(KitEvent::Agent(AgentEvent::AgentEnd {
                 messages: new_messages.clone(),
@@ -2489,7 +2512,7 @@ impl KitRuntime {
         if !session.compaction_config().enabled {
             return false;
         }
-        session.reconstruct_context().messages.len() > 1
+        session.active_window_message_count() > 1
     }
 
     /// Unified turn-admission pipeline shared by initial foreground/background prompts, queued

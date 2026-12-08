@@ -281,6 +281,66 @@ impl ReadToolCallBlock {
 
         #[cfg(feature = "syntax")]
         let syntect = get_syntect();
+
+        // Fast head+tail path for Truncated mode: avoid highlighting & wrapping thousands of
+        // hidden middle lines in large file reads.
+        if let Some((first, last)) = truncate
+            && raw_lines.len() > first + last + 4
+        {
+            let mut lines = Vec::with_capacity(first + last + 1);
+            let render_slice = |slice: &[&str],
+                                start_idx: usize|
+             -> (Vec<Line<'static>>, Vec<Option<String>>) {
+                #[cfg(feature = "syntax")]
+                let mut highlighter = syntect.highlight_lines_by_file_path(Path::new(&self.path));
+                let styled: Vec<Line<'static>> = slice
+                    .iter()
+                    .enumerate()
+                    .map(|(offset, text)| {
+                        let gutter =
+                            format!("{:>w$}  ", base_line + start_idx + offset, w = gutter_width);
+                        let mut spans = vec![Span::styled(gutter, gutter_style)];
+                        #[cfg(feature = "syntax")]
+                        spans.extend(crate::engine::render::syntax::highlight_line(
+                            text,
+                            &mut highlighter,
+                            &syntect,
+                            text_style,
+                        ));
+                        #[cfg(not(feature = "syntax"))]
+                        spans.push(Span::styled((*text).to_owned(), text_style));
+                        Line::from(spans)
+                    })
+                    .collect();
+                word_wrap_lines_with_joiners(styled, content_width)
+            };
+
+            let (head_wrapped, head_joiners) = render_slice(&raw_lines[..first], 0);
+            for (wrapped_line, joiner) in head_wrapped.into_iter().zip(head_joiners).take(first) {
+                lines.push(
+                    BlockLine::styled(wrapped_line)
+                        .with_panel_background(theme.bg_dark)
+                        .with_joiner(joiner),
+                );
+            }
+            lines.push(
+                BlockLine::separator(Line::from(Span::styled("\u{2026}", theme.muted())))
+                    .with_panel_background(theme.bg_dark),
+            );
+            let tail_start = raw_lines.len() - last;
+            let (tail_wrapped, tail_joiners) = render_slice(&raw_lines[tail_start..], tail_start);
+            let tail_skip = tail_wrapped.len().saturating_sub(last);
+            for (wrapped_line, joiner) in tail_wrapped.into_iter().zip(tail_joiners).skip(tail_skip)
+            {
+                lines.push(
+                    BlockLine::styled(wrapped_line)
+                        .with_panel_background(theme.bg_dark)
+                        .with_joiner(joiner),
+                );
+            }
+            return lines;
+        }
+
         #[cfg(feature = "syntax")]
         let mut highlighter = syntect.highlight_lines_by_file_path(Path::new(&self.path));
 
@@ -294,7 +354,7 @@ impl ReadToolCallBlock {
                 spans.extend(crate::engine::render::syntax::highlight_line(
                     text,
                     &mut highlighter,
-                    syntect,
+                    &syntect,
                     text_style,
                 ));
                 #[cfg(not(feature = "syntax"))]
