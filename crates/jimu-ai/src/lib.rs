@@ -223,7 +223,12 @@ pub struct Model {
 pub const DEFAULT_CONTEXT_WINDOW: u32 = 200_000;
 
 /// Default maximum output tokens for [`Model::new`].
-pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 64_000;
+pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 256_000;
+
+/// The `user-agent` every model request carries, `jimu/<version>`: the name a
+/// local gateway (magpie, a relay's log) tells this engine's requests by. A
+/// model's own `user-agent` header replaces it.
+pub const USER_AGENT: &str = concat!("jimu/", env!("CARGO_PKG_VERSION"));
 
 impl Model {
     pub fn new(

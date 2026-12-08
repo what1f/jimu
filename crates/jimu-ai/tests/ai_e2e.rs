@@ -216,6 +216,11 @@ fn all_four_protocols_stream_thinking_parallel_tools_malformed_json_and_cost() {
         // Verify OpenAI Responses wire payload & URL (no double /v1, clamped 64-char cache key, priority tier).
         let req0 = &transport.requests()[0];
         assert_eq!(req0.url, "https://api.openai.com/v1/responses");
+        // every wire request names the engine, so a local gateway can tell its requests apart
+        assert_eq!(
+            req0.header("user-agent"),
+            Some(concat!("jimu/", env!("CARGO_PKG_VERSION")))
+        );
         assert_eq!(req0.body_json["service_tier"], "priority");
         assert_eq!(req0.body_json["reasoning"]["effort"], "high");
         assert_eq!(
@@ -339,6 +344,10 @@ fn all_four_protocols_stream_thinking_parallel_tools_malformed_json_and_cost() {
         assert_eq!(gem_msg.usage.output, 60);
         assert_eq!(gem_msg.usage.cache_read, 100);
         let gem_req = transport.requests().pop().unwrap();
+        assert_eq!(
+            gem_req.header("user-agent"),
+            Some(concat!("jimu/", env!("CARGO_PKG_VERSION")))
+        );
         assert_eq!(
             gem_req.url,
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
@@ -484,6 +493,10 @@ fn anthropic_tool_result_merging_error_image_splitting_cache_control_and_cross_p
 
         let ant_req = &transport.requests()[0];
         assert_eq!(ant_req.url, "https://api.anthropic.com/v1/messages");
+        assert_eq!(
+            ant_req.header("user-agent"),
+            Some(concat!("jimu/", env!("CARGO_PKG_VERSION")))
+        );
         // Cache control Long on system, last tool, and tail user message block.
         assert_eq!(
             ant_req.body_json["system"][0]["cache_control"],

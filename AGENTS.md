@@ -84,6 +84,7 @@ Jimu 是面向全端嵌入（Rust / Swift / 跨进程 RPC / 未来其他语言 S
    - **Anthropic Messages / Google Gemini / OpenAI Completions**：相邻的 `role: "user"` 消息（如多条 `<system-reminder>`、用户发言、`tool_result`/`functionResponse` 后紧跟的提醒或插话）在传输序列化层自动合并为单条 `user` 消息，避免触发上游或兼容网关的 `roles must alternate` 400 报错；Anthropic `is_error: true` 结果里的图片拆成后续独立图片块；Claude 4.7+/5.x 自动走 `adaptive` 思考模式，旧模型手动 `budget_tokens` 在 `max_tokens <= 1024` 时自动跳过思考块防 400 报错；保留根级 `$ref`/组合器工具 Schema。
    - **OpenAI Responses / Completions**：Responses 与 Codex Responses 共用公共请求构建与流驱动（reasoning 模型自动屏蔽 `temperature`）；同模型同端点保留 `item_id` 与加密推理签名，跨模型切换时自动剥离私有签名降级为纯文本并按需合成合法 `fc_` `item_id`；Completions 工具结果中的图片拆为紧随的用户多模态消息块保留视觉上下文。
    - **助手正文纯净**：严禁往助手 `text` 块拼接长度截断等系统提示，截断一律通过 `StopReason::Length` 表达。
+   - **请求自报身份**：所有模型请求（五个线协议与 OAuth 换票）由 `jimu-ai` 统一出口 `send_cancellable` 补 `user-agent: jimu/<版本>`（`jimu_ai::USER_AGENT`），模型 `headers` 显式给的 `user-agent` 优先；UA 不属 Prompt Cache 前缀，不得因此改动任何请求体。
 5. **进程、安全与取消收尾**：
    - **零孤儿进程与控制终端隔离**：所有子进程（`exec_command`、`monitor`、stdio MCP、`command_tools`、`hooks`、`status_line`、TUI `!cmd`）在 Unix 非 PTY 模式下必须通过 `setsid()`（`EPERM` 时回退 `setpgid(0, 0)`）脱离宿主控制终端 `/dev/tty` 并独立成进程组，防止交互式子 shell 抢占前台进程组触发 `SIGTTIN` 挂起宿主 TUI；超时、取消或会话关闭时对整个负进程组发送 `SIGKILL` 并回收句柄。
    - **取消收尾义务**：`Agent` 非流式与流式运行统一走 `SharedRunDriver`；`abort()` 即使在事件流未被外部轮询时也必须推进底层取消收尾，清理未消费的 `steer` 队列，确保紧接着的下一轮调用绝不误报 `Busy`。

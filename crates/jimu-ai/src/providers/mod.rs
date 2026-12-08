@@ -166,11 +166,17 @@ pub(crate) fn new_assistant_message(
 
 pub(crate) async fn send_cancellable(
     transport: &dyn HttpTransport,
-    request: HttpRequest,
+    mut request: HttpRequest,
     cancel: CancelToken,
 ) -> Result<HttpStreamResponse, TransportError> {
     if cancel.is_cancelled() {
         return Err(TransportError::Aborted);
+    }
+    // every model request says whose it is, unless the model's own headers do
+    if !crate::usage::has_header(&request.headers, "user-agent") {
+        request
+            .headers
+            .push(("user-agent".into(), crate::USER_AGENT.into()));
     }
     let send_fut = transport.send(request, cancel.clone());
     let cancel_fut = cancel.cancelled();

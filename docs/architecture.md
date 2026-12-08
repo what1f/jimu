@@ -97,6 +97,8 @@ flowchart TD
 
 - **模型网络诊断**：Responses / Codex Responses 适配器用 tracing span 标识请求，在协议层记录首条带类型的 SSE 事件及结束状态。`jimu-http` 在同一 span 内记录发送、响应头、首个正文块和 IO 错误分类，非 2xx 在读正文前记录状态。只有 CLI 宿主选择落盘，文件不包含正文或凭据。诊断不改变重试、超时或线协议。
 
+- **自报身份**：`jimu-ai` 在统一出口 `send_cancellable` 给每个模型请求（各线协议与 OAuth 换票一致）补上 `user-agent: jimu/<版本>`（`jimu_ai::USER_AGENT`），模型自身 `headers` 里的 `user-agent` 优先。请求头不参与 Prompt Cache 前缀，改它不影响缓存命中；本地网关（如 magpie）靠这段 UA 把请求归到 Jimu 名下。
+
 ### 3.2 Prompt Cache 绝对前缀保护
 所有动态能力均围绕「已发送前缀字节恒定」设计：
 1. **常驻与延迟严格分池**：顶层 `tools` 数组在会话建立时锁定顺序；外部 MCP 工具或超预算工具自动进入 `DeferredToolRegistry`，通过常驻的 `tool_search`（BM25 分词相关性排序）按需拉取参数定义，通过 `call_tool` 执行（事件流自动透出内部真实工具名供 UI 展示）或在 `exec`（QuickJS 沙盒）中批量编排。
