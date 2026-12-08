@@ -961,6 +961,11 @@ impl PromptWidget {
             && self.image_undo_stash.is_empty()
     }
 
+    /// Truly empty composer: zero bytes of text (including whitespace), no live images, and no chips.
+    pub fn is_strictly_empty(&self) -> bool {
+        self.text().is_empty() && self.images.is_empty() && self.textarea.elements().is_empty()
+    }
+
     /// Get the current cursor position (byte offset into text).
     pub fn cursor(&self) -> usize {
         self.textarea.cursor()

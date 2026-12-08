@@ -6,7 +6,7 @@ use crate::{
         session::{Metadata, Mode},
         turn::content_block,
     },
-    hooks::{HookPermissionOverride, HookPermissionOverrides},
+    hooks::{HookPermissionOverride, HookRuntime, PermissionRequestDecision},
     tools::{ToolPermissionClass, classify_tool_permission},
 };
 use jimu_agent::{
@@ -52,7 +52,7 @@ pub(crate) struct Bridge {
     roots: Vec<PathBuf>,
     skills: Mutex<SkillCatalog>,
     permissions: Mutex<HashMap<Permission, bool>>,
-    hook_overrides: HookPermissionOverrides,
+    hook_runtime: Option<Arc<HookRuntime>>,
     calls: Mutex<HashMap<String, Call>>,
     builtins: Mutex<HashSet<String>>,
     turn: Mutex<Option<CancelToken>>,
@@ -66,7 +66,7 @@ impl Bridge {
         capabilities: acp::ClientCapabilities,
         peer: Arc<Peer>,
         web_fetch: Option<Arc<WebFetchTool>>,
-        hook_overrides: HookPermissionOverrides,
+        hook_runtime: Option<Arc<HookRuntime>>,
     ) -> Self {
         let roots = std::iter::once(&meta.cwd)
             .chain(&meta.additional_directories)
@@ -83,7 +83,7 @@ impl Bridge {
             skills: Mutex::default(),
             mode: Mutex::new(meta.mode),
             permissions: Mutex::default(),
-            hook_overrides,
+            hook_runtime,
             calls: Mutex::default(),
             builtins: Mutex::default(),
             turn: Mutex::default(),
@@ -181,27 +181,33 @@ impl Bridge {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn approve(
         &self,
         id: &str,
+        tool_name: &str,
+        tool_input: &Value,
         permission: &Permission,
         mode: Mode,
         inside: bool,
         force_ask: bool,
         cancel: &CancelToken,
-    ) -> Result<(), String> {
+    ) -> Result<Option<Value>, (String, bool)> {
         if !force_ask && mode == Mode::Plan && !matches!(permission, Permission::WebFetch(_)) {
-            return Err("Plan mode allows inspection only. Present a plan without changing files or running commands.".into());
+            return Err((
+                "Plan mode allows inspection only. Present a plan without changing files or running commands.".into(),
+                false,
+            ));
         }
         if !force_ask
             && (mode == Mode::Bypass
                 || (mode == Mode::AcceptEdits && *permission == Permission::Files && inside))
         {
-            return Ok(());
+            return Ok(None);
         }
         let _guard = tokio::select! {
             biased;
-            () = cancel.cancelled() => return Err("Operation cancelled.".into()),
+            () = cancel.cancelled() => return Err(("Operation cancelled.".into(), false)),
             guard = self.permission_gate.lock() => guard,
         };
         let scope = match permission {
@@ -209,7 +215,7 @@ impl Bridge {
             Permission::Files if !inside => {
                 let calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
                 let Some(call) = calls.get(id) else {
-                    return Err("Tool call state missing.".into());
+                    return Err(("Tool call state missing.".into(), false));
                 };
                 let mut targets: Vec<String> = call
                     .changes
@@ -237,10 +243,30 @@ impl Bridge {
                 .copied()
         {
             return if allowed {
-                Ok(())
+                Ok(None)
             } else {
-                Err("Permission was denied.".into())
+                Err(("Permission was denied.".into(), false))
             };
+        }
+        if let Some(hooks) = &self.hook_runtime {
+            match hooks
+                .run_permission_request(tool_name, id, tool_input, cancel.clone())
+                .await
+            {
+                PermissionRequestDecision::Allow { updated_input } => return Ok(updated_input),
+                PermissionRequestDecision::Deny { message, interrupt } => {
+                    return Err((message, interrupt));
+                }
+                PermissionRequestDecision::Ask => {}
+            }
+            hooks
+                .run_notification(
+                    "permission_prompt",
+                    &format!("Approval required for tool `{tool_name}`"),
+                    Some("Permission Required"),
+                    cancel.clone(),
+                )
+                .await;
         }
         let fields = self
             .calls
@@ -248,7 +274,7 @@ impl Bridge {
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .map(|call| call.fields.clone())
-            .ok_or_else(|| "Tool call state missing.".to_string())?;
+            .ok_or_else(|| ("Tool call state missing.".to_string(), false))?;
         let options = vec![
             acp::PermissionOption::new(
                 "allow_once",
@@ -286,13 +312,13 @@ impl Bridge {
             .await
             .map_err(|_| {
                 if cancel.is_cancelled() {
-                    "Operation cancelled.".to_string()
+                    ("Operation cancelled.".to_string(), false)
                 } else {
-                    "Permission was not granted.".to_string()
+                    ("Permission was not granted.".to_string(), false)
                 }
             })?;
         if cancel.is_cancelled() {
-            return Err("Operation cancelled.".into());
+            return Err(("Operation cancelled.".into(), false));
         }
         match response.outcome {
             acp::RequestPermissionOutcome::Cancelled => {
@@ -300,27 +326,27 @@ impl Bridge {
                     turn.cancel();
                 }
                 cancel.cancel();
-                Err("Operation cancelled.".into())
+                Err(("Operation cancelled.".into(), false))
             }
             acp::RequestPermissionOutcome::Selected(choice) => match choice.option_id.0.as_ref() {
-                "allow_once" => Ok(()),
+                "allow_once" => Ok(None),
                 "allow_always" => {
                     self.permissions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(scope, true);
-                    Ok(())
+                    Ok(None)
                 }
                 "reject_always" => {
                     self.permissions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(scope, false);
-                    Err("Permission was denied.".into())
+                    Err(("Permission was denied.".into(), false))
                 }
-                _ => Err("Permission was denied.".into()),
+                _ => Err(("Permission was denied.".into(), false)),
             },
-            _ => Err("Permission was not granted.".into()),
+            _ => Err(("Permission was not granted.".into(), false)),
         }
     }
 
@@ -330,16 +356,22 @@ impl Bridge {
         name: &str,
         args: &Value,
         cancel: &CancelToken,
-    ) -> Result<(), String> {
-        let hook_override = self.hook_overrides.take(id);
+    ) -> Result<Option<Value>, (String, bool)> {
+        let hook_override = self
+            .hook_runtime
+            .as_ref()
+            .and_then(|hooks| hooks.permission_overrides().take(id));
         if matches!(name, "call_tool" | "exec") {
-            return Ok(());
+            return Ok(None);
         }
         let mode = *self.mode.lock().unwrap_or_else(|e| e.into_inner());
         let permission = self.local_permission(name);
         if mode == Mode::Plan && permission.is_some() {
             self.begin(id, name, args, Vec::new());
-            return Err("Plan mode allows inspection only. Present a plan without changing files or running commands.".into());
+            return Err((
+                "Plan mode allows inspection only. Present a plan without changing files or running commands.".into(),
+                false,
+            ));
         }
         let (changes, failure) = if permission == Some(Permission::Files) {
             match edits::preview(self, name, args, cancel).await {
@@ -357,52 +389,66 @@ impl Bridge {
         });
         self.begin(id, name, args, changes);
         if let Some(failure) = failure {
-            return Err(failure);
+            return Err((failure, false));
         }
+        let mut updated_args = None;
         match hook_override {
             Some(HookPermissionOverride::Allow) => {}
             Some(HookPermissionOverride::Ask) => {
                 let perm = permission.unwrap_or_else(|| Permission::Tool(name.into()));
-                self.approve(id, &perm, mode, inside, true, cancel).await?;
+                updated_args = self
+                    .approve(id, name, args, &perm, mode, inside, true, cancel)
+                    .await?;
             }
             None => {
                 if let Some(permission) = permission {
-                    self.approve(id, &permission, mode, inside, false, cancel)
+                    updated_args = self
+                        .approve(id, name, args, &permission, mode, inside, false, cancel)
                         .await?;
                 }
             }
         }
+        let effective_args = updated_args.as_ref().unwrap_or(args);
         if let Some(web_fetch) = self.web_fetch.as_ref().filter(|_| name == "web_fetch") {
-            let url = args["url"].as_str().ok_or("Enter an HTTP or HTTPS URL")?;
+            let url = effective_args["url"]
+                .as_str()
+                .ok_or_else(|| ("Enter an HTTP or HTTPS URL".to_owned(), false))?;
             if let Some(origin) = web_fetch
                 .private_origin(url, cancel)
                 .await
-                .map_err(|error| error.to_string())?
+                .map_err(|error| (error.to_string(), false))?
             {
-                if hook_override != Some(HookPermissionOverride::Allow) {
-                    self.approve(
-                        id,
-                        &Permission::WebFetch(origin.clone()),
-                        mode,
-                        inside,
-                        false,
-                        cancel,
-                    )
-                    .await?;
+                if hook_override != Some(HookPermissionOverride::Allow)
+                    && let Some(override_args) = self
+                        .approve(
+                            id,
+                            name,
+                            effective_args,
+                            &Permission::WebFetch(origin.clone()),
+                            mode,
+                            inside,
+                            false,
+                            cancel,
+                        )
+                        .await?
+                {
+                    updated_args = Some(override_args);
                 }
                 let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
-                let call = calls.get_mut(id).ok_or("Tool call state missing.")?;
+                let call = calls
+                    .get_mut(id)
+                    .ok_or_else(|| ("Tool call state missing.".to_owned(), false))?;
                 call.private_origin = Some(origin);
             }
         }
         if cancel.is_cancelled() {
-            return Err("Operation cancelled.".into());
+            return Err(("Operation cancelled.".into(), false));
         }
         self.tool_update(
             id,
             acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::InProgress),
         );
-        Ok(())
+        Ok(updated_args)
     }
 
     fn begin(&self, id: &str, name: &str, args: &Value, changes: Vec<Change>) {
@@ -902,13 +948,22 @@ impl AgentMiddleware for Bridge {
                 json!([request.endpoint, request.server_label, request.name])
             ));
             let decision = self
-                .approve(&request.id, &scope, mode, false, false, &cancel)
+                .approve(
+                    &request.id,
+                    &request.name,
+                    &args,
+                    &scope,
+                    mode,
+                    false,
+                    false,
+                    &cancel,
+                )
                 .await;
             self.finish(
                 &request.id,
                 &match &decision {
-                    Ok(()) => AgentToolResult::text(""),
-                    Err(error) => AgentToolResult::error(error),
+                    Ok(_) => AgentToolResult::text(""),
+                    Err((error, _)) => AgentToolResult::error(error),
                 },
             );
             Some(decision.is_ok())
@@ -926,13 +981,19 @@ impl AgentMiddleware for Bridge {
                 .prepare(id, &ctx.tool_call.name, ctx.args, &cancel)
                 .await
             {
-                Ok(()) => None,
-                Err(error) => {
+                Ok(updated) => updated.map(|args| BeforeToolCallResult {
+                    block: false,
+                    reason: None,
+                    terminate: false,
+                    args_override: Some(args),
+                }),
+                Err((error, interrupt)) => {
                     self.finish(id, &AgentToolResult::error(&error));
                     Some(BeforeToolCallResult {
                         block: true,
                         reason: Some(error),
-                        ..Default::default()
+                        terminate: interrupt,
+                        args_override: None,
                     })
                 }
             }

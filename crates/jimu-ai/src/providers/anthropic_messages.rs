@@ -931,8 +931,15 @@ pub fn stream(
                             }
                             OpenBlock::Thinking { content_index } => {
                                 if let Some(AssistantBlock::Thinking(block)) =
-                                    output.content.get(content_index)
+                                    output.content.get_mut(content_index)
                                 {
+                                    // a block that never said anything is no
+                                    // text to show, not a paragraph of blank
+                                    // lines: its signature stays for the turn
+                                    // that sends it back
+                                    if block.thinking.trim().is_empty() {
+                                        block.thinking.clear();
+                                    }
                                     sink.send(AssistantMessageEvent::ThinkingEnd {
                                         content_index,
                                         thinking: block.thinking.clone(),

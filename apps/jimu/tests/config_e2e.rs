@@ -27,15 +27,15 @@ fn layers_filter_merge_resources_and_save_only_the_changed_preference() {
         "command_tools":{"user_tool":{"command":"echo user","description":"user tool"}},
         "hooks":{"Stop":[{"hooks":[{"type":"command","command":"true"}]}]},
         "instructions":{"files":["user.md"]},"skills":{"dirs":["user-skills"]},
-        "tui":{"theme":"light","show_header":true,"status_line":{"command":"user"}}});
+        "tui":{"theme":"light","show_header":true,"tree_show_all":true,"status_line":{"command":"user"}}});
     let shared = json!({"model":"project","tools":["+monitor"],
         "command_tools":{"proj_tool":{"command":"echo proj","description":"proj tool"}},
         "instructions":{"files":["project.md"]},"skills":{"dirs":["project-skills"]},
-        "tui":{"theme":"blocked","show_header":false,"status_line":{"command":"blocked"}}});
+        "tui":{"theme":"blocked","show_header":false,"tree_show_all":false,"status_line":{"command":"blocked"}}});
     let local = json!({"model":"local","tools":["-exec"],
         "command_tools":{"proj_tool":null},
         "instructions":{"files":["-project.md"]},"skills":{"dirs":["-project-skills"]},
-        "tui":{"theme":"dark","show_header":false,"status_line":{"command":"local"}}});
+        "tui":{"theme":"dark","show_header":false,"tree_show_all":false,"status_line":{"command":"local"}}});
     write_json(&home.join("settings.json"), &user);
     write_json(&project.join("settings.json"), &shared);
     write_json(&project.join("settings.local.json"), &local);
@@ -44,7 +44,7 @@ fn layers_filter_merge_resources_and_save_only_the_changed_preference() {
         &json!({"model":"file",
         "command_tools":{"extra_tool":{"command":"echo extra","description":"extra tool"}},
         "instructions":{"files":["extra.md"]},"skills":{"dirs":["extra-skills"]},
-        "tui":{"theme":"terminal","show_header":true,"status_line":{"command":"overlay"}}}),
+        "tui":{"theme":"terminal","show_header":true,"tree_show_all":true,"status_line":{"command":"overlay"}}}),
     );
 
     let mut loader = ConfigLoader {
@@ -64,6 +64,7 @@ fn layers_filter_merge_resources_and_save_only_the_changed_preference() {
         if sources == "user,project" {
             assert_eq!(cfg.tui.theme.as_deref(), Some("light"));
             assert!(cfg.tui.show_header);
+            assert!(cfg.tui.tree_show_all);
             assert_eq!(cfg.tui.status_line.unwrap().command, "user");
             assert!(
                 cfg.warnings
@@ -84,6 +85,7 @@ fn layers_filter_merge_resources_and_save_only_the_changed_preference() {
     let cfg = loader.resolve(&home, &root);
     assert_eq!(cfg.tui.theme.as_deref(), Some("dark"));
     assert!(!cfg.tui.show_header);
+    assert!(!cfg.tui.tree_show_all);
     assert_eq!(cfg.tui.status_line.unwrap().command, "local");
     assert!(cfg.tools.is_enabled("monitor") && !cfg.tools.is_enabled("exec"));
 
@@ -94,6 +96,7 @@ fn layers_filter_merge_resources_and_save_only_the_changed_preference() {
     assert_eq!(cfg.model.as_deref(), Some("file"));
     assert_eq!(cfg.tui.theme.as_deref(), Some("terminal"));
     assert!(cfg.tui.show_header);
+    assert!(cfg.tui.tree_show_all);
     assert_eq!(cfg.tui.status_line.unwrap().command, "overlay");
     let dir = overlay.parent().unwrap();
     let tool_names: Vec<&str> = cfg.command_tools.keys().map(String::as_str).collect();
@@ -228,7 +231,7 @@ async fn tui_trust_choices_load_project_settings_and_report_resumable_args() {
             cmd.args([
                 "--trust-project",
                 "--tools",
-                "+monitor,-monitor",
+                "-monitor,+monitor",
                 "--settings",
                 "{\n  \"fast\":true\n}",
                 "--fast=off",
@@ -272,7 +275,7 @@ async fn tui_trust_choices_load_project_settings_and_report_resumable_args() {
         if answer.is_none() {
             assert!(
                 argv.windows(2)
-                    .any(|args| args == ["--tools", "+monitor,-monitor"])
+                    .any(|args| args == ["--tools", "-monitor,+monitor"])
             );
             assert!(
                 argv.windows(2)

@@ -5,7 +5,7 @@ use super::protocol::{
 };
 use crate::args::{CliArgs, CliMode};
 use futures_util::StreamExt;
-use jimu::hooks::{HookPermissionOverride, HookPermissionOverrides, HookRuntime};
+use jimu::hooks::{HookPermissionOverride, HookRuntime, PermissionRequestDecision};
 use jimu::mcp::{McpHub, McpServerEntry, has_cwd_dependent_stdio};
 use jimu::providers::{CatalogRefresh, ProviderStore, clamp_thinking_level_for_model};
 use jimu::session::{
@@ -183,7 +183,7 @@ impl RpcApprovalController {
 
 struct RpcApprovalMiddleware {
     controller: Arc<RpcApprovalController>,
-    hook_overrides: HookPermissionOverrides,
+    hook_runtime: Arc<HookRuntime>,
 }
 
 impl AgentMiddleware for RpcApprovalMiddleware {
@@ -196,9 +196,29 @@ impl AgentMiddleware for RpcApprovalMiddleware {
             if !self.controller.is_enabled() {
                 return Some(false);
             }
-            let request_id = format!("apr_{}", Uuid::now_v7());
             let input = serde_json::from_str::<Value>(&request.arguments)
                 .unwrap_or_else(|_| Value::String(request.arguments.clone()));
+            match self
+                .hook_runtime
+                .run_permission_request(&request.name, &request.id, &input, cancel.clone())
+                .await
+            {
+                PermissionRequestDecision::Allow { .. } => return Some(true),
+                PermissionRequestDecision::Deny { .. } => return Some(false),
+                PermissionRequestDecision::Ask => {}
+            }
+            self.hook_runtime
+                .run_notification(
+                    "permission_prompt",
+                    &format!(
+                        "Approval required for remote tool `{} / {}`",
+                        request.server_label, request.name
+                    ),
+                    Some("Permission Required"),
+                    cancel.clone(),
+                )
+                .await;
+            let request_id = format!("apr_{}", Uuid::now_v7());
             let event = ApprovalRequestEvent::server_tool(
                 request_id,
                 request.name.clone(),
@@ -218,7 +238,10 @@ impl AgentMiddleware for RpcApprovalMiddleware {
         cancel: CancelToken,
     ) -> BoxFuture<'a, Option<BeforeToolCallResult>> {
         Box::pin(async move {
-            let hook_override = self.hook_overrides.take(&ctx.tool_call.id);
+            let hook_override = self
+                .hook_runtime
+                .permission_overrides()
+                .take(&ctx.tool_call.id);
             if !self.controller.is_enabled() {
                 return None;
             }
@@ -233,6 +256,44 @@ impl AgentMiddleware for RpcApprovalMiddleware {
             if !needs_approval {
                 return None;
             }
+
+            match self
+                .hook_runtime
+                .run_permission_request(
+                    &ctx.tool_call.name,
+                    &ctx.tool_call.id,
+                    ctx.args,
+                    cancel.clone(),
+                )
+                .await
+            {
+                PermissionRequestDecision::Allow { updated_input } => {
+                    return updated_input.map(|args| BeforeToolCallResult {
+                        block: false,
+                        reason: None,
+                        terminate: false,
+                        args_override: Some(args),
+                    });
+                }
+                PermissionRequestDecision::Deny { message, interrupt } => {
+                    return Some(BeforeToolCallResult {
+                        block: true,
+                        reason: Some(message),
+                        terminate: interrupt,
+                        args_override: None,
+                    });
+                }
+                PermissionRequestDecision::Ask => {}
+            }
+
+            self.hook_runtime
+                .run_notification(
+                    "permission_prompt",
+                    &format!("Approval required for tool `{}`", ctx.tool_call.name),
+                    Some("Permission Required"),
+                    cancel.clone(),
+                )
+                .await;
 
             let request_id = format!("apr_{}", Uuid::now_v7());
             let event = ApprovalRequestEvent::tool(
@@ -404,6 +465,10 @@ impl RpcRuntime {
                 (Arc::new(MemorySessionStore::new()), None, host.cwd.clone())
             };
 
+        let initial_session_existed = session_file
+            .as_deref()
+            .is_some_and(|p| has_existing_session_content(p).unwrap_or(false));
+
         let launch_cwd = host.cwd.clone();
         let host = host.for_workspace(&session_cwd);
         let workspace = RpcWorkspace::open(host)?;
@@ -436,6 +501,12 @@ impl RpcRuntime {
             &host.initial_mode,
             writer.clone(),
         ));
+        workspace
+            .hook_runtime
+            .set_transcript_path(session_file.clone());
+        workspace
+            .hook_runtime
+            .set_permission_mode(&host.initial_mode);
         let explicit_model_override = host.provider.is_some() || host.explicit_model.is_some();
         let open_overrides = host.open_overrides();
         let (session, built_tools, command_tool_names) = match build_kit_session(
@@ -470,12 +541,31 @@ impl RpcRuntime {
 
         if matches!(args.mode, CliMode::Text | CliMode::Json)
             && let Err(error) = workspace
-                .resolve_missing_model(&session, startup_cancel)
+                .resolve_missing_model(&session, startup_cancel.clone())
                 .await
         {
             built_tools.shutdown().await;
             mcp_hub.shutdown().await;
             return Err(error);
+        }
+
+        let start_source = if initial_session_existed {
+            "resume"
+        } else {
+            "startup"
+        };
+        let initial_model_id = session.model().id;
+        workspace
+            .hook_runtime
+            .run_session_start(
+                start_source,
+                (!initial_model_id.is_empty()).then_some(initial_model_id.as_str()),
+                Some(&session),
+                startup_cancel,
+            )
+            .await;
+        if matches!(args.mode, CliMode::Rpc) {
+            flush_hook_errors(&workspace.hook_runtime, &writer);
         }
 
         Ok(Self {
@@ -745,7 +835,9 @@ impl RpcRuntime {
                     ));
                     return;
                 }
-                let res = self.handle_new_session(session_path, parent_session).await;
+                let res = self
+                    .handle_new_session_inner(session_path, parent_session, "clear")
+                    .await;
                 self.send_result(id, command_name, res);
             }
             RpcCommand::SwitchSession { session_path } => {
@@ -824,10 +916,10 @@ impl RpcRuntime {
                 ));
             }
             RpcCommand::SetPermissionMode { mode } => {
-                let res = self
-                    .approval
-                    .set_permission_mode(&mode)
-                    .map(|()| json!({ "permission_mode": mode }));
+                let res = self.approval.set_permission_mode(&mode).map(|()| {
+                    self.workspace.hook_runtime.set_permission_mode(&mode);
+                    json!({ "permission_mode": mode })
+                });
                 self.send_result(id, command_name, res);
             }
             RpcCommand::SetApprovalEnabled { enabled } => {
@@ -1010,6 +1102,21 @@ impl RpcRuntime {
             } else {
                 saw_abort || task_aborted.load(Ordering::Acquire)
             };
+            if let Some(err) = stream_error.as_deref() {
+                task_hooks
+                    .run_notification("error", err, Some("Turn Error"), CancelToken::new())
+                    .await;
+            } else if !final_aborted {
+                task_hooks
+                    .run_notification(
+                        "idle_prompt",
+                        "Agent finished and is awaiting input",
+                        Some("Ready"),
+                        CancelToken::new(),
+                    )
+                    .await;
+            }
+            flush_hook_errors(&task_hooks, &task_writer);
             task_running.store(false, Ordering::Release);
             task_writer.send_json(&AgentSettledEvent::with_error(final_aborted, stream_error));
         });
@@ -1022,6 +1129,11 @@ impl RpcRuntime {
     }
 
     pub async fn shutdown_tools(&self) {
+        self.workspace
+            .hook_runtime
+            .run_session_end("exit", CancelToken::new())
+            .await;
+        self.workspace.hook_runtime.shutdown().await;
         let (tools, mcp_hub) = {
             let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             (Arc::clone(&guard.built_tools), Arc::clone(&guard.mcp_hub))
@@ -1309,10 +1421,11 @@ impl RpcRuntime {
         *comp_guard = Some(ActiveCompactionTask { running, handle });
     }
 
-    async fn handle_new_session(
+    async fn handle_new_session_inner(
         &mut self,
         session_path: Option<String>,
         parent_session: Option<String>,
+        end_reason: &str,
     ) -> Result<serde_json::Value, String> {
         let (
             current_model,
@@ -1444,6 +1557,10 @@ impl RpcRuntime {
             }
         };
 
+        self.workspace
+            .hook_runtime
+            .run_session_end(end_reason, CancelToken::new())
+            .await;
         *self
             .command_tool_names
             .get_mut()
@@ -1455,6 +1572,24 @@ impl RpcRuntime {
                 .unwrap_or_else(|e| e.into_inner()) = compaction;
             self.workspace = workspace;
         }
+        self.workspace
+            .hook_runtime
+            .set_transcript_path(new_file.clone());
+        self.workspace
+            .hook_runtime
+            .set_permission_mode(self.approval.permission_mode());
+        let start_source = if has_existing { "resume" } else { "clear" };
+        let next_model_id = next_session.model().id;
+        self.workspace
+            .hook_runtime
+            .run_session_start(
+                start_source,
+                (!next_model_id.is_empty()).then_some(next_model_id.as_str()),
+                Some(&next_session),
+                CancelToken::new(),
+            )
+            .await;
+        flush_hook_errors(&self.workspace.hook_runtime, &self.writer);
         let (prev_tools, prev_hub) = {
             let mut guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
             guard.session = Arc::clone(&next_session);
@@ -1484,7 +1619,9 @@ impl RpcRuntime {
         &mut self,
         session_path: String,
     ) -> Result<serde_json::Value, String> {
-        let mut result = self.handle_new_session(Some(session_path), None).await?;
+        let mut result = self
+            .handle_new_session_inner(Some(session_path), None, "resume")
+            .await?;
         result["leaf_id"] = json!(self.current_session().leaf_id());
         Ok(result)
     }
@@ -1725,7 +1862,7 @@ async fn build_kit_session(
     cfg.follow_up_mode = follow_up_mode;
     cfg.middlewares.push(Arc::new(RpcApprovalMiddleware {
         controller: Arc::clone(approval),
-        hook_overrides: hook_runtime.permission_overrides(),
+        hook_runtime: Arc::clone(hook_runtime),
     }));
     let opened = host.open_session(
         provider,

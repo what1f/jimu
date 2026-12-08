@@ -6,7 +6,7 @@ pub mod themes;
 use crate::session::HostConnections;
 use crate::{
     config::save_preference,
-    hooks::{HookPermissionOverride, HookPermissionOverrides, HookRuntime},
+    hooks::{HookPermissionOverride, HookRuntime, PermissionRequestDecision},
     providers::{clamp_thinking_level_for_model, model_key},
     session::{
         BuiltWorkspaceTools, HostConfig, SessionOpenOverrides, apply_session_model_on_open,
@@ -16,7 +16,9 @@ use crate::{
     tools::{
         PermissionMode, ToolPermissionClass, classify_tool_permission, tool_requires_approval,
     },
-    tui::status_line::{ModelTokenUsage, StatusLineRunner, StatusLineSnapshot},
+    tui::status_line::{
+        ModelTokenUsage, StatusLinePerformance, StatusLineRunner, StatusLineSnapshot,
+    },
 };
 use jimu_agent::{AgentMiddleware, BeforeToolCallCtx, BeforeToolCallResult};
 use jimu_ai::{BoxFuture, CancelToken};
@@ -35,7 +37,7 @@ use jimu_tui::{
     harness::{
         BoxFuture as TuiBoxFuture, ChromeConfig, ChromeSlots, ChromeState, CompletionItem, McpCap,
         McpServerSummary, NoticeLevel, PermissionModeCap, PermissionModeOption, PixelArtLogo,
-        SessionOption, SlashCommand, SlashContext, TuiController, WelcomeBrandLogo,
+        RewindFilter, SessionOption, SlashCommand, SlashContext, TuiController, WelcomeBrandLogo,
     },
     jimu::{JimuApprovalMiddleware, JimuHarness, JimuInteractionSink, JimuSessionController},
 };
@@ -111,6 +113,7 @@ impl McpCap for TuiSessionManager {
 struct SharedPermissionMode {
     mode: Arc<Mutex<PermissionMode>>,
     jimu_home: PathBuf,
+    hook_runtime: Arc<HookRuntime>,
 }
 
 impl PermissionModeCap for SharedPermissionMode {
@@ -135,6 +138,7 @@ impl PermissionModeCap for SharedPermissionMode {
     fn set_mode(&self, mode: &str) -> Result<(), String> {
         let parsed = PermissionMode::parse(mode)?;
         *self.mode.lock().unwrap_or_else(|e| e.into_inner()) = parsed;
+        self.hook_runtime.set_permission_mode(parsed.as_str());
         let _ = save_preference(
             &self.jimu_home,
             None,
@@ -148,6 +152,9 @@ impl PermissionModeCap for SharedPermissionMode {
 /// Per-session permission middleware supporting live `/permissions` and `Shift+Tab` switching
 /// while keeping "always allow" grants scoped to the active session.
 struct DynamicPermissionMiddleware {
+    mode: Arc<Mutex<PermissionMode>>,
+    enabled_builtins: Arc<HashSet<String>>,
+    hook_runtime: Arc<HookRuntime>,
     approval: JimuApprovalMiddleware,
 }
 
@@ -155,27 +162,38 @@ impl DynamicPermissionMiddleware {
     fn new(
         mode: Arc<Mutex<PermissionMode>>,
         enabled_builtins: Arc<HashSet<String>>,
-        hook_overrides: HookPermissionOverrides,
+        hook_runtime: Arc<HookRuntime>,
         sink: JimuInteractionSink,
     ) -> Self {
-        let approval = JimuApprovalMiddleware::new(sink, move |ctx| {
-            match hook_overrides.take(&ctx.tool_call.id) {
-                Some(HookPermissionOverride::Allow) => false,
-                Some(HookPermissionOverride::Ask) => true,
-                None => {
-                    let current = *mode.lock().unwrap_or_else(|e| e.into_inner());
-                    let name = ctx.tool_call.name.as_str();
-                    if matches!(classify_tool_permission(name), ToolPermissionClass::Gateway) {
-                        false
-                    } else if enabled_builtins.contains(name) {
-                        tool_requires_approval(name, current)
-                    } else {
-                        !matches!(current, PermissionMode::BypassPermissions)
-                    }
+        let approval = JimuApprovalMiddleware::new(sink, |_| true);
+        Self {
+            mode,
+            enabled_builtins,
+            hook_runtime,
+            approval,
+        }
+    }
+
+    fn needs_approval(&self, ctx: &BeforeToolCallCtx<'_>) -> bool {
+        match self
+            .hook_runtime
+            .permission_overrides()
+            .take(&ctx.tool_call.id)
+        {
+            Some(HookPermissionOverride::Allow) => false,
+            Some(HookPermissionOverride::Ask) => true,
+            None => {
+                let current = *self.mode.lock().unwrap_or_else(|e| e.into_inner());
+                let name = ctx.tool_call.name.as_str();
+                if matches!(classify_tool_permission(name), ToolPermissionClass::Gateway) {
+                    false
+                } else if self.enabled_builtins.contains(name) {
+                    tool_requires_approval(name, current)
+                } else {
+                    !matches!(current, PermissionMode::BypassPermissions)
                 }
             }
-        });
-        Self { approval }
+        }
     }
 }
 
@@ -185,7 +203,31 @@ impl AgentMiddleware for DynamicPermissionMiddleware {
         request: &'a jimu_ai::ServerToolApproval,
         cancel: CancelToken,
     ) -> BoxFuture<'a, Option<bool>> {
-        self.approval.approve_server_tool(request, cancel)
+        Box::pin(async move {
+            let input = serde_json::from_str::<serde_json::Value>(&request.arguments)
+                .unwrap_or_else(|_| serde_json::Value::String(request.arguments.clone()));
+            match self
+                .hook_runtime
+                .run_permission_request(&request.name, &request.id, &input, cancel.clone())
+                .await
+            {
+                PermissionRequestDecision::Allow { .. } => return Some(true),
+                PermissionRequestDecision::Deny { .. } => return Some(false),
+                PermissionRequestDecision::Ask => {}
+            }
+            self.hook_runtime
+                .run_notification(
+                    "permission_prompt",
+                    &format!(
+                        "Approval required for remote tool `{} / {}`",
+                        request.server_label, request.name
+                    ),
+                    Some("Permission Required"),
+                    cancel.clone(),
+                )
+                .await;
+            self.approval.approve_server_tool(request, cancel).await
+        })
     }
 
     fn before_tool_call<'a>(
@@ -193,7 +235,48 @@ impl AgentMiddleware for DynamicPermissionMiddleware {
         ctx: BeforeToolCallCtx<'a>,
         cancel: CancelToken,
     ) -> BoxFuture<'a, Option<BeforeToolCallResult>> {
-        self.approval.before_tool_call(ctx, cancel)
+        Box::pin(async move {
+            if !self.needs_approval(&ctx) {
+                return None;
+            }
+            match self
+                .hook_runtime
+                .run_permission_request(
+                    &ctx.tool_call.name,
+                    &ctx.tool_call.id,
+                    ctx.args,
+                    cancel.clone(),
+                )
+                .await
+            {
+                PermissionRequestDecision::Allow { updated_input } => {
+                    return updated_input.map(|args| BeforeToolCallResult {
+                        block: false,
+                        reason: None,
+                        terminate: false,
+                        args_override: Some(args),
+                    });
+                }
+                PermissionRequestDecision::Deny { message, interrupt } => {
+                    return Some(BeforeToolCallResult {
+                        block: true,
+                        reason: Some(message),
+                        terminate: interrupt,
+                        args_override: None,
+                    });
+                }
+                PermissionRequestDecision::Ask => {}
+            }
+            self.hook_runtime
+                .run_notification(
+                    "permission_prompt",
+                    &format!("Approval required for tool `{}`", ctx.tool_call.name),
+                    Some("Permission Required"),
+                    cancel.clone(),
+                )
+                .await;
+            self.approval.before_tool_call(ctx, cancel).await
+        })
     }
 }
 
@@ -308,6 +391,16 @@ impl DynamicChromeSlots {
                 state.usage.cost_usd
             },
             total_duration_ms: self.started_at.elapsed().as_millis() as u64,
+            total_api_duration_ms: state.performance.total_api_duration_ms,
+            performance: StatusLinePerformance {
+                ttft_ms: state.performance.ttft_ms,
+                tps: state.performance.tps,
+                api_duration_ms: state.performance.api_duration_ms,
+                output_tokens: state.performance.output_tokens,
+                avg_ttft_ms: state.performance.avg_ttft_ms,
+                avg_tps: state.performance.avg_tps,
+                requests: state.performance.requests,
+            },
             effort: state.effort.unwrap_or_default().to_owned(),
             fast_mode: state.fast_mode || session.fast(),
             permission_mode: state.permission_mode.unwrap_or_default().to_owned(),
@@ -473,6 +566,11 @@ impl SlashCommand for ReloadCommand {
                     self.on_chrome_update.clone(),
                 )
             });
+            ctx.controller.set_rewind_filter(if host.tui.tree_show_all {
+                RewindFilter::All
+            } else {
+                RewindFilter::UserOnly
+            });
             *self
                 .sessions
                 .pending_config
@@ -600,7 +698,7 @@ impl SessionTemplate {
             .push(Arc::new(DynamicPermissionMiddleware::new(
                 self.shared_mode.clone(),
                 enabled_builtins,
-                self.hook_runtime.permission_overrides(),
+                Arc::clone(&self.hook_runtime),
                 self.sink.clone(),
             )));
         let requested_model = opts.model.clone();
@@ -748,6 +846,11 @@ impl TuiSessionManager {
             .read()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
+        self.template
+            .hook_runtime
+            .run_session_end("exit", CancelToken::new())
+            .await;
+        self.template.hook_runtime.shutdown().await;
         let tools = {
             let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
             Self::cleanup_empty_session(&session, &state);
@@ -763,7 +866,13 @@ impl TuiSessionManager {
         next_state: ActiveSessionState,
         connections: Arc<HostConnections>,
         next_extension_tools: Vec<String>,
+        end_reason: &str,
+        start_source: &str,
     ) {
+        self.template
+            .hook_runtime
+            .run_session_end(end_reason, CancelToken::new())
+            .await;
         // Shut down the outgoing session's background tools BEFORE mutating active state so
         // cancelling the switch future at the await point never leaves active_session, file lock,
         // and harness diverged. The actual swap below is synchronous with zero await points.
@@ -784,6 +893,9 @@ impl TuiSessionManager {
                     .shared_mode
                     .lock()
                     .unwrap_or_else(|e| e.into_inner()) = mode;
+                self.template
+                    .hook_runtime
+                    .set_permission_mode(mode.as_str());
             }
             *self
                 .active_connections
@@ -810,7 +922,8 @@ impl TuiSessionManager {
         *self
             .transcript_path
             .write()
-            .unwrap_or_else(|e| e.into_inner()) = next_path;
+            .unwrap_or_else(|e| e.into_inner()) = next_path.clone();
+        self.template.hook_runtime.set_transcript_path(next_path);
         *self
             .command_tool_names
             .lock()
@@ -821,6 +934,16 @@ impl TuiSessionManager {
                 next_session.watch_skills(|_| {}).ok();
         }
         Self::cleanup_empty_session(&prev_session, &prev_state);
+        let next_model_id = next_session.model().id;
+        self.template
+            .hook_runtime
+            .run_session_start(
+                start_source,
+                (!next_model_id.is_empty()).then_some(next_model_id.as_str()),
+                Some(&next_session),
+                CancelToken::new(),
+            )
+            .await;
     }
 }
 
@@ -919,6 +1042,8 @@ impl JimuSessionController for TuiSessionManager {
                 },
                 connections,
                 built.attached_command_tools,
+                "resume",
+                "resume",
             )
             .await;
             Ok(built.session)
@@ -955,6 +1080,8 @@ impl JimuSessionController for TuiSessionManager {
                 },
                 connections,
                 built.attached_command_tools,
+                "clear",
+                "clear",
             )
             .await;
             Ok(built.session)
@@ -1177,6 +1304,19 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
     startup_warnings.extend(initial_built.warnings);
 
     let session = initial_built.session;
+    hook_runtime.set_transcript_path(initial_path.clone());
+    hook_runtime.set_permission_mode(initial_mode.as_str());
+    let initial_start_source = if should_restore { "resume" } else { "startup" };
+    let initial_model_id = session.model().id;
+    hook_runtime
+        .run_session_start(
+            initial_start_source,
+            (!initial_model_id.is_empty()).then_some(initial_model_id.as_str()),
+            Some(&session),
+            CancelToken::new(),
+        )
+        .await;
+    startup_warnings.extend(hook_runtime.take_errors());
     #[cfg(not(target_os = "ios"))]
     let initial_watcher = session.watch_skills(|_| {}).ok();
 
@@ -1215,7 +1355,13 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
     let effort_home = jimu_home.clone();
     let clamp_effort_home = jimu_home.clone();
     let theme_home = jimu_home.clone();
+    let rewind_filter = if saved_settings.tree_show_all {
+        RewindFilter::All
+    } else {
+        RewindFilter::UserOnly
+    };
     let harness = JimuHarness::with_interaction_sink(Arc::clone(&session), sink)
+        .with_rewind_filter(rewind_filter)
         .with_models(selectable_models)
         .with_model_catalog(Arc::new(move || {
             catalog.connections().provider_store.models()
@@ -1256,6 +1402,7 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
         .with_permission_mode(Arc::new(SharedPermissionMode {
             mode: Arc::clone(&shared_mode),
             jimu_home: jimu_home.clone(),
+            hook_runtime: Arc::clone(&hook_runtime),
         }))
         .with_mcp(session_manager.clone())
         .with_session_controller(Arc::clone(&session_manager) as Arc<dyn JimuSessionController>)
@@ -1415,6 +1562,7 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
         custom_themes,
         initial_custom_theme,
         resume_command,
+        rewind_filter,
         osc7577_token: config.osc7577_token,
         ..Default::default()
     };

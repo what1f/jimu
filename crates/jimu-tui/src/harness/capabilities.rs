@@ -99,6 +99,16 @@ pub struct McpServerSummary {
     pub tool_count: usize,
 }
 
+/// Controls which conversation entries appear in `/rewind` (`/tree`) and double-`Esc`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum RewindFilter {
+    /// Only show user input messages (default).
+    #[default]
+    UserOnly,
+    /// Show all visible entries (user messages, AI replies / tool calls, compaction summaries).
+    All,
+}
+
 /// Tree-aware checkpoint entry for `/rewind` (`/tree`) and double-`Esc`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RewindPoint {
@@ -247,6 +257,19 @@ pub enum RewindOutcome {
 /// Conversation checkpoint / tree-branch rewind capability (`/rewind`, `/tree`, double-`Esc`).
 pub trait RewindCap: Send + Sync {
     fn list_rewind_points(&self) -> Vec<RewindPoint>;
+
+    /// List rewind points with an explicit [`RewindFilter`].
+    ///
+    /// Tree-backed harnesses should override this so branch connectors and leaf markers are
+    /// computed on the filtered tree rather than dropping rows after layout.
+    fn list_rewind_points_filtered(&self, filter: RewindFilter) -> Vec<RewindPoint> {
+        let points = self.list_rewind_points();
+        match filter {
+            RewindFilter::All => points,
+            RewindFilter::UserOnly => points.into_iter().filter(|p| p.role == "user").collect(),
+        }
+    }
+
     /// Rewind or switch branch to `id`, distinguishing a true no-op from an actual branch switch.
     fn rewind_to(&self, id: &str) -> BoxFuture<'_, Result<RewindOutcome, String>>;
 }

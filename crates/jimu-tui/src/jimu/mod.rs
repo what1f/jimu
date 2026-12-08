@@ -9,9 +9,9 @@ pub use approval::{JimuApprovalMiddleware, JimuInteractionSink};
 use crate::harness::{
     BackgroundTask, BoxEventStream, BoxFuture, CompactionCap, ContextMeterCap,
     ContextMeterSnapshot, HarnessCapabilities, HistoryMessage, McpCap, ModelOption, ModelPickerCap,
-    NoticeLevel, PermissionModeCap, QueueCap, QueuedItem, RewindCap, RewindOutcome, RewindPoint,
-    SessionMetadata, SessionOption, SessionPickerCap, ShellCap, ShellCommandResult, SkillSummary,
-    SkillsCap, TasksCap, TuiEvent, TuiHarness, UsageStats, UserInput,
+    NoticeLevel, PermissionModeCap, QueueCap, QueuedItem, RewindCap, RewindFilter, RewindOutcome,
+    RewindPoint, SessionMetadata, SessionOption, SessionPickerCap, ShellCap, ShellCommandResult,
+    SkillSummary, SkillsCap, TasksCap, TuiEvent, TuiHarness, UsageStats, UserInput,
 };
 use events::{
     KitEventTranslator, context_usage_to_snapshot, parts_to_user_input, queued_summary_to_item,
@@ -207,6 +207,7 @@ pub struct JimuHarness {
     on_thinking_change: Option<OnThinkingChangeFn>,
     shell_cwd: Option<std::path::PathBuf>,
     shell_env_provider: Option<ShellEnvProviderFn>,
+    rewind_filter: RewindFilter,
     serial: Arc<AtomicU64>,
 }
 
@@ -238,6 +239,7 @@ impl JimuHarness {
             on_thinking_change: None,
             shell_cwd: None,
             shell_env_provider: None,
+            rewind_filter: RewindFilter::default(),
             serial: Arc::new(AtomicU64::new(1)),
         }
     }
@@ -259,6 +261,12 @@ impl JimuHarness {
     /// Provide a branch model resolver used when `/rewind` restores a branch's recorded model.
     pub fn with_branch_model_resolver(mut self, resolver: ModelResolver) -> Self {
         self.branch_model_resolver = Some(resolver);
+        self
+    }
+
+    /// Set the default [`RewindFilter`] returned by [`RewindCap::list_rewind_points`].
+    pub fn with_rewind_filter(mut self, filter: RewindFilter) -> Self {
+        self.rewind_filter = filter;
         self
     }
 
@@ -903,10 +911,14 @@ impl SessionPickerCap for JimuHarness {
 
 impl RewindCap for JimuHarness {
     fn list_rewind_points(&self) -> Vec<RewindPoint> {
+        self.list_rewind_points_filtered(self.rewind_filter)
+    }
+
+    fn list_rewind_points_filtered(&self, filter: RewindFilter) -> Vec<RewindPoint> {
         let session = self.session();
         let tree = session.tree();
         let leaf_id = session.leaf_id();
-        build_rewind_points(&tree, leaf_id.as_deref())
+        build_rewind_points(&tree, leaf_id.as_deref(), filter)
     }
 
     fn rewind_to(&self, id: &str) -> BoxFuture<'_, Result<RewindOutcome, String>> {
@@ -929,7 +941,7 @@ impl RewindCap for JimuHarness {
                 );
                 if !is_user_msg {
                     let leaf_id = session.leaf_id();
-                    let points = build_rewind_points(&tree, leaf_id.as_deref());
+                    let points = build_rewind_points(&tree, leaf_id.as_deref(), RewindFilter::All);
                     if points
                         .iter()
                         .any(|p| p.id == target_id && p.is_current_leaf)
@@ -945,7 +957,7 @@ impl RewindCap for JimuHarness {
                 return Err(format!("checkpoint `{target_id}` not found"));
             };
             let leaf_id = session.leaf_id();
-            let points = build_rewind_points(&tree, leaf_id.as_deref());
+            let points = build_rewind_points(&tree, leaf_id.as_deref(), RewindFilter::All);
             let already_current_leaf = points
                 .iter()
                 .any(|p| p.id == target_id && p.is_current_leaf);
@@ -1237,6 +1249,7 @@ fn format_timestamp_ms(ms: u64) -> Option<String> {
 
 fn visible_entry_info(
     entry: &jimu_session::SessionEntry,
+    filter: RewindFilter,
 ) -> Option<(&'static str, String, Option<String>)> {
     match &entry.payload {
         SessionEntryPayload::Message {
@@ -1255,7 +1268,7 @@ fn visible_entry_info(
         }
         SessionEntryPayload::Message {
             message: AgentMessage::Llm(Message::Assistant(assistant)),
-        } => {
+        } if filter == RewindFilter::All => {
             let mut text = String::new();
             let mut tools = Vec::new();
             for block in &assistant.content {
@@ -1279,7 +1292,7 @@ fn visible_entry_info(
             };
             Some(("assistant", label, None))
         }
-        SessionEntryPayload::Compaction { summary, .. } => {
+        SessionEntryPayload::Compaction { summary, .. } if filter == RewindFilter::All => {
             Some(("compaction", preview_line(summary, 72), None))
         }
         _ => None,
@@ -1290,12 +1303,13 @@ fn project_visible(
     node: &SessionTreeNode,
     active_ids: &HashSet<String>,
     leaf_id: Option<&str>,
+    filter: RewindFilter,
 ) -> Vec<VisibleNode> {
     let mut children = Vec::new();
     for child in &node.children {
-        children.extend(project_visible(child, active_ids, leaf_id));
+        children.extend(project_visible(child, active_ids, leaf_id, filter));
     }
-    if let Some((role, label, prompt_text)) = visible_entry_info(&node.entry) {
+    if let Some((role, label, prompt_text)) = visible_entry_info(&node.entry, filter) {
         let on_active = active_ids.contains(&node.entry.id);
         let child_has_active = children.iter().any(|c| c.contains_active_leaf);
         let is_current_leaf =
@@ -1316,14 +1330,18 @@ fn project_visible(
     }
 }
 
-fn build_rewind_points(tree: &[SessionTreeNode], leaf_id: Option<&str>) -> Vec<RewindPoint> {
+fn build_rewind_points(
+    tree: &[SessionTreeNode],
+    leaf_id: Option<&str>,
+    filter: RewindFilter,
+) -> Vec<RewindPoint> {
     let mut active_ids = HashSet::new();
     if let Some(leaf) = leaf_id {
         collect_active_path(tree, leaf, &mut active_ids);
     }
     let mut roots = Vec::new();
     for root in tree {
-        roots.extend(project_visible(root, &active_ids, leaf_id));
+        roots.extend(project_visible(root, &active_ids, leaf_id, filter));
     }
     if roots.is_empty() {
         return Vec::new();

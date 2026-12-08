@@ -88,7 +88,7 @@ Type `/` in the prompt editor to open the command menu:
 ### Session & History
 - `/new` (alias `/clear`) — Start a fresh conversation
 - `/resume` — Browse and switch to a saved session
-- `/rewind` (alias `/tree`) — Jump back to an earlier point or switch branches
+- `/rewind [user|all]` (alias `/tree [user|all]`) — Jump back to an earlier point or switch branches
 - `/export [path]` — Export the conversation to a Markdown file
 - `/exit` (alias `/quit`) — Quit Jimu
 
@@ -112,10 +112,11 @@ Type `/` in the prompt editor to open the command menu:
 
 Press `Esc` twice on an empty input (or run `/rewind` / `/tree`) to browse earlier turns:
 
+- By default, only your **user messages** are listed for clean turn-level rewind. Run `/tree all` (or set `{"tui":{"tree_show_all":true}}` in `~/.jimu/settings.json`) to expand the full list including AI replies, tool calls, and compaction summaries.
 - Turns are listed chronologically from top to bottom and focus automatically on your current leaf (`●`).
 - Once you branch from an earlier point, the picker switches to a compact tree view: linear segments stay aligned without staircase drift, `├─` / `└─` mark branch points, active-branch nodes show `•`, and the active branch sorts first.
 - Selecting a **user message** rewinds to just before it and puts its text back into your editor so you can edit and resend.
-- Selecting an **assistant response** switches directly to that branch state.
+- Selecting an **assistant response** (in full view) switches directly to that branch state.
 
 ## Permission Modes
 

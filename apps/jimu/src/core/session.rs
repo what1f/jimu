@@ -998,17 +998,21 @@ impl HostConfig {
 
         let hook_runtime = resources.hook_runtime.or_else(|| {
             (!self.hooks.is_empty()).then(|| {
-                Arc::new(HookRuntime::new(
+                let runtime = Arc::new(HookRuntime::new(
                     self.hooks.clone(),
                     cwd.to_path_buf(),
                     self.env.clone(),
                     resources.transport.clone(),
-                ))
+                ));
+                runtime.set_permission_mode(&self.initial_mode);
+                runtime
             })
         });
         if let Some(hooks) = &hook_runtime {
             opts.middlewares
                 .insert(0, hooks.clone() as Arc<dyn AgentMiddleware>);
+            opts.lifecycle_hooks
+                .insert(0, hooks.clone() as Arc<dyn jimu_kit::SessionLifecycleHook>);
         }
 
         opts.enable_deferred_gateway = should_enable_deferred_gateway(

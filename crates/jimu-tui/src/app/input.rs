@@ -1,4 +1,7 @@
-use super::{Focus, ScreenMode, TuiApp, TuiInput, dialogs::DialogAction};
+use super::{
+    Focus, ScreenMode, TuiApp, TuiInput,
+    dialogs::{DialogAction, Modal},
+};
 use crate::{
     engine::{
         input::{key::KeyShortcut, line_editor::LineEditOutcome},
@@ -61,7 +64,11 @@ impl TuiApp {
             match modal.input(&event) {
                 DialogAction::Stay => {}
                 DialogAction::Close => {
-                    self.modals.pop_front();
+                    let closed = self.modals.pop_front();
+                    if matches!(closed, Some(Modal::Shortcuts(ref d)) if d.opened_from_prompt_question())
+                    {
+                        self.suppress_question_help = true;
+                    }
                 }
                 DialogAction::Pick(target, id) => {
                     self.modals.pop_front();
@@ -85,6 +92,7 @@ impl TuiApp {
             Event::Paste(text) => {
                 self.last_ctrl_c = None;
                 self.last_esc = None;
+                self.suppress_question_help = false;
                 self.reset_history_nav();
                 self.focus_prompt();
                 self.composer.completion_dropdown_close();
@@ -430,7 +438,7 @@ impl TuiApp {
             .is_some_and(|prev| now.duration_since(prev) <= DOUBLE_ESC_WINDOW)
         {
             self.last_esc = None;
-            self.open_rewind();
+            self.open_rewind(None);
         } else {
             self.last_esc = Some(now);
         }
@@ -565,10 +573,12 @@ impl TuiApp {
                     return;
                 }
                 K::Char('c') => {
+                    self.suppress_question_help = false;
                     self.handle_ctrl_c();
                     return;
                 }
                 K::Char('o') => {
+                    self.suppress_question_help = false;
                     self.history.state.toggle_expand_all();
                     return;
                 }
@@ -578,12 +588,14 @@ impl TuiApp {
         if alt && !ctrl {
             match key.code {
                 K::Char('t') | K::Char('T') => {
+                    self.suppress_question_help = false;
                     self.cycle_thinking_level();
                     return;
                 }
                 K::Char('p') | K::Char('P')
                     if self.harness.capabilities().model_picker.is_some() =>
                 {
+                    self.suppress_question_help = false;
                     self.command("model");
                     return;
                 }
@@ -591,6 +603,7 @@ impl TuiApp {
             }
         }
         if key.code == K::BackTab && !self.composer.completion_dropdown_open() {
+            self.suppress_question_help = false;
             self.cycle_permission_mode();
             return;
         }
@@ -743,7 +756,7 @@ impl TuiApp {
                     self.focus_prompt();
                     return;
                 }
-                K::Char('?') if key.modifiers.is_empty() => {
+                K::Char('?') if !key.modifiers.intersects(M::CONTROL | M::ALT) => {
                     self.shortcuts();
                     return;
                 }
@@ -827,14 +840,15 @@ impl TuiApp {
             self.refresh_completion();
             return;
         }
-        // Quick local shell mode: `!` on empty prompt enters bash mode; Backspace on empty exits.
+        // Quick local shell mode: `!` on strictly empty prompt enters bash mode; Backspace on empty exits.
         if !self.bash_mode
             && !self.composer.completion_dropdown_open()
-            && self.composer.is_effectively_empty()
+            && self.composer.is_strictly_empty()
             && key.code == K::Char('!')
             && (key.modifiers.is_empty() || key.modifiers == M::SHIFT)
             && self.harness.capabilities().shell.is_some()
         {
+            self.suppress_question_help = false;
             self.reset_history_nav();
             self.set_bash_mode(true);
             return;
@@ -898,8 +912,15 @@ impl TuiApp {
         match key.code {
             K::Esc if key.modifiers.is_empty() => self.handle_prompt_esc(),
             K::Char('d') if ctrl && self.composer.is_effectively_empty() => self.quit = true,
-            K::Char('?') if !ctrl && !alt && self.composer.is_effectively_empty() => {
-                self.shortcuts()
+            K::Char('?')
+                if !ctrl
+                    && !alt
+                    && !self.bash_mode
+                    && !self.composer.completion_dropdown_open()
+                    && self.composer.is_strictly_empty()
+                    && !self.suppress_question_help =>
+            {
+                self.shortcuts_from_question()
             }
             K::Enter if ctrl && !alt && !shift => {
                 if self.bash_mode {
@@ -966,6 +987,7 @@ impl TuiApp {
                         _ => {
                             self.drain_pending_viewer_request();
                             if before.0 != self.composer.text() {
+                                self.suppress_question_help = false;
                                 self.reset_history_nav();
                                 self.refresh_completion();
                             } else if before.1 != self.composer.cursor() {
@@ -975,6 +997,12 @@ impl TuiApp {
                     }
                 }
             },
+        }
+        if !self.modals.is_empty()
+            || self.focus != Focus::Prompt
+            || !self.composer.is_strictly_empty()
+        {
+            self.suppress_question_help = false;
         }
     }
 

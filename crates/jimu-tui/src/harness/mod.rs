@@ -13,8 +13,8 @@ pub mod tools;
 pub use capabilities::{
     BackgroundTask, CompactionCap, ContextMeterCap, ContextMeterSnapshot, HarnessCapabilities,
     McpCap, McpServerSummary, ModelOption, ModelPickerCap, PermissionModeCap, PermissionModeOption,
-    QueueCap, QueuedItem, RewindCap, RewindOutcome, RewindPoint, SessionOption, SessionPickerCap,
-    ShellCap, ShellCommandResult, SkillSummary, SkillsCap, TasksCap,
+    QueueCap, QueuedItem, RewindCap, RewindFilter, RewindOutcome, RewindPoint, SessionOption,
+    SessionPickerCap, ShellCap, ShellCommandResult, SkillSummary, SkillsCap, TasksCap,
 };
 pub use chrome::{
     AutocompleteProvider, ChromeConfig, ChromeSlots, ChromeState, CombinedAutocompleteProvider,
@@ -71,6 +71,27 @@ pub struct UsageStats {
     pub reasoning_tokens: Option<u64>,
     pub total_tokens: u64,
     pub cost_usd: f64,
+}
+
+/// Streaming latency and throughput metrics tracked across model requests in the active session.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PerformanceStats {
+    /// Time to first streamed token (ms) for the most recent / active model request.
+    pub ttft_ms: Option<u64>,
+    /// Output tokens per second for the most recent completed model request.
+    pub tps: Option<f64>,
+    /// Total wall-clock duration (ms) of the most recent completed model request.
+    pub api_duration_ms: Option<u64>,
+    /// Output token count of the most recent completed model request.
+    pub output_tokens: u64,
+    /// Cumulative API request wall-clock duration (ms) in the current session.
+    pub total_api_duration_ms: u64,
+    /// Mean TTFT (ms) across requests that produced at least one streamed token.
+    pub avg_ttft_ms: Option<u64>,
+    /// Aggregate output tokens per second across completed requests in the current session.
+    pub avg_tps: Option<f64>,
+    /// Number of completed model requests in the current session.
+    pub requests: u64,
 }
 
 /// Read-only snapshot of active session metadata exposed independently of [`ModelPickerCap`]
@@ -244,6 +265,15 @@ pub enum TuiEvent {
     },
     /// Incremental or per-request usage update.
     UsageUpdate(UsageStats),
+    /// First streamed token arrived for the active model request.
+    RequestFirstToken { ttft_ms: u64 },
+    /// A single model request finished (used to update TTFT / TPS / API duration metrics).
+    RequestCompleted {
+        ttft_ms: Option<u64>,
+        api_duration_ms: u64,
+        generation_duration_ms: u64,
+        output_tokens: u64,
+    },
     /// Updated context-window utilization snapshot.
     ContextUsageUpdate(ContextMeterSnapshot),
     /// Updated list of queued steering / follow-up inputs.

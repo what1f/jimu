@@ -22,7 +22,7 @@ jimu --mode rpc \
   - `"type": "approval_request"`：当宿主通过 `set_approval_enabled` 开启双向审批后，CLI 在执行需审批的工具或远程 MCP 审批前主动发出的异步请求，等待宿主通过 `approval_response` 回复。
 - **单次命令行模式与全局配置**：若只需跑一轮非交互任务，可直接用 `jimu -p "你的问题"`（或配合 `--mode json` 输出 JSONL 事件流；失败或报错时向 `stderr` 输出原因并以非 0 状态码退出）。`jimu -p`、`--mode text|json` 与 `jimu rpc` 统一读取全局 `~/.jimu/providers.json`（`base_url`、`api`、`api_key_env`、`models`）与 `~/.jimu/auth.json`，优先级为 `CLI 参数 > providers.json > 内置接入预设`。
 - RPC 和单次执行依次读取用户、项目、本地和显式 `--settings <file|json>`。CLI 参数优先级最高。用 `--fast on` 或 `--fast off` 覆盖启动配置；RPC 的 `set_fast` 仍接收布尔值。`--setting-sources` 过滤前三层，`-e/--env KEY=VALUE` 覆盖会话环境。未信任时跳过项目和本地设置，警告写到 stderr。可传 `--trust-project` 单次加载。见 [配置手册](../apps/jimu/docs/customization.md)。
-- 四个模式默认开启 11 个工具，包括 `exec`、`sleep` 和 `monitor`。用 `--tools=-exec` 移除脚本编排，普通名替换工具集，`--no-tools` 清空内置工具。内置工具、`command_tools` 或 MCP 启用时还会注册 `tool_search` 和 `call_tool`。MCP 支持各层 `mcp_servers` 及 `--mcp-config`、`--mcp-server`；`hooks` 支持 Claude Code 协议的 `PreToolUse`、`PostToolUse` 与 `Stop`。
+- 四个模式默认开启 11 个工具，包括 `exec`、`sleep` 和 `monitor`。用 `--tools=-exec` 移除脚本编排，普通名替换工具集，`--no-tools` 清空内置工具。内置工具、`command_tools` 或 MCP 启用时还会注册 `tool_search` 和 `call_tool`。MCP 支持各层 `mcp_servers` 及 `--mcp-config`、`--mcp-server`；`hooks` 对标 Claude Code 协议支持 12 个单会话事件（`SessionStart`、`SessionEnd`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`PermissionRequest`、`PreCompact`、`PostCompact`、`Stop`、`StopFailure`、`Notification`）与 `async: true` 后台执行。
 - **Skills 自动热加载与默认展开**：每轮 `prompt`、`steer`/`follow_up` 与 `jimu -p` 前自动重扫 Skills 目录，对显式引用的 `/<skill> [args]` 与 `$<skill>` 自动以隐藏 `is_meta` 上下文展开 `SKILL.md` 正文（支持 `$ARGUMENTS` / `$1` 替换），中途增删、移动或软链重定向时自动追加 `# Skills changed` 增量而不破坏前缀缓存。
 - **网页访问**：RPC 会话中的 `web_fetch` 逐跳检查目标。符合公网域名规则的名称可解析到 `198.18.0.0/15` TUN Fake-IP。工具拦截该网段的 IP 字面量、本地地址和链路本地地址。
 
@@ -75,7 +75,7 @@ Responses / Codex Responses 的请求阶段追加到 `$JIMU_HOME/model-network.l
 {"id":"15","type":"set_approval_enabled","enabled":true}
 ```
 - 默认 `approval_enabled: false`（无交互兼容：本地工具直接放行，远程 MCP 显式审批默认拒绝）。
-- 启用 `set_approval_enabled: true` 后，需要审批的本地工具（按 `permission_mode` 与 `PreToolUse` Hook 的 `allow`/`ask` 覆盖决定）或远程 MCP 审批会在 `stdout` 推送：
+- 启用 `set_approval_enabled: true` 后，需要审批的本地工具（按 `permission_mode`、`PreToolUse` 覆盖与 `PermissionRequest` Hook 决定）或远程 MCP 审批会在 `stdout` 推送：
   ```json
   {"type":"approval_request","request_id":"apr_...","kind":"tool","tool_name":"write","tool_call_id":"call_1","input":{"path":"a.txt","content":"..."}}
   ```

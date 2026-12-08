@@ -5,8 +5,8 @@ use super::{
 use crate::{
     engine::theme::ThemeKind,
     harness::{
-        CombinedAutocompleteProvider, CompletionItem, NoticeLevel, QueuedItem, RewindPoint,
-        SlashContext, chrome::fuzzy_subseq,
+        CombinedAutocompleteProvider, CompletionItem, NoticeLevel, QueuedItem, RewindFilter,
+        RewindPoint, SlashContext, chrome::fuzzy_subseq,
     },
     ui::views::queue_pane::QueueEntryWire,
 };
@@ -300,6 +300,18 @@ impl TuiApp {
                     }
                 }
             }
+            "rewind" | "tree" if caps.rewind.is_some() => {
+                let current = self.config.rewind_filter;
+                for (token, kind) in [("user", RewindFilter::UserOnly), ("all", RewindFilter::All)]
+                {
+                    if fuzzy_subseq(token, query) {
+                        out.push(CompletionItem {
+                            token: token.to_owned(),
+                            description: (kind == current).then(|| "●".to_owned()),
+                        });
+                    }
+                }
+            }
             other => {
                 if let Some(cmd) = self
                     .config
@@ -347,7 +359,14 @@ impl TuiApp {
     }
 
     pub(super) fn shortcuts(&mut self) {
+        self.suppress_question_help = false;
         self.modals.push_back(Modal::shortcuts(&self.config.labels));
+    }
+
+    pub(super) fn shortcuts_from_question(&mut self) {
+        self.suppress_question_help = false;
+        self.modals
+            .push_back(Modal::shortcuts_from_question(&self.config.labels));
     }
 
     pub(super) fn welcome_action(&mut self, command: &str) {
@@ -358,11 +377,12 @@ impl TuiApp {
         }
     }
 
-    pub(super) fn open_rewind(&mut self) {
+    pub(super) fn open_rewind(&mut self, filter_override: Option<RewindFilter>) {
         let Some(cap) = self.harness.capabilities().rewind else {
             return;
         };
-        let points = cap.list_rewind_points();
+        let filter = filter_override.unwrap_or(self.config.rewind_filter);
+        let points = cap.list_rewind_points_filtered(filter);
         if points.is_empty() {
             self.show_toast("No checkpoints in this session");
             return;
@@ -820,7 +840,12 @@ impl TuiApp {
                     }
                 }));
             }
-            "rewind" | "tree" if caps.rewind.is_some() => self.open_rewind(),
+            "rewind" | "tree" if caps.rewind.is_some() => match args.trim() {
+                "" => self.open_rewind(None),
+                "user" => self.open_rewind(Some(RewindFilter::UserOnly)),
+                "all" => self.open_rewind(Some(RewindFilter::All)),
+                _ => self.show_toast("Usage: /tree [user|all]"),
+            },
             "skills" if let Some(c) = caps.skills => {
                 let items = c.list_skills();
                 if items.is_empty() {

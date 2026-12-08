@@ -32,8 +32,10 @@ pub use mcp::{
 #[cfg(all(feature = "stdio", not(target_arch = "wasm32")))]
 pub use mcp::{StdioMcpConfig, StdioMcpTransport};
 pub use session::{
-    KitEvent, KitEventStream, KitSession, KitSessionConfig, KitToolRegistrationMode, KitToolSpec,
-    ModelResolver, ToolSchemaBudget,
+    AfterCompactionCtx, AfterCompactionResult, BeforeCompactionCtx, BeforeCompactionResult,
+    BeforePromptCtx, BeforePromptResult, CompactionTrigger, KitEvent, KitEventStream, KitSession,
+    KitSessionConfig, KitToolRegistrationMode, KitToolSpec, ModelResolver, SessionLifecycleHook,
+    ToolSchemaBudget,
 };
 pub use skill_context::{SKILLS_CONTEXT_NAME, SkillContextState};
 #[cfg(all(feature = "watch", not(any(target_arch = "wasm32", target_os = "ios"))))]

@@ -116,7 +116,11 @@ impl Modal {
     }
 
     pub fn shortcuts(labels: &Labels) -> Self {
-        Self::Shortcuts(Box::new(Shortcuts::new(labels)))
+        Self::Shortcuts(Box::new(Shortcuts::new(labels, false)))
+    }
+
+    pub fn shortcuts_from_question(labels: &Labels) -> Self {
+        Self::Shortcuts(Box::new(Shortcuts::new(labels, true)))
     }
 
     pub fn interaction(request: InteractionRequest, text: &UiText) -> Self {
@@ -1426,10 +1430,11 @@ pub(super) struct Shortcuts {
     expanded: HashSet<help::ExpandKey>,
     mode: help::ShortcutsHelpMode,
     filter: bool,
+    from_prompt_question: bool,
 }
 
 impl Shortcuts {
-    fn new(labels: &Labels) -> Self {
+    fn new(labels: &Labels, from_prompt_question: bool) -> Self {
         use KeyCode::*;
         use KeyModifiers as M;
         #[allow(unused_mut)]
@@ -1475,7 +1480,12 @@ impl Shortcuts {
             expanded: HashSet::new(),
             mode: help::ShortcutsHelpMode::Browse,
             filter: false,
+            from_prompt_question,
         }
+    }
+
+    pub(super) fn opened_from_prompt_question(&self) -> bool {
+        self.from_prompt_question
     }
 
     fn draw(&mut self, area: Rect, buf: &mut Buffer, theme: &Theme) {

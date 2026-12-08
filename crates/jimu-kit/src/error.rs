@@ -26,4 +26,10 @@ pub enum KitError {
 
     #[error("tool error: {0}")]
     Tool(String),
+
+    #[error("{0}")]
+    PromptBlocked(String),
+
+    #[error("{0}")]
+    CompactionBlocked(String),
 }

@@ -68,6 +68,7 @@ pub struct TuiSettings {
     pub theme: Option<String>,
     pub status_line: Option<StatusLineConfig>,
     pub show_header: bool,
+    pub tree_show_all: bool,
 }
 
 #[derive(Clone)]
@@ -399,6 +400,7 @@ impl ResolvedConfig {
             }
             "tui.theme" => self.tui.theme = decode(v)?,
             "tui.show_header" => self.tui.show_header = decode(v)?,
+            "tui.tree_show_all" => self.tui.tree_show_all = decode(v)?,
             "tui.status_line" if v.is_null() => self.tui.status_line = None,
             _ => return Err("unknown or invalid setting".into()),
         }

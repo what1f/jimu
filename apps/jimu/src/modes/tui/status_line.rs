@@ -47,6 +47,18 @@ pub struct ModelTokenUsage {
     pub cache_creation_input_tokens: u64,
 }
 
+/// Streaming latency and throughput metrics exposed in the `status_line` JSON payload.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct StatusLinePerformance {
+    pub ttft_ms: Option<u64>,
+    pub tps: Option<f64>,
+    pub api_duration_ms: Option<u64>,
+    pub output_tokens: u64,
+    pub avg_ttft_ms: Option<u64>,
+    pub avg_tps: Option<f64>,
+    pub requests: u64,
+}
+
 /// Snapshot serialized to JSON and piped to the external `status_line` command's `stdin`.
 #[derive(Debug, Clone, PartialEq)]
 pub struct StatusLineSnapshot {
@@ -71,6 +83,8 @@ pub struct StatusLineSnapshot {
     pub usage_by_model: Vec<ModelTokenUsage>,
     pub total_cost_usd: f64,
     pub total_duration_ms: u64,
+    pub total_api_duration_ms: u64,
+    pub performance: StatusLinePerformance,
     pub effort: String,
     pub fast_mode: bool,
     pub permission_mode: String,
@@ -130,6 +144,16 @@ impl StatusLineSnapshot {
             "cost": {
                 "total_cost_usd": self.total_cost_usd,
                 "total_duration_ms": self.total_duration_ms,
+                "total_api_duration_ms": self.total_api_duration_ms,
+            },
+            "performance": {
+                "ttft_ms": self.performance.ttft_ms,
+                "tps": self.performance.tps.map(|v| (v * 10.0).round() / 10.0),
+                "api_duration_ms": self.performance.api_duration_ms,
+                "output_tokens": self.performance.output_tokens,
+                "avg_ttft_ms": self.performance.avg_ttft_ms,
+                "avg_tps": self.performance.avg_tps.map(|v| (v * 10.0).round() / 10.0),
+                "requests": self.performance.requests,
             },
             "effort": self.effort,
             "fast_mode": self.fast_mode,
@@ -168,6 +192,20 @@ impl StatusLineSnapshot {
         }
         ((self.total_cost_usd * 10_000.0).round() as i64).hash(&mut h);
         (self.total_duration_ms / 1_000).hash(&mut h);
+        self.total_api_duration_ms.hash(&mut h);
+        self.performance.ttft_ms.hash(&mut h);
+        self.performance
+            .tps
+            .map(|v| (v * 10.0).round() as i64)
+            .hash(&mut h);
+        self.performance.api_duration_ms.hash(&mut h);
+        self.performance.output_tokens.hash(&mut h);
+        self.performance.avg_ttft_ms.hash(&mut h);
+        self.performance
+            .avg_tps
+            .map(|v| (v * 10.0).round() as i64)
+            .hash(&mut h);
+        self.performance.requests.hash(&mut h);
         self.effort.hash(&mut h);
         self.fast_mode.hash(&mut h);
         self.permission_mode.hash(&mut h);

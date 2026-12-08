@@ -1763,3 +1763,102 @@ fn handoff_endpoint_isolation_responses_fc_item_id_temperature_and_token_estimat
     assert!(with_server > without_server);
     assert!(without_server >= jimu_ai::IMAGE_INPUT_TOKEN_ESTIMATE);
 }
+
+#[test]
+fn responses_reasoning_item_without_text_keeps_its_signature_and_no_blank_block() {
+    block_on(async {
+        let transport = Arc::new(FauxTransport::new());
+        let mut models = Models::new(transport.clone());
+        models.register_provider("openai", ProviderConfig::with_api_key("sk-openai"));
+        let ctx = TranscriptContext::new(
+            "You are Jimu.",
+            Vec::new(),
+            vec![Message::User(UserMessage::text("hi", 1))],
+        );
+        let opts = SimpleStreamOptions {
+            reasoning: Some(ThinkingLevel::High),
+            ..Default::default()
+        };
+
+        // 1. The official shape when no `reasoning.summary` was asked for:
+        //    an item with `summary: []` and only its sealed content.
+        transport.enqueue_sse([
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[]}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_1\",\"summary\":[],\"encrypted_content\":\"enc_1\"}}\n\n",
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_1\"}}\n\n",
+            "data: {\"type\":\"response.output_text.delta\",\"output_index\":1,\"delta\":\"ok\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"message\",\"id\":\"msg_1\",\"content\":[{\"type\":\"output_text\",\"text\":\"ok\"}]}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_1\",\"status\":\"completed\"}}\n\n",
+        ]);
+        let msg = models
+            .complete(&openai_responses_model(), &ctx, opts.clone())
+            .await;
+        // No summary is nothing to show, as pi keeps it too: the block is the
+        // item's place in the message and its signature is what the next turn
+        // sends back, while a renderer skips a block that says nothing.
+        match &msg.content[0] {
+            AssistantBlock::Thinking(t) => {
+                assert_eq!(t.thinking, "", "no summary is no text to show");
+                assert!(
+                    t.thinking_signature.as_deref().unwrap().contains("enc_1"),
+                    "the item itself is kept for the turn that sends it back"
+                );
+            }
+            other => panic!("expected thinking block, got {other:?}"),
+        }
+        assert_eq!(msg.content.len(), 2);
+        // and it is still handed back to the endpoint that wrote it
+        let follow_up = TranscriptContext::new(
+            "You are Jimu.",
+            Vec::new(),
+            vec![
+                Message::User(UserMessage::text("hi", 1)),
+                Message::Assistant(msg.clone()),
+            ],
+        );
+        let body =
+            openai_responses::build_request_body(&openai_responses_model(), &follow_up, &opts);
+        let input = body["input"].as_array().unwrap();
+        assert!(
+            input
+                .iter()
+                .any(|it| it["type"] == "reasoning" && it["encrypted_content"] == "enc_1"),
+            "the reasoning item goes back as the endpoint wrote it: {input:?}"
+        );
+
+        // 2. A summary of nothing but whitespace is no text either.
+        transport.enqueue_sse([
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_2\",\"summary\":[]}}\n\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\" \"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_2\",\"summary\":[],\"content\":[{\"type\":\"reasoning_text\",\"text\":\" \"}]}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_2\",\"status\":\"completed\"}}\n\n",
+        ]);
+        let msg = models
+            .complete(&openai_responses_model(), &ctx, opts.clone())
+            .await;
+        // whitespace is nothing said: the block stays, empty
+        match &msg.content[0] {
+            AssistantBlock::Thinking(t) => assert_eq!(t.thinking, ""),
+            other => panic!("expected thinking block, got {other:?}"),
+        }
+
+        // 3. A summary of two parts is two paragraphs, with no separator
+        //    left dangling after the last one.
+        transport.enqueue_sse([
+            "data: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_3\",\"summary\":[]}}\n\n",
+            "data: {\"type\":\"response.reasoning_summary_part.added\",\"output_index\":0,\"summary_index\":0}\n\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"first\"}\n\n",
+            "data: {\"type\":\"response.reasoning_summary_part.done\",\"output_index\":0,\"summary_index\":0}\n\n",
+            "data: {\"type\":\"response.reasoning_summary_part.added\",\"output_index\":0,\"summary_index\":1}\n\n",
+            "data: {\"type\":\"response.reasoning_summary_text.delta\",\"output_index\":0,\"delta\":\"second\"}\n\n",
+            "data: {\"type\":\"response.reasoning_summary_part.done\",\"output_index\":0,\"summary_index\":1}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"reasoning\",\"id\":\"rs_3\",\"summary\":[{\"type\":\"summary_text\",\"text\":\"first\"},{\"type\":\"summary_text\",\"text\":\"second\"}]}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_3\",\"status\":\"completed\"}}\n\n",
+        ]);
+        let msg = models.complete(&openai_responses_model(), &ctx, opts).await;
+        match &msg.content[0] {
+            AssistantBlock::Thinking(t) => assert_eq!(t.thinking, "first\n\nsecond"),
+            other => panic!("expected thinking block, got {other:?}"),
+        }
+    });
+}

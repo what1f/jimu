@@ -70,6 +70,7 @@ async fn run_jimu_tui(
 - `.with_mcp(mcp_cap)`：解锁 `/mcp` 查看已连接 MCP 服务器及暴露工具数；
 - `.with_session_controller(controller)`：解锁 `/resume` 恢复历史会话与 `/new`（`/clear`）新建会话；
 - `.with_branch_model_resolver(resolver)`：为 `/rewind` 分支切换注入与会话打开一致的模型元数据补全；
+- `.with_rewind_filter(filter)`：设置 `/rewind` / `/tree` 与双击 `Esc` 的默认节点范围（`RewindFilter::UserOnly` 默认仅展示用户消息，`RewindFilter::All` 展开含 AI 回复、Tool call 与压缩摘要的全量树）；
 - `.with_shell_cwd(cwd)` / `.with_shell_env_provider(provider)`：开启 `!` 本地快捷 Shell 模式并绑定工作目录与会话环境（`ShellCap`），独立进程组运行、始终剥离 `OSC7577_TOKEN` 并支持 `Ctrl+C`/`Esc` 随时取消，结果渲染到对话区并追加至会话上下文；
 - `.with_process_manager(pm)` / `.with_monitor_manager(mm)`：当有后台 `exec_command` 或 `monitor` 运行时，自动在底部状态条展示，点击可查看与终止（空闲无后台进程时自动隐藏）；
 - 默认已自动接通：`ContextMeterCap`（状态栏上下文进度条与 `/context`）、`RewindCap`（原生树形分支 `/rewind` / `/tree` 与双击 `Esc`）、`CompactionCap`（`/compact`）、`SkillsCap`（`/skills`，随回合与查询自动热加载）、后台事件自动唤醒。
@@ -84,7 +85,7 @@ async fn run_jimu_tui(
 - `ModelPickerCap`：模型与思考档位切换（`/model`、`/effort` / `/thinking`、`Alt+P`、`Alt+T`）
 - `PermissionModeCap`：权限模式切换（`/permissions`、`Shift+Tab`）
 - `SessionPickerCap`：会话恢复与新建（`/resume`、`/new` / `/clear`）
-- `RewindCap`：紧凑树形会话回溯与分支切换（`/rewind` / `/tree`、空框双击 `Esc`；单链保持平铺不右漂，分叉处以 `├─`/`└─` 与竖线对齐，活跃分支排前且打开时默认聚焦当前叶子 `●`；选中 user 节点回退并回填输入框编辑重发，选中 assistant 节点直接切换活跃叶节点）
+- `RewindCap`：紧凑树形会话回溯与分支切换（`/rewind [user|all]` / `/tree [user|all]`、空框双击 `Esc`；默认仅显示用户消息 `RewindFilter::UserOnly`，可通过 `TuiAppConfig.rewind_filter`、`TuiController::set_rewind_filter` 或 `/tree all` 展开全量 AI 回复与 Tool call；单链保持平铺不右漂，分叉处以 `├─`/`└─` 与竖线对齐，活跃分支排前且打开时默认聚焦当前叶子 `●`；选中 user 节点回退并回填输入框编辑重发，选中 assistant 节点直接切换活跃叶节点）
 - `TasksCap`：底部活跃后台进程提示条与点击终止
 - `ShellCap`（`HarnessCapabilities::shell`）：空输入按 `!` 进入本地快捷 Shell 模式（独立进程组执行，支持 `Ctrl+C`/`Esc` 取消，结果渲染到对话区并追加至会话上下文）
 - `SkillsCap` / `McpCap` / `CompactionCap` / `QueueCap`
@@ -111,7 +112,7 @@ async fn run_jimu_tui(
   - **草稿保护、芯片与快捷交互**：`Ctrl+S` / `Alt+S` 暂存与恢复草稿（发送后自动恢复，刚暂存后按 `Ctrl+Z` 立即取回）；`Ctrl+C` 清空草稿后可按 `Ctrl+Z` 撤销恢复；粘贴/文件/图片芯片支持 `Enter` 交互，`@file` 支持 `Ctrl+L` / `:` 文件预览；空输入按 `Up` 优先聚焦 Queue、按 `Enter` 立即发送队首；补全下拉框支持 `Ctrl+P`/`Ctrl+N`/`Shift+Tab` 导航，选中无参斜杠命令按 `Enter` 一步执行。
   - **快捷 Bash 模式（`!`）**：空输入按 `!` 进入本地 Shell 模式（`HarnessCapabilities::shell` / `ShellCap`，`JimuHarness::with_shell_cwd`），独立进程组运行并支持 `Ctrl+C`/`Esc` 随时取消，结果渲染到对话区并追加至会话上下文。
 - **常用快捷键**：
-  - `Esc`：中止当前生成 / 关闭浮层 / 取消 `!` Shell 命令 / 空输入框**双击 `Esc`** 打开 Rewind / Tree 面板
+  - `Esc`：中止当前生成 / 关闭浮层 / 取消 `!` Shell 命令 / 空输入框**双击 `Esc`** 打开 Rewind / Tree 面板；严格空输入框（无前导空格、非 `!` 模式）按 `?` 打开快捷键帮助，手动关闭后紧接着再按 `?` 直接输入字面 `?`
   - `Ctrl+C`：中止当前生成 / 取消 `!` Shell 命令 / 清空草稿（可 `Ctrl+Z` 撤销恢复）/ 空输入框**连按两次退出**
   - `Ctrl+D`（空框）/ `Ctrl+Q`（随时）：退出
   - `Ctrl+V` / `Alt+V`：从剪贴板粘贴图片为 `[Image #N]` 芯片
@@ -124,7 +125,7 @@ async fn run_jimu_tui(
   - 严格行首 `/` 触发命令与 Skill（保留前导空格；多段/带点绝对路径或已存在的单段路径自动放行作为普通消息；真实拼错给出编辑距离 ≤ 2 的相近命令提示）；粘贴事件主动关闭补全不打断输入。
   - 行首 `/` 下拉同时合并内置/宿主命令与动态发现的 Skills（`/<skill-name>`，重名时支持 `/skill:<name>`），行首与句中显式引用（`/<skill>` / `$<skill>`）统一由 `jimu-kit` 内核以隐藏 `is_meta` 消息自动展开 `SKILL.md` 正文（支持 `$ARGUMENTS` / `$1` 参数替换），输入框、插话队列、已发送记录与 `resume` 回放始终只展示技能名称与原始输入；输入 `/model `、`/effort `、`/permissions `、`/theme `、`/fast ` 及任意实现 `SlashCommand::completions` 的宿主命令均支持参数 Inline 模糊补全；输入框内所有已识别的 `/command`、`/skill` 与 `$skill` 均以主题强调色实时高亮。
   - `/model`（`Alt+P`）打开组合选择器：上方可搜索模型列表（`↑`/`↓`），下方 Effort 进度条（`←`/`→` 或鼠标点选），回车应用选择。TUI 仅将用户更改的偏好字段写入 `~/.jimu/settings.json`。
-  - 会话：`/new`（别名 `/clear`，新建会话）、`/resume`、`/rewind`（别名 `/tree`）、`/export [path]`、`/exit`（别名 `/quit`）
+  - 会话：`/new`（别名 `/clear`，新建会话）、`/resume`、`/rewind [user|all]`（别名 `/tree [user|all]`）、`/export [path]`、`/exit`（别名 `/quit`）
   - 模型与权限：`/model [provider/id]`、`/effort`（别名 `/thinking`）、`/fast [on|off]`、`/compact`、`/context`、`/permissions`
   - 输入与历史：`/multiline`、`/edit`、`/history`
   - 扩展与界面：`/skills`、`/mcp`、`/reload`（热重载 Command Tools、Hooks、`status_line` 与自定义 JSON 主题）、`/copy`、`/theme`、`/help`（别名 `/hotkeys`）
@@ -166,8 +167,8 @@ cargo build --release -p jimu --no-default-features
 ```
 
 TUI 权限模式保留 3 档（`default` / `acceptEdits` / `bypassPermissions`，可用 `Shift+Tab` 或 `/permissions` 实时切换），默认开启 `!` 本地快捷 Shell 模式（绑定当前工作目录）与 `~/.jimu/history.jsonl` 跨会话输入历史持久化，同时支持 `/fast [on|off]`、`/effort`、`/model`、`/resume`、`/new`、`/rewind`（双击 `Esc`）、`/multiline`、`/edit`、`/history`、`/copy`、`/export`、`/theme`、`/reload` 等全部命令，并提供零阻塞的终端定制与钩子能力：
-- **外部 `status_line` Shell 命令 & JSON 主题**：在 `~/.jimu/settings.json` 的 `tui` 对象中配置 `show_header` 与 `status_line`（`{ "command", "refresh_ms", "timeout_ms" }`），子进程以独立进程组在后台异步执行（stdin 接收标准状态 JSON，stdout 解析完整 ANSI SGR 样式，超时/退出强制 `SIGKILL` 回收进程组，渲染热路径 O(1) 读缓存）；将 `<name>.json` 放入 `~/.jimu/themes/` 或 `<cwd>/.jimu/themes/`（项目级覆盖用户级）即可直接通过 `--theme` 与 `/theme` 选用。
-- **Command Tools & Claude Code 对标 Hooks**：在 `settings.json` 配置 `command_tools` 与 `hooks`（`PreToolUse` / `PostToolUse` / `Stop`），`PreToolUse` 返回的 `permissionDecision`（`allow` / `deny` / `ask`）自动与 TUI 权限弹窗协同；编辑后执行 `/reload` 即可热重载。首次启动时自动将内置用户使用手册同步到 `~/.jimu/docs/`，并在默认系统提示词中按需索引，用户可直接向 Jimu 询问配置、模型、Skills、Hooks 或工具用法。
+- **外部 `status_line` Shell 命令 & JSON 主题**：在 `~/.jimu/settings.json` 的 `tui` 对象中配置 `show_header`、`tree_show_all`（默认 `false` 仅展示用户消息，设为 `true` 展开全量 AI 回复与 Tool call，`/reload` 即时生效）与 `status_line`（`{ "command", "refresh_ms", "timeout_ms" }`），子进程以独立进程组在后台异步执行（stdin 接收标准状态 JSON，stdout 解析完整 ANSI SGR 样式，超时/退出强制 `SIGKILL` 回收进程组，渲染热路径 O(1) 读缓存）；将 `<name>.json` 放入 `~/.jimu/themes/` 或 `<cwd>/.jimu/themes/`（项目级覆盖用户级）即可直接通过 `--theme` 与 `/theme` 选用。
+- **Command Tools & Claude Code 对标 Hooks**：在 `settings.json` 配置 `command_tools` 与 `hooks`（支持 12 个单会话事件：`SessionStart` / `SessionEnd` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `PostToolUseFailure` / `PermissionRequest` / `PreCompact` / `PostCompact` / `Stop` / `StopFailure` / `Notification`，以及 `async: true` 后台执行）；`PreToolUse` / `PermissionRequest` 自动与 TUI 权限弹窗协同，编辑后执行 `/reload` 即可热重载。首次启动时自动将内置用户使用手册同步到 `~/.jimu/docs/`，并在默认系统提示词中按需索引，用户可直接向 Jimu 询问配置、模型、Skills、Hooks 或工具用法。
 
 ## 订阅模型与服务端工具
 

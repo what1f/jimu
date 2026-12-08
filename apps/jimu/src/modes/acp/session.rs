@@ -369,6 +369,7 @@ pub(crate) fn initial_options(
 pub(crate) struct Record {
     pub(crate) metadata: Mutex<Metadata>,
     pub(crate) store: Arc<dyn SessionStore>,
+    pub(crate) path: Option<PathBuf>,
 }
 
 pub(crate) struct Sessions {
@@ -469,6 +470,7 @@ impl Sessions {
                     Arc::new(Record {
                         metadata: Mutex::new(meta),
                         store,
+                        path: Some(rec.path),
                     }),
                 );
             }
@@ -542,9 +544,11 @@ impl Sessions {
         inherited_header: Option<&SessionHeader>,
         entries: &[SessionEntry],
     ) -> Result<Arc<Record>> {
-        let store: Arc<dyn SessionStore> = self.durable(&meta.session_id).map_or_else(
+        let durable = self.durable(&meta.session_id);
+        let path = durable.as_ref().map(|(p, _)| p.clone());
+        let store: Arc<dyn SessionStore> = durable.map_or_else(
             || Arc::new(MemorySessionStore::new()) as Arc<_>,
-            |(path, _)| Arc::new(JsonlSessionStore::new(path)) as Arc<_>,
+            |(p, _)| Arc::new(JsonlSessionStore::new(p)) as Arc<_>,
         );
         let (header_model, header_thinking, header_fast) =
             if let Some(parent_hdr) = inherited_header {
@@ -583,6 +587,7 @@ impl Sessions {
         Ok(Arc::new(Record {
             metadata: Mutex::new(meta),
             store,
+            path,
         }))
     }
 
@@ -753,6 +758,7 @@ impl Session {
         mcp_config: Vec<acp::McpServer>,
         lease: Arc<Lease>,
         explicit: ExplicitOptions,
+        start_source: &str,
         cancel: &CancelToken,
     ) -> Result<Self> {
         let server = &workspace;
@@ -781,24 +787,23 @@ impl Session {
             ))
         });
         let hook_runtime = (!cfg.hooks.is_empty()).then(|| {
-            Arc::new(HookRuntime::new(
+            let runtime = Arc::new(HookRuntime::new(
                 cfg.hooks.clone(),
                 meta.cwd.clone(),
                 cfg.env.clone(),
                 server.transport.clone(),
-            ))
+            ));
+            runtime.set_transcript_path(record.path.clone());
+            runtime.set_permission_mode(meta.mode.id());
+            runtime
         });
-        let hook_overrides = hook_runtime
-            .as_ref()
-            .map(|hooks| hooks.permission_overrides())
-            .unwrap_or_default();
         let bridge = Arc::new(Bridge::new(
             meta,
             cfg.env.clone(),
             capabilities,
             connection.peer.clone(),
             web_fetch.clone(),
-            hook_overrides,
+            hook_runtime.clone(),
         ));
         let turn = Arc::new(TurnSlot::default());
         let compaction = Arc::new(Compaction::new(bridge.clone(), turn.clone()));
@@ -932,6 +937,16 @@ impl Session {
         }
         {
             let active_model = session.kit.model();
+            if let Some(hooks) = &session.hook_runtime {
+                hooks
+                    .run_session_start(
+                        start_source,
+                        (!active_model.id.is_empty()).then_some(active_model.id.as_str()),
+                        Some(&session.kit),
+                        combined_cancel.clone(),
+                    )
+                    .await;
+            }
             let mut slot = session
                 .record
                 .metadata
@@ -983,6 +998,10 @@ impl Session {
         self.kit.abort_now();
         self.turn.wait().await;
         self.kit.abort().await;
+        if let Some(hooks) = &self.hook_runtime {
+            hooks.run_session_end("exit", CancelToken::new()).await;
+            hooks.shutdown().await;
+        }
         self.built_tools.shutdown().await;
         self.mcp_hub.shutdown().await;
     }
@@ -1021,6 +1040,9 @@ impl Session {
                     .map_err(|_| failed("Could not change the speed."))?;
             }
             *self.bridge.mode.lock().unwrap() = meta.mode;
+            if let Some(hooks) = &self.hook_runtime {
+                hooks.set_permission_mode(meta.mode.id());
+            }
             Ok(())
         };
         set(next)?;

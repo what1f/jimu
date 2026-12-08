@@ -301,22 +301,47 @@ pub(crate) fn restore_history(messages: Vec<AgentMessage>) -> Vec<HistoryMessage
     out
 }
 
-/// Stateful per-stream translator that tracks steered IDs and assistant streaming deltas.
+use std::time::Instant;
+
+/// Stateful per-stream translator that tracks steered IDs, assistant streaming deltas, and
+/// per-request latency metrics (TTFT / API duration / generation duration).
 #[derive(Default)]
 pub(crate) struct KitEventTranslator {
     steered_id: Option<String>,
     seen_delta: bool,
+    request_started_at: Option<Instant>,
+    first_token_at: Option<Instant>,
 }
 
 impl KitEventTranslator {
+    fn mark_first_token(&mut self, out: &mut Vec<TuiEvent>) {
+        if self.first_token_at.is_some() {
+            return;
+        }
+        let now = Instant::now();
+        self.first_token_at = Some(now);
+        if let Some(started) = self.request_started_at {
+            let ttft_ms = now.duration_since(started).as_millis() as u64;
+            out.push(TuiEvent::RequestFirstToken { ttft_ms });
+        }
+    }
+
     pub(crate) fn translate(&mut self, event: KitEvent, out: &mut Vec<TuiEvent>) {
         match event {
             KitEvent::Agent(AgentEvent::AgentStart) => {
                 self.seen_delta = false;
+                self.request_started_at = None;
+                self.first_token_at = None;
                 out.push(TuiEvent::TurnStarted);
+            }
+            KitEvent::Agent(AgentEvent::TurnStart) => {
+                self.request_started_at = Some(Instant::now());
+                self.first_token_at = None;
             }
             KitEvent::Agent(AgentEvent::AgentEnd { .. }) => {
                 self.seen_delta = false;
+                self.request_started_at = None;
+                self.first_token_at = None;
                 out.push(TuiEvent::TurnEnded);
             }
             KitEvent::Agent(AgentEvent::Steered { id, .. }) => {
@@ -327,6 +352,10 @@ impl KitEventTranslator {
                     && let AgentMessage::Llm(Message::Assistant(_)) = message
                 {
                     self.seen_delta = false;
+                    if self.request_started_at.is_none() {
+                        self.request_started_at = Some(Instant::now());
+                        self.first_token_at = None;
+                    }
                 }
             }
             KitEvent::Agent(AgentEvent::MessageUpdate {
@@ -337,6 +366,9 @@ impl KitEventTranslator {
                     content_index,
                     delta,
                 } => {
+                    if !delta.is_empty() {
+                        self.mark_first_token(out);
+                    }
                     self.seen_delta = true;
                     out.push(TuiEvent::TextDelta {
                         block_index: content_index,
@@ -347,11 +379,18 @@ impl KitEventTranslator {
                     content_index,
                     delta,
                 } => {
+                    if !delta.is_empty() {
+                        self.mark_first_token(out);
+                    }
                     self.seen_delta = true;
                     out.push(TuiEvent::ThinkingDelta {
                         block_index: content_index,
                         delta,
                     });
+                }
+                AssistantMessageEvent::ToolCallStart { .. }
+                | AssistantMessageEvent::ToolCallDelta { .. } => {
+                    self.mark_first_token(out);
                 }
                 _ => {}
             },
@@ -398,6 +437,27 @@ impl KitEventTranslator {
                                     _ => {}
                                 }
                             }
+                        }
+                        let started = self.request_started_at.take();
+                        let first_token = self.first_token_at.take();
+                        if let Some(started) = started
+                            && a.stop_reason != jimu_ai::StopReason::Aborted
+                        {
+                            let now = Instant::now();
+                            let api_duration_ms = now.duration_since(started).as_millis() as u64;
+                            let ttft_ms = first_token
+                                .map(|ft| ft.duration_since(started).as_millis() as u64)
+                                .or_else(|| (a.usage.output > 0).then_some(api_duration_ms));
+                            let generation_duration_ms = first_token
+                                .map(|ft| now.duration_since(ft).as_millis() as u64)
+                                .filter(|&ms| ms > 0)
+                                .unwrap_or(api_duration_ms);
+                            out.push(TuiEvent::RequestCompleted {
+                                ttft_ms,
+                                api_duration_ms,
+                                generation_duration_ms,
+                                output_tokens: a.usage.output,
+                            });
                         }
                         self.seen_delta = false;
                         out.push(TuiEvent::AssistantMessageEnd {

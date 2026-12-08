@@ -188,6 +188,7 @@ pub struct KitSessionConfig {
     pub steering_mode: QueueMode,
     pub follow_up_mode: QueueMode,
     pub middlewares: Vec<Arc<dyn AgentMiddleware>>,
+    pub lifecycle_hooks: Vec<Arc<dyn SessionLifecycleHook>>,
     pub api_key: Option<String>,
     pub get_api_key: Option<ApiKeyResolver>,
     pub temperature: Option<f64>,
@@ -231,6 +232,7 @@ impl KitSessionConfig {
             steering_mode: QueueMode::OneAtATime,
             follow_up_mode: QueueMode::OneAtATime,
             middlewares: Vec::new(),
+            lifecycle_hooks: Vec::new(),
             api_key: None,
             get_api_key: None,
             temperature: None,
@@ -312,6 +314,99 @@ impl KitSessionConfig {
     pub fn with_rollback_first_turn_on_failure(mut self, rollback: bool) -> Self {
         self.rollback_first_turn_on_failure = rollback;
         self
+    }
+
+    pub fn with_lifecycle_hook(mut self, hook: Arc<dyn SessionLifecycleHook>) -> Self {
+        self.lifecycle_hooks.push(hook);
+        self
+    }
+}
+
+/// Origin of a context compaction run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CompactionTrigger {
+    Manual,
+    Auto,
+}
+
+impl CompactionTrigger {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Manual => "manual",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Context passed to [`SessionLifecycleHook::before_prompt`].
+pub struct BeforePromptCtx<'a> {
+    pub session_id: &'a str,
+    pub prompt: &'a str,
+}
+
+/// Optional decision emitted by [`SessionLifecycleHook::before_prompt`].
+#[derive(Debug, Clone, Default)]
+pub struct BeforePromptResult {
+    pub block: bool,
+    pub reason: Option<String>,
+    pub additional_context: Option<String>,
+}
+
+/// Context passed to [`SessionLifecycleHook::before_compaction`].
+pub struct BeforeCompactionCtx<'a> {
+    pub session_id: &'a str,
+    pub trigger: CompactionTrigger,
+    pub tokens_before: u64,
+    pub custom_instructions: Option<&'a str>,
+}
+
+/// Optional decision emitted by [`SessionLifecycleHook::before_compaction`].
+#[derive(Debug, Clone, Default)]
+pub struct BeforeCompactionResult {
+    pub block: bool,
+    pub reason: Option<String>,
+    pub custom_instructions: Option<String>,
+}
+
+/// Context passed to [`SessionLifecycleHook::after_compaction`].
+pub struct AfterCompactionCtx<'a> {
+    pub session_id: &'a str,
+    pub trigger: CompactionTrigger,
+    pub tokens_before: u64,
+    pub summary: &'a str,
+    pub first_kept_entry_id: &'a str,
+}
+
+/// Optional output emitted by [`SessionLifecycleHook::after_compaction`].
+#[derive(Debug, Clone, Default)]
+pub struct AfterCompactionResult {
+    pub additional_context: Option<String>,
+}
+
+/// Library-neutral session lifecycle hook invoked around prompt submission and compaction.
+pub trait SessionLifecycleHook: Send + Sync {
+    fn before_prompt<'a>(
+        &'a self,
+        _ctx: BeforePromptCtx<'a>,
+        _cancel: CancelToken,
+    ) -> BoxFuture<'a, Option<BeforePromptResult>> {
+        Box::pin(async { None })
+    }
+
+    fn before_compaction<'a>(
+        &'a self,
+        _ctx: BeforeCompactionCtx<'a>,
+        _cancel: CancelToken,
+    ) -> BoxFuture<'a, Option<BeforeCompactionResult>> {
+        Box::pin(async { None })
+    }
+
+    fn after_compaction<'a>(
+        &'a self,
+        _ctx: AfterCompactionCtx<'a>,
+        _cancel: CancelToken,
+    ) -> BoxFuture<'a, Option<AfterCompactionResult>> {
+        Box::pin(async { None })
     }
 }
 
@@ -505,6 +600,7 @@ pub struct KitSession {
     get_api_key: Option<ApiKeyResolver>,
     cache_retention: CacheRetention,
     headers: Vec<(String, Option<String>)>,
+    lifecycle_hooks: Vec<Arc<dyn SessionLifecycleHook>>,
 }
 
 #[derive(Clone)]
@@ -523,6 +619,7 @@ struct KitRuntime {
     get_api_key: Option<ApiKeyResolver>,
     cache_retention: CacheRetention,
     headers: Vec<(String, Option<String>)>,
+    lifecycle_hooks: Vec<Arc<dyn SessionLifecycleHook>>,
 }
 
 struct CompactingFlagGuard(Arc<AtomicBool>);
@@ -855,6 +952,7 @@ impl KitSession {
             get_api_key: config.get_api_key,
             cache_retention: config.cache_retention,
             headers: config.headers,
+            lifecycle_hooks: config.lifecycle_hooks,
         })
     }
 
@@ -1661,6 +1759,7 @@ impl KitSession {
                         let cancel = activity.cancel_token();
                         runtime
                             .run_compaction_internal(CompactionRunRequest {
+                                trigger: CompactionTrigger::Manual,
                                 auto_only: false,
                                 extra_tokens: 0,
                                 flush_restored_context: false,
@@ -1983,6 +2082,7 @@ impl KitSession {
             get_api_key: self.get_api_key.clone(),
             cache_retention: self.cache_retention,
             headers: self.headers.clone(),
+            lifecycle_hooks: self.lifecycle_hooks.clone(),
         }
     }
 
@@ -2268,6 +2368,7 @@ impl KitRuntime {
 
                 let recovered = match self
                     .run_compaction_internal(CompactionRunRequest {
+                        trigger: CompactionTrigger::Auto,
                         auto_only: false,
                         extra_tokens: 0,
                         flush_restored_context: true,
@@ -2334,6 +2435,7 @@ impl KitRuntime {
                     if !self.auto_compact_guard.circuit_open() {
                         match self
                             .run_compaction_internal(CompactionRunRequest {
+                                trigger: CompactionTrigger::Auto,
                                 auto_only: true,
                                 extra_tokens: 0,
                                 flush_restored_context: true,
@@ -2534,6 +2636,43 @@ impl KitRuntime {
             self.reload_skills();
         }
         let incoming_texts = extract_user_texts(&batch, origin);
+        let cancel = activity.cancel_token();
+        let mut prompt_hook_contexts: Vec<String> = Vec::new();
+        if origin == KitTurnOrigin::Foreground
+            && !incoming_texts.is_empty()
+            && !self.lifecycle_hooks.is_empty()
+        {
+            let prompt_text = incoming_texts.join("\n\n");
+            let session_id = self.session_id();
+            for hook in &self.lifecycle_hooks {
+                if let Some(res) = hook
+                    .before_prompt(
+                        BeforePromptCtx {
+                            session_id: &session_id,
+                            prompt: &prompt_text,
+                        },
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    if res.block {
+                        return Err(KitError::PromptBlocked(
+                            res.reason
+                                .unwrap_or_else(|| "Prompt blocked by hook".to_owned()),
+                        ));
+                    }
+                    if let Some(ctx) = res.additional_context
+                        && !ctx.trim().is_empty()
+                    {
+                        prompt_hook_contexts.push(ctx);
+                    }
+                }
+            }
+            if activity.aborted() || cancel.is_cancelled() {
+                return Ok(None);
+            }
+        }
+
         let text_refs: Vec<&str> = incoming_texts.iter().map(String::as_str).collect();
         let skill_expansion = if text_refs.is_empty() {
             None
@@ -2553,10 +2692,10 @@ impl KitRuntime {
         };
         let extra_tokens = batch_tokens.saturating_add(skill_context_tokens);
 
-        let cancel = activity.cancel_token();
         if !activity.aborted() && !self.auto_compact_guard.circuit_open() {
             match self
                 .run_compaction_internal(CompactionRunRequest {
+                    trigger: CompactionTrigger::Auto,
                     auto_only: true,
                     extra_tokens,
                     flush_restored_context: false,
@@ -2592,6 +2731,18 @@ impl KitRuntime {
         }
         let flushed_count = prompt_messages.len();
         prompt_messages.extend(batch);
+        if !prompt_hook_contexts.is_empty() {
+            prompt_messages.push(
+                Message::User(UserMessage::meta_text(
+                    format!(
+                        "<system-reminder>\n{}\n</system-reminder>",
+                        prompt_hook_contexts.join("\n\n")
+                    ),
+                    now_ms(),
+                ))
+                .into(),
+            );
+        }
         Ok(Some((prompt_messages, flushed_count)))
     }
 
@@ -2680,10 +2831,11 @@ impl KitRuntime {
         req: CompactionRunRequest<'_>,
     ) -> Result<Option<CompactionResult>, KitError> {
         let CompactionRunRequest {
+            trigger,
             auto_only,
             extra_tokens,
             flush_restored_context,
-            custom_instructions,
+            mut custom_instructions,
             stream_tx,
             on_event,
             error_on_cancel,
@@ -2726,15 +2878,68 @@ impl KitRuntime {
             let Some(prep) = session.prepare_compaction(&model, options) else {
                 return Ok(None);
             };
-            session.notify_compaction_start(prep.input.tokens_before);
             prep
         };
+
+        let tokens_before = prepared.input.tokens_before;
+        if !self.lifecycle_hooks.is_empty() {
+            let session_id = self.session_id();
+            let mut hook_instructions: Vec<String> = Vec::new();
+            for hook in &self.lifecycle_hooks {
+                if let Some(res) = hook
+                    .before_compaction(
+                        BeforeCompactionCtx {
+                            session_id: &session_id,
+                            trigger,
+                            tokens_before,
+                            custom_instructions: custom_instructions.as_deref(),
+                        },
+                        cancel.clone(),
+                    )
+                    .await
+                {
+                    if res.block {
+                        if trigger == CompactionTrigger::Manual {
+                            return Err(KitError::CompactionBlocked(
+                                res.reason
+                                    .unwrap_or_else(|| "Compaction blocked by hook".to_owned()),
+                            ));
+                        }
+                        return Ok(None);
+                    }
+                    if let Some(extra) = res.custom_instructions
+                        && !extra.trim().is_empty()
+                    {
+                        hook_instructions.push(extra);
+                    }
+                }
+            }
+            if cancel.is_cancelled() {
+                return if error_on_cancel {
+                    Err(KitError::Aborted)
+                } else {
+                    Ok(None)
+                };
+            }
+            if !hook_instructions.is_empty() {
+                let extra_joined = hook_instructions.join("\n\n");
+                custom_instructions = Some(match custom_instructions {
+                    Some(existing) if !existing.trim().is_empty() => {
+                        format!("{existing}\n\n{extra_joined}")
+                    }
+                    _ => extra_joined,
+                });
+            }
+        }
+
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .notify_compaction_start(tokens_before);
 
         if let Some(extra) = custom_instructions {
             prepared.input.config.custom_instructions = Some(extra);
         }
-
-        let tokens_before = prepared.input.tokens_before;
         let expected_leaf = prepared.expected_leaf_id.clone();
         let _compacting_guard = CompactingFlagGuard::enter(&self.compacting);
         let start_event = SessionEvent::CompactionStart { tokens_before };
@@ -2839,11 +3044,43 @@ impl KitRuntime {
             cb(end_event);
         }
 
+        if !self.lifecycle_hooks.is_empty() {
+            let session_id = self.session_id();
+            let mut post_contexts: Vec<String> = Vec::new();
+            for hook in &self.lifecycle_hooks {
+                if let Some(res) = hook
+                    .after_compaction(
+                        AfterCompactionCtx {
+                            session_id: &session_id,
+                            trigger,
+                            tokens_before: result.tokens_before,
+                            summary: &result.summary,
+                            first_kept_entry_id: &result.first_kept_entry_id,
+                        },
+                        cancel.clone(),
+                    )
+                    .await
+                    && let Some(ctx) = res.additional_context
+                    && !ctx.trim().is_empty()
+                {
+                    post_contexts.push(ctx);
+                }
+            }
+            if !post_contexts.is_empty() {
+                let _ = self
+                    .session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .set_context("post_compact_hook", post_contexts.join("\n\n"));
+            }
+        }
+
         Ok(Some(result))
     }
 }
 
 struct CompactionRunRequest<'a> {
+    trigger: CompactionTrigger,
     auto_only: bool,
     extra_tokens: u64,
     flush_restored_context: bool,

@@ -912,6 +912,7 @@ impl ChromeSnapshot {
         ChromeState {
             running: app.running,
             usage: &app.usage,
+            performance: &app.performance.stats,
             context: app.context.as_ref(),
             model_name: self.model.as_deref(),
             queued_count: app.queue.len(),

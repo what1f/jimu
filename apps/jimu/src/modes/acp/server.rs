@@ -628,6 +628,7 @@ impl Connection {
             req.mcp,
             lease,
             explicit,
+            "startup",
             cancel,
         )
         .await;
@@ -724,6 +725,7 @@ impl Connection {
             req.mcp,
             lease,
             explicit,
+            "resume",
             cancel,
         )
         .await?;

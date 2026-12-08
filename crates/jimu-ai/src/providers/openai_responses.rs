@@ -545,14 +545,23 @@ async fn consume_responses_sse_stream(
                     });
                 }
             }
-            "response.reasoning_summary_part.done" => {
+            // a summary of two parts is two paragraphs: the separator goes
+            // before the second, never after the last, which would leave the
+            // block ending in blank lines — and a block of nothing but them
+            "response.reasoning_summary_part.added" => {
                 let output_index = parsed
                     .get("output_index")
                     .and_then(Value::as_u64)
                     .unwrap_or(0) as usize;
-                if let Some(OutputSlot::Thinking { content_index }) = slots.get(&output_index)
+                let summary_index = parsed
+                    .get("summary_index")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(0);
+                if summary_index > 0
+                    && let Some(OutputSlot::Thinking { content_index }) = slots.get(&output_index)
                     && let Some(AssistantBlock::Thinking(block)) =
                         output.content.get_mut(*content_index)
+                    && !block.thinking.is_empty()
                 {
                     block.thinking.push_str("\n\n");
                     sink.send(AssistantMessageEvent::ThinkingDelta {
@@ -908,10 +917,19 @@ fn finish_output_item(
                             .join("\n\n")
                     })
                     .unwrap_or_default();
-                if !summary.is_empty() {
+                // A reasoning item may carry no summary at all (`summary: []`,
+                // the shape a vendor sends when no `reasoning.summary` was
+                // asked for) or nothing but whitespace. The block stays — it
+                // holds the item the next turn sends back, as pi's does — but
+                // it says nothing, and a renderer skips it as it skips any
+                // other empty thinking.
+                if !summary.trim().is_empty() {
                     block.thinking = summary;
-                } else if !content_text.is_empty() {
+                } else if !content_text.trim().is_empty() {
                     block.thinking = content_text;
+                }
+                if block.thinking.trim().is_empty() {
+                    block.thinking.clear();
                 }
                 block.thinking_signature = Some(item.to_string());
                 if let Some(item_id) = item.get("id").and_then(Value::as_str) {

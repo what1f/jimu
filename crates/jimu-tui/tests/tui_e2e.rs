@@ -1127,7 +1127,7 @@ fn branched_session_tree_stays_compact_and_focuses_active_leaf_e2e() {
     use jimu_tui::{
         app::{ScreenMode, TuiApp, TuiAppConfig},
         engine::theme::ThemeKind,
-        harness::{RewindCap, TuiHarness},
+        harness::{RewindCap, RewindFilter, TuiHarness},
         jimu::JimuHarness,
     };
     use std::sync::Arc;
@@ -1209,10 +1209,10 @@ fn branched_session_tree_stays_compact_and_focuses_active_leaf_e2e() {
     ui.enter("branch-new-turn2");
     assert!(ui.screen().contains("branch-new-2"), "{}", ui.screen());
 
-    // Verify compact tree structure: shared trunk stays at column 0 (no staircase drift),
-    // active branch sorts first with `├─ ` and `│  ` aligned, sibling branch uses `└─ ` and `   `.
-    let points = harness.list_rewind_points();
-    let projected: Vec<(&str, &str, bool, bool)> = points
+    // Default rewind list shows user messages only with compact tree layout:
+    // shared trunk stays at column 0, active branch sorts first, and active user leaf gets `●`.
+    let user_points = harness.list_rewind_points();
+    let user_projected: Vec<(&str, &str, bool, bool)> = user_points
         .iter()
         .map(|p| {
             (
@@ -1224,7 +1224,44 @@ fn branched_session_tree_stays_compact_and_focuses_active_leaf_e2e() {
         })
         .collect();
     assert_eq!(
-        projected,
+        user_projected,
+        vec![
+            ("", "turn-1", true, false),
+            ("", "turn-2", true, false),
+            ("├─ ", "branch-new-turn1", true, false),
+            ("│  ", "branch-new-turn2", true, true),
+            ("└─ ", "branch-old", false, false),
+        ]
+    );
+
+    // Default `/tree` hides AI replies and focuses the active user leaf (`branch-new-turn2`).
+    ui.enter("/tree");
+    let user_tree_screen = ui.screen();
+    assert!(
+        user_tree_screen.contains("Session tree")
+            && user_tree_screen.contains("├─ • [you] branch-new-turn1")
+            && user_tree_screen.contains("│  ● [you] branch-new-turn2")
+            && user_tree_screen.contains("└─   [you] branch-old")
+            && !user_tree_screen.contains("[ai]"),
+        "{user_tree_screen}"
+    );
+    ui.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // Full mode (`RewindFilter::All` / `/tree all`) expands AI replies (and tool calls).
+    let all_points = harness.list_rewind_points_filtered(RewindFilter::All);
+    let all_projected: Vec<(&str, &str, bool, bool)> = all_points
+        .iter()
+        .map(|p| {
+            (
+                p.tree_prefix.as_str(),
+                p.label.as_str(),
+                p.is_active_branch,
+                p.is_current_leaf,
+            )
+        })
+        .collect();
+    assert_eq!(
+        all_projected,
         vec![
             ("", "turn-1", true, false),
             ("", "reply-1", true, false),
@@ -1239,8 +1276,8 @@ fn branched_session_tree_stays_compact_and_focuses_active_leaf_e2e() {
         ]
     );
 
-    // Open `/tree` and verify visual layout + default selection lands on the current leaf.
-    ui.enter("/tree");
+    // Open `/tree all` and verify full visual layout + default selection lands on the AI leaf.
+    ui.enter("/tree all");
     let tree_screen = ui.screen();
     assert!(
         tree_screen.contains("Session tree")
@@ -3827,4 +3864,74 @@ fn history_replay_steered_order_interrupted_tool_and_search_cards_e2e() {
     assert!((snap_override.used_percent() - 42.5).abs() < 1e-6);
 
     let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+#[test]
+fn question_mark_help_trigger_respects_leading_space_and_dismiss_cache_e2e() {
+    let harness = Arc::new(ComposerHarness::new());
+    let app = TuiApp::new(
+        harness.clone(),
+        TuiAppConfig {
+            screen_mode: ScreenMode::Fullscreen,
+            theme_kind: ThemeKind::Dark,
+            ..Default::default()
+        },
+    );
+    let mut ui = TestUi::start(app);
+
+    // 1. Leading space + `?` must insert literal `" ?"` instead of opening Keyboard Shortcuts.
+    ui.key(KeyCode::Char(' '), KeyModifiers::NONE);
+    ui.key(KeyCode::Char('?'), KeyModifiers::SHIFT);
+    let after_space_q = ui.screen();
+    assert!(
+        !after_space_q.contains("Keyboard Shortcuts"),
+        "leading space + `?` must not open help:\n{after_space_q}"
+    );
+    ui.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(*harness.submitted.lock().unwrap(), vec![" ?"]);
+
+    // 2. `?` on strictly empty prompt opens Keyboard Shortcuts; dismissing it caches suppression
+    //    so pressing `?` next types literal `?` (and subsequent `?` continues typing normally).
+    ui.key(KeyCode::Char('?'), KeyModifiers::SHIFT);
+    assert!(
+        ui.screen().contains("Keyboard Shortcuts"),
+        "bare `?` on empty prompt should open help:\n{}",
+        ui.screen()
+    );
+    ui.key(KeyCode::Esc, KeyModifiers::NONE);
+    assert!(
+        !ui.screen().contains("Keyboard Shortcuts"),
+        "Esc should close help:\n{}",
+        ui.screen()
+    );
+    ui.key(KeyCode::Char('?'), KeyModifiers::SHIFT);
+    ui.key(KeyCode::Char('?'), KeyModifiers::SHIFT);
+    assert!(
+        !ui.screen().contains("Keyboard Shortcuts"),
+        "`?` immediately after closing help must type literally:\n{}",
+        ui.screen()
+    );
+    ui.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(*harness.submitted.lock().unwrap(), vec![" ?", "??"]);
+
+    // 3. After submitting, `?` on the next fresh empty prompt opens Keyboard Shortcuts again.
+    ui.key(KeyCode::Char('?'), KeyModifiers::SHIFT);
+    assert!(
+        ui.screen().contains("Keyboard Shortcuts"),
+        "`?` should trigger help again on a fresh empty prompt:\n{}",
+        ui.screen()
+    );
+    ui.key(KeyCode::Esc, KeyModifiers::NONE);
+
+    // 4. In `!` bash mode, `?` types literally without opening Keyboard Shortcuts.
+    ui.key(KeyCode::Char('!'), KeyModifiers::SHIFT);
+    ui.key(KeyCode::Char('?'), KeyModifiers::SHIFT);
+    assert!(
+        !ui.screen().contains("Keyboard Shortcuts"),
+        "`?` in bash mode must not open help:\n{}",
+        ui.screen()
+    );
+    ui.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(*harness.shell_commands.lock().unwrap(), vec!["?"]);
+    ui.stop();
 }

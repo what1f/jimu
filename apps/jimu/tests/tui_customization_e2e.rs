@@ -5,7 +5,8 @@ use jimu::{
     session::should_enable_deferred_gateway,
     tools::ToolSelection,
     tui::status_line::{
-        ModelTokenUsage, StatusLineRunner, StatusLineSnapshot, parse_ansi_lines, run_command_once,
+        ModelTokenUsage, StatusLinePerformance, StatusLineRunner, StatusLineSnapshot,
+        parse_ansi_lines, run_command_once,
     },
     tui::themes::discover_custom_themes,
 };
@@ -43,6 +44,16 @@ fn sample_snapshot(cwd: &Path) -> StatusLineSnapshot {
         }],
         total_cost_usd: 0.0125,
         total_duration_ms: 4_200,
+        total_api_duration_ms: 2_150,
+        performance: StatusLinePerformance {
+            ttft_ms: Some(420),
+            tps: Some(82.36),
+            api_duration_ms: Some(2_150),
+            output_tokens: 340,
+            avg_ttft_ms: Some(450),
+            avg_tps: Some(79.14),
+            requests: 2,
+        },
         effort: "high".into(),
         fast_mode: true,
         permission_mode: "acceptEdits".into(),
@@ -63,6 +74,14 @@ async fn status_line_stdin_json_ansi_parsing_and_timeout_pgid_cleanup() {
     assert_eq!(payload["context_window"]["total_input_tokens"], 12_000);
     assert_eq!(payload["total_usage"]["cache_read_input_tokens"], 8_000);
     assert_eq!(payload["usage_by_model"][0]["model_id"], "gpt-5.4");
+    assert_eq!(payload["cost"]["total_api_duration_ms"], 2_150);
+    assert_eq!(payload["performance"]["ttft_ms"], 420);
+    assert_eq!(payload["performance"]["tps"], 82.4);
+    assert_eq!(payload["performance"]["api_duration_ms"], 2_150);
+    assert_eq!(payload["performance"]["output_tokens"], 340);
+    assert_eq!(payload["performance"]["avg_ttft_ms"], 450);
+    assert_eq!(payload["performance"]["avg_tps"], 79.1);
+    assert_eq!(payload["performance"]["requests"], 2);
     assert_eq!(payload["fast_mode"], true);
 
     // 1. Direct ANSI + stdin JSON command execution (verifies TrueColor, 256-color, bold, OSC strip).

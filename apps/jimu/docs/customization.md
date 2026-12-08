@@ -22,12 +22,12 @@ On first use of project or local settings, the TUI asks whether to trust the dir
 | `env` | Variable names mapped to strings or `null` |
 | `tools` | Array of tool names and edits, described below |
 | `command_tools` | Declarative one-shot shell tools keyed by name (`null` removes an earlier entry) |
-| `hooks` | Claude Code-compatible lifecycle hooks (`PreToolUse`, `PostToolUse`, `Stop`; `null` clears earlier hooks) |
+| `hooks` | Claude Code-compatible lifecycle hooks across 12 single-session events (`SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `PreCompact`, `PostCompact`, `Stop`, `StopFailure`, `Notification`; `null` clears earlier hooks) |
 | `compaction` | `reserve_tokens` sets the output reserve |
 | `instructions` | `enabled`, `include_user`, `walk_boundary`, `max_bytes` (integer or `null` for unlimited), and `files` |
 | `skills` | `walk_boundary` and `dirs` |
 | `mcp_servers` | Servers keyed by name. A later entry replaces the server. Use `null` to remove it. |
-| `tui` | `theme`, `show_header`, and `status_line` (see below) |
+| `tui` | `theme`, `show_header`, `tree_show_all`, and `status_line` (see below) |
 
 Use nested JSON objects, for example `{"compaction":{"reserve_tokens":8192}}`. Both walk boundaries accept `project-root`, `filesystem-root`, or `cwd-only`. Relative entries in `command_tools.<name>.cwd`, `skills.dirs`, and `instructions.files` start in the directory of the declaring file. Inline JSON and CLI paths start in the CLI workspace (`--cwd`). Lists accumulate unique paths. Prefix a path with `-` to remove an earlier list entry.
 
@@ -128,6 +128,7 @@ Customize the TUI chrome in `~/.jimu/settings.json`:
 {
   "tui": {
     "show_header": false,
+    "tree_show_all": false,
     "status_line": {
       "command": "~/.jimu/status-line.sh",
       "refresh_ms": 5000,
@@ -138,6 +139,7 @@ Customize the TUI chrome in `~/.jimu/settings.json`:
 ```
 
 - `show_header`: Set `true` to show the built-in 1-row top header bar in fullscreen mode (default `false`).
+- `tree_show_all`: Set `true` to include assistant replies, tool calls, and compaction summaries in `/tree` / `/rewind` and double-`Esc` (default `false`, showing only user input messages). Can also be overridden per invocation with `/tree all` or `/tree user`, and hot-reloaded via `/reload`.
 - `status_line`: Runs `command` via `sh -c` in the background whenever session state changes (plus optional periodic `refresh_ms`), piping a JSON snapshot to `stdin` and rendering ANSI-colored `stdout` (16-color, 256-color, TrueColor, bold/dim/italic/underline) as the bottom status bar. Exiting with empty/whitespace-only `stdout` clears the cached custom bar and falls back to the built-in status bar.
 
 ### `status_line` Stdin JSON Schema
@@ -178,7 +180,20 @@ Customize the TUI chrome in `~/.jimu/settings.json`:
       "cache_creation_input_tokens": 1000
     }
   ],
-  "cost": { "total_cost_usd": 0.0, "total_duration_ms": 0 },
+  "cost": {
+    "total_cost_usd": 0.0,
+    "total_duration_ms": 0,
+    "total_api_duration_ms": 0
+  },
+  "performance": {
+    "ttft_ms": 620,
+    "tps": 78.4,
+    "api_duration_ms": 2150,
+    "output_tokens": 120,
+    "avg_ttft_ms": 680,
+    "avg_tps": 74.2,
+    "requests": 3
+  },
   "effort": "high",
   "fast_mode": false,
   "permission_mode": "default",
@@ -253,11 +268,34 @@ When you want a custom tool with its own name and JSON Schema without running a 
 
 ### Lifecycle Hooks (`hooks`, Claude Code Compatible)
 
-Configure deterministic shell or HTTP hooks under `hooks` in `settings.json` for `PreToolUse`, `PostToolUse`, and `Stop`:
+Configure deterministic shell (`command`) or webhook (`http`) hooks under `hooks` in `settings.json` across 12 single-session lifecycle events:
+
+| Event | When it fires | Matcher target | Control |
+| --- | --- | --- | --- |
+| `SessionStart` | Session startup, resume, clear, or after compaction | `startup` \| `resume` \| `clear` \| `compact` | Inject `additionalContext` (or plain stdout) and write env vars to `$JIMU_ENV_FILE` / `$CLAUDE_ENV_FILE` |
+| `SessionEnd` | Session exit, switch, or clear | `exit` \| `resume` \| `clear` \| `other` | Non-blocking cleanup / audit |
+| `UserPromptSubmit` | Foreground user prompt before model execution | *(all)* | Exit `2` or `decision: "block"` rejects the prompt; `additionalContext` (or plain stdout) appends hidden context |
+| `PreToolUse` | Before every tool execution | Tool name | Block (exit `2` / `deny`), `allow`/`ask` approval override, `updatedInput`, `additionalContext`, `continue: false` |
+| `PermissionRequest` | Right before surfacing an approval dialog | Tool name | `hookSpecificOutput.decision` (`behavior: "allow"` / `"deny"`, `updatedInput`, `message`, `interrupt`) |
+| `PostToolUse` | After a tool call succeeds | Tool name | Append feedback (`additionalContext`, `systemMessage`, exit `2`), `continue: false` |
+| `PostToolUseFailure` | After a tool call fails | Tool name | Append failure guidance (`additionalContext`, `systemMessage`, exit `2`), `continue: false` |
+| `PreCompact` | Before manual or automatic context compaction | `manual` \| `auto` | Exit `2` or `decision: "block"` skips/blocks compaction; `additionalContext` (or plain stdout) adds summarization guidance |
+| `PostCompact` | After context compaction completes | `manual` \| `auto` | Inject post-compaction `additionalContext` into session context |
+| `Stop` | Assistant finishes a normal turn | `stop` \| `length` | Exit `2` or `decision: "block"` forces continuation (`stop_hook_active: true`, capped at 3 consecutive blocks) |
+| `StopFailure` | Turn aborts due to an API/provider error | Error class (`rate_limit`, `authentication_failed`, `billing_error`, `invalid_request`, `server_error`, `max_output_tokens`, `unknown`) | Non-blocking error telemetry / alerting |
+| `Notification` | User attention needed (`permission_prompt`, `idle_prompt`, `error`) | Notification type | Non-blocking desktop alerts / webhooks |
 
 ```json
 {
   "hooks": {
+    "SessionStart": [
+      {
+        "matcher": "startup",
+        "hooks": [
+          { "type": "command", "command": "~/.jimu/hooks/session-init.sh", "timeout": 10 }
+        ]
+      }
+    ],
     "PreToolUse": [
       {
         "matcher": "^exec_command$",
@@ -274,10 +312,11 @@ Configure deterministic shell or HTTP hooks under `hooks` in `settings.json` for
         ]
       }
     ],
-    "Stop": [
+    "Notification": [
       {
+        "matcher": "permission_prompt|idle_prompt",
         "hooks": [
-          { "type": "http", "url": "http://127.0.0.1:8787/notify", "timeout": 5 }
+          { "type": "http", "url": "http://127.0.0.1:8787/notify", "timeout": 5, "async": true }
         ]
       }
     ]
@@ -285,11 +324,13 @@ Configure deterministic shell or HTTP hooks under `hooks` in `settings.json` for
 }
 ```
 
-- **`matcher`**: Optional regex matched against the tool name (`""` or `"*"` matches all).
-- **Command contract**: Receives event JSON on `stdin` (`session_id`, `cwd`, `hook_event_name`, `tool_name`, `tool_use_id`, `tool_input`, `tool_response`, `stop_hook_active`, etc.).
-  - Exit `0`: allow; optional JSON on `stdout` supports `continue`, `decision`, `reason`, `systemMessage`, `additionalContext`, and `hookSpecificOutput` (`permissionDecision`: `"allow"` | `"deny"` | `"ask"`, `permissionDecisionReason`, `updatedInput`, `additionalContext`).
-  - Exit `2`: block the action and feed `stderr` back to the model (`PreToolUse` denies the tool; `Stop` queues `stderr` to continue working, with `stop_hook_active: true` on subsequent checks).
-  - Any other non-zero exit code is treated as a non-blocking warning.
+- **`matcher`**: Optional regex matched against the event's target field (`""` or `"*"` matches all).
+- **Async execution**: Set `"async": true` on any `command` or `http` handler to run it in the background without blocking the active turn or prompt.
+- **Common JSON payload**: Every hook receives `session_id`, `transcript_path`, `cwd`, `permission_mode`, and `hook_event_name`, plus event-specific fields (`prompt`, `source`, `reason`, `tool_name`, `tool_use_id`, `tool_input`, `tool_response`, `error`, `trigger`, `tokens_before`, `compact_summary`, `stop_hook_active`, `notification_type`, etc.). Command hooks also receive `JIMU_HOOK_EVENT`, `JIMU_CWD`, `JIMU_PROJECT_DIR`, `CLAUDE_PROJECT_DIR`, and `JIMU_SESSION_ID` in the environment.
+- **Exit code & JSON contract**:
+  - Exit `0`: allow; optional JSON on `stdout` supports `continue`, `stopReason`, `decision`, `reason`, `systemMessage`, `additionalContext`, and `hookSpecificOutput` (`permissionDecision`, `permissionDecisionReason`, `updatedInput`, `additionalContext`, `decision`). For `SessionStart`, `UserPromptSubmit`, and `PreCompact`, plain non-JSON `stdout` is also treated as context / extra instructions.
+  - Exit `2`: block the action and feed `stderr` back to the model or caller.
+  - Any other non-zero exit code is recorded as a non-blocking warning.
 - **Hot reload**: Run `/reload` in the TUI (or `{"type":"reload"}` in RPC) to reload `command_tools`, `hooks`, `status_line`, and custom JSON themes without restarting.
 
 ## 8. Editor Integration (`jimu acp`)

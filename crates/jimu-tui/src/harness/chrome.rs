@@ -1,8 +1,8 @@
 //! Host-customizable chrome slots, slash commands, autocomplete providers, and localized copy.
 
 use super::{
-    BoxFuture, ContextMeterSnapshot, InteractionRequest, NoticeLevel, PlanDecision, QuestionAnswer,
-    QuestionPrompt, TuiHarness, UsageStats,
+    BoxFuture, ContextMeterSnapshot, InteractionRequest, NoticeLevel, PerformanceStats,
+    PlanDecision, QuestionAnswer, QuestionPrompt, RewindFilter, TuiHarness, UsageStats,
 };
 use crate::engine::{
     render::line_utils::truncate_line,
@@ -71,6 +71,7 @@ pub enum ControlCommand {
         overrides: ThemeOverrides,
     },
     ReplaceCustomThemes(BTreeMap<String, ThemeOverrides>),
+    SetRewindFilter(RewindFilter),
     ClearTranscript,
     Quit,
     /// Graceful exit triggered by `SIGHUP` or `SIGTERM` (terminal closing/restarting).
@@ -187,6 +188,12 @@ impl TuiController {
             .unbounded_send(ControlCommand::ReplaceCustomThemes(themes));
     }
 
+    pub fn set_rewind_filter(&self, filter: RewindFilter) {
+        let _ = self
+            .tx
+            .unbounded_send(ControlCommand::SetRewindFilter(filter));
+    }
+
     pub fn clear_transcript(&self) {
         let _ = self.tx.unbounded_send(ControlCommand::ClearTranscript);
     }
@@ -225,6 +232,7 @@ impl TuiController {
 pub struct ChromeState<'a> {
     pub running: bool,
     pub usage: &'a UsageStats,
+    pub performance: &'a PerformanceStats,
     pub context: Option<&'a ContextMeterSnapshot>,
     pub model_name: Option<&'a str>,
     pub queued_count: usize,

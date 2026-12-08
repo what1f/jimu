@@ -21,8 +21,9 @@ use crate::{
     },
     harness::{
         AutocompleteProvider, BoxFuture, ChromeConfig, CombinedAutocompleteProvider,
-        ContextMeterSnapshot, QueuedItem, SlashCommand, ToolRendererRegistry, TuiController,
-        TuiEvent, TuiHarness, UiText, UsageStats, UserInput, chrome::ControlCommand,
+        ContextMeterSnapshot, PerformanceStats, QueuedItem, RewindFilter, SlashCommand,
+        ToolRendererRegistry, TuiController, TuiEvent, TuiHarness, UiText, UsageStats, UserInput,
+        chrome::ControlCommand,
     },
     ui::views::prompt_widget::PromptWidget,
 };
@@ -102,6 +103,9 @@ pub struct TuiAppConfig {
     pub initial_custom_theme: Option<String>,
     /// Optional dynamic provider for OSC 7577 Program Resume reports (`argv` + optional `cwd`).
     pub resume_command: Option<ResumeCommandProvider>,
+    /// Controls which conversation entries appear in `/rewind` (`/tree`) and double-`Esc`.
+    /// Defaults to [`RewindFilter::UserOnly`].
+    pub rewind_filter: RewindFilter,
     /// Optional pre-captured `OSC7577_TOKEN` value. Hosts that strip `OSC7577_TOKEN` from the
     /// process environment at startup (recommended by the OSC 7577 spec) pass the captured token
     /// here. When `None`, native `TuiApp::run()` falls back to reading `OSC7577_TOKEN` from env.
@@ -132,6 +136,7 @@ impl Default for TuiAppConfig {
             custom_themes: BTreeMap::new(),
             initial_custom_theme: None,
             resume_command: None,
+            rewind_filter: RewindFilter::default(),
             osc7577_token: None,
         }
     }
@@ -200,6 +205,7 @@ pub struct TuiApp {
     terminated: bool,
     resume_refresh_needed: bool,
     usage: UsageStats,
+    performance: PerformanceTracker,
     context: Option<ContextMeterSnapshot>,
     queue: Vec<QueuedItem>,
     /// Deduplicated prompt history ordered newest-first (index 0 is most recent).
@@ -214,6 +220,9 @@ pub struct TuiApp {
     prompt_stash: Option<crate::ui::views::prompt_widget::StashedPrompt>,
     /// Armed for one keypress right after `Ctrl+S` so immediate `Ctrl+Z` pops the stash back.
     stash_undo_armed: bool,
+    /// Suppresses the next bare `?` shortcuts trigger on an empty prompt after the user manually
+    /// dismissed the shortcuts modal opened by `?`, so pressing `?` again types a literal `?`.
+    suppress_question_help: bool,
     /// Persistent multiline composer mode (`Enter` inserts newline, `Shift/Alt+Enter` sends).
     multiline_mode: bool,
     /// Quick local shell input mode (`!` on empty prompt).
@@ -227,6 +236,54 @@ pub struct TuiApp {
     welcome_logo_owner: u64,
     generation: u64,
 }
+#[derive(Debug, Default)]
+struct PerformanceTracker {
+    stats: PerformanceStats,
+    total_ttft_ms: u64,
+    ttft_count: u64,
+    total_output_tokens: u64,
+    total_generation_ms: u64,
+}
+
+impl PerformanceTracker {
+    fn record_first_token(&mut self, ttft_ms: u64) {
+        self.stats.ttft_ms = Some(ttft_ms);
+    }
+
+    fn record_completed(
+        &mut self,
+        ttft_ms: Option<u64>,
+        api_duration_ms: u64,
+        generation_duration_ms: u64,
+        output_tokens: u64,
+    ) {
+        self.stats.requests = self.stats.requests.saturating_add(1);
+        self.stats.total_api_duration_ms = self
+            .stats
+            .total_api_duration_ms
+            .saturating_add(api_duration_ms);
+        self.stats.api_duration_ms = Some(api_duration_ms);
+        self.stats.output_tokens = output_tokens;
+        if let Some(ttft) = ttft_ms {
+            self.stats.ttft_ms = Some(ttft);
+            self.total_ttft_ms = self.total_ttft_ms.saturating_add(ttft);
+            self.ttft_count = self.ttft_count.saturating_add(1);
+            self.stats.avg_ttft_ms = Some(self.total_ttft_ms / self.ttft_count);
+        }
+        if output_tokens > 0 {
+            let gen_ms = generation_duration_ms.max(1);
+            self.stats.tps = Some((output_tokens as f64) / (gen_ms as f64 / 1000.0));
+            self.total_output_tokens = self.total_output_tokens.saturating_add(output_tokens);
+            self.total_generation_ms = self.total_generation_ms.saturating_add(gen_ms);
+            self.stats.avg_tps = Some(
+                (self.total_output_tokens as f64) / (self.total_generation_ms as f64 / 1000.0),
+            );
+        } else {
+            self.stats.tps = None;
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Focus {
     Prompt,
@@ -280,6 +337,7 @@ impl TuiApp {
             terminated: false,
             resume_refresh_needed: false,
             usage: Default::default(),
+            performance: Default::default(),
             context: None,
             queue: vec![],
             prompts: vec![],
@@ -288,6 +346,7 @@ impl TuiApp {
             history_nav_bash_mode: false,
             prompt_stash: None,
             stash_undo_armed: false,
+            suppress_question_help: false,
             multiline_mode: false,
             bash_mode: false,
             bash_cancel: None,
@@ -365,6 +424,7 @@ impl TuiApp {
         self.reset_transcript();
         self.history.restore(history, &self.config.tool_renderers);
         self.usage = self.harness.initial_usage();
+        self.performance = PerformanceTracker::default();
         let caps = self.harness.capabilities();
         self.context = caps.context_meter.and_then(|c| c.context_usage());
         let queue = caps.queue.map(|c| c.pending_inputs()).unwrap_or_default();
@@ -567,6 +627,22 @@ impl TuiApp {
         }
         match event {
             TuiEvent::UsageUpdate(usage) => self.usage = usage,
+            TuiEvent::RequestFirstToken { ttft_ms } => {
+                self.performance.record_first_token(ttft_ms);
+            }
+            TuiEvent::RequestCompleted {
+                ttft_ms,
+                api_duration_ms,
+                generation_duration_ms,
+                output_tokens,
+            } => {
+                self.performance.record_completed(
+                    ttft_ms,
+                    api_duration_ms,
+                    generation_duration_ms,
+                    output_tokens,
+                );
+            }
             TuiEvent::ContextUsageUpdate(context) => self.context = Some(context),
             TuiEvent::QueueChanged(queue) => self.set_queue(queue),
             TuiEvent::Interaction(request) => {
@@ -616,6 +692,7 @@ impl TuiApp {
                 }
             }
             ControlCommand::ReplaceCustomThemes(themes) => self.replace_custom_themes(themes),
+            ControlCommand::SetRewindFilter(filter) => self.config.rewind_filter = filter,
             ControlCommand::ClearTranscript => self.clear(),
             ControlCommand::Quit => self.quit = true,
             ControlCommand::Terminate => self.terminated = true,
