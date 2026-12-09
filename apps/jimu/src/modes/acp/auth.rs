@@ -200,6 +200,7 @@ impl Auth {
                         .map_err(|_| invalid("Enter a list of tool objects."))?
                         .unwrap_or_default(),
                     models,
+                    headers: Headers::new(),
                     disabled: false,
                 }),
                 req.headers.into_iter().collect(),

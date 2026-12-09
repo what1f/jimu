@@ -3,7 +3,10 @@
 
 use std::time::{Duration, Instant};
 
-use crossterm::event::{MouseButton, MouseEvent, MouseEventKind as Kind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, ModifierKeyCode, MouseButton, MouseEvent,
+    MouseEventKind as Kind,
+};
 use ratatui::layout::Position;
 
 use crate::{
@@ -32,9 +35,43 @@ enum Gesture {
     },
 }
 
+/// Platform primary modifier required to highlight and open file links (`Cmd` on macOS, `Ctrl` elsewhere).
+pub(super) fn is_file_link_modifier(modifiers: KeyModifiers) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        modifiers.intersects(KeyModifiers::SUPER | KeyModifiers::META)
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        modifiers.contains(KeyModifiers::CONTROL)
+    }
+}
+
+fn is_file_link_modifier_key(code: ModifierKeyCode) -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        matches!(
+            code,
+            ModifierKeyCode::LeftSuper
+                | ModifierKeyCode::RightSuper
+                | ModifierKeyCode::LeftMeta
+                | ModifierKeyCode::RightMeta
+        )
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        matches!(
+            code,
+            ModifierKeyCode::LeftControl | ModifierKeyCode::RightControl
+        )
+    }
+}
+
 #[derive(Default)]
 pub(super) struct MouseState {
     pub pos: Option<(u16, u16)>,
+    key_link_modifier_held: bool,
+    mouse_link_modifier_held: bool,
     gesture: Option<Gesture>,
     last_click: Option<(Instant, (u16, u16), u8)>,
     scroll: MouseScrollState,
@@ -43,7 +80,27 @@ pub(super) struct MouseState {
 impl MouseState {
     pub fn reset(&mut self) {
         self.pos = None;
+        self.key_link_modifier_held = false;
+        self.mouse_link_modifier_held = false;
         self.cancel_gesture();
+    }
+
+    pub fn link_modifier_held(&self) -> bool {
+        self.key_link_modifier_held || self.mouse_link_modifier_held
+    }
+
+    pub fn update_modifier_from_key(&mut self, key: &KeyEvent) {
+        if let KeyCode::Modifier(modifier) = key.code
+            && is_file_link_modifier_key(modifier)
+        {
+            self.key_link_modifier_held = key.kind != KeyEventKind::Release;
+            return;
+        }
+        self.key_link_modifier_held = is_file_link_modifier(key.modifiers);
+    }
+
+    pub fn update_modifier_from_mouse(&mut self, mouse: &MouseEvent) {
+        self.mouse_link_modifier_held = is_file_link_modifier(mouse.modifiers);
     }
 
     pub fn cancel_gesture(&mut self) {
@@ -101,8 +158,12 @@ impl TuiApp {
                     .status_area()
                     .is_some_and(|rect| rect.contains(pos)))
             || self.hits.transcript.as_deref().is_some_and(|frame| {
-                frame.link_target_at(col, row).is_some()
-                    || frame.fold_hit_at(&self.history.state, col, row).is_some()
+                let clickable_link = match frame.link_target_at(col, row) {
+                    Some(LinkTarget::Url(_)) => true,
+                    Some(LinkTarget::File(_)) => self.mouse.link_modifier_held(),
+                    None => false,
+                };
+                clickable_link || frame.fold_hit_at(&self.history.state, col, row).is_some()
             })
     }
 
@@ -275,16 +336,19 @@ impl TuiApp {
             moved: false,
         });
         self.history.state.clear_text_selection();
-        if clicks == 1
-            && frame.link_target_at(col, row).is_some()
-            && mouse.modifiers.intersects(
-                crossterm::event::KeyModifiers::CONTROL
-                    | crossterm::event::KeyModifiers::SUPER
-                    | crossterm::event::KeyModifiers::META,
-            )
-        {
+        let link_target = frame.link_target_at(col, row).cloned();
+        let can_open_link = match &link_target {
+            Some(LinkTarget::File(_)) => {
+                is_file_link_modifier(mouse.modifiers) || self.mouse.link_modifier_held()
+            }
+            Some(LinkTarget::Url(_)) => mouse
+                .modifiers
+                .intersects(KeyModifiers::CONTROL | KeyModifiers::SUPER | KeyModifiers::META),
+            None => false,
+        };
+        if clicks == 1 && can_open_link {
             self.mouse.gesture = None;
-            self.open_link(frame.link_target_at(col, row).cloned());
+            self.open_link(link_target);
         } else {
             self.history.state.start_selection(col, row);
         }
@@ -341,7 +405,7 @@ impl TuiApp {
         let Some(frame) = self.hits.transcript.clone() else {
             return;
         };
-        if let Some(target) = frame.link_target_at(col, row) {
+        if let Some(target @ LinkTarget::Url(_)) = frame.link_target_at(col, row) {
             self.open_link(Some(target.clone()));
             return;
         }

@@ -549,6 +549,41 @@ fn queue_session_context(
 }
 
 #[unsafe(no_mangle)]
+pub unsafe extern "C" fn jimu_session_set_name(
+    session: *mut JimuSession,
+    name: *const c_char,
+    out_normalized: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> JimuStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        let s = match with_session(session, out_error) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let name_str = match unsafe { read_cstr(name, "name") } {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe { write_out_string(out_error, e) };
+                return JimuStatus::ErrInvalidArgument;
+            }
+        };
+        match s.inner.set_session_name(name_str) {
+            Ok(normalized) => {
+                if !out_normalized.is_null() {
+                    unsafe { write_out_string(out_normalized, normalized) };
+                }
+                JimuStatus::Ok
+            }
+            Err((code, msg)) => {
+                unsafe { write_out_string(out_error, msg) };
+                code
+            }
+        }
+    }))
+    .unwrap_or(JimuStatus::ErrInternal)
+}
+
+#[unsafe(no_mangle)]
 pub unsafe extern "C" fn jimu_session_set_system_prompt(
     session: *mut JimuSession,
     prompt: *const c_char,

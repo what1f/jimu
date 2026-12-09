@@ -2147,5 +2147,28 @@ struct JimuKitE2ETests {
         #expect(!shellOut.textOutput.contains("top-secret-42"))
         #expect(shellOut.structuredContent?["output"]?.stringValue == "[redacted]")
         #endif
+
+        // 7. Session display name persists via session_info and survives reopen.
+        let namedURL = tmpDir.appendingPathComponent("named.jsonl")
+        let named = try await JimuAgent.open(configuration: JimuConfiguration(
+            model: testModel(),
+            systemPrompt: "Prompt",
+            persistenceURL: namedURL,
+            httpClient: mock
+        ))
+        #expect(try await named.sessionName() == nil)
+        let normalizedName = try await named.setSessionName("  Swift   Session  ")
+        #expect(normalizedName == "Swift Session")
+        #expect(try await named.sessionName() == "Swift Session")
+        await named.close()
+
+        let reopenedNamed = try await JimuAgent.open(configuration: JimuConfiguration(
+            model: testModel(),
+            systemPrompt: "Prompt",
+            persistenceURL: namedURL,
+            httpClient: mock
+        ))
+        #expect(try await reopenedNamed.sessionName() == "Swift Session")
+        await reopenedNamed.close()
     }
 }

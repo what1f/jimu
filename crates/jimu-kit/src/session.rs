@@ -195,6 +195,7 @@ pub struct KitSessionConfig {
     pub max_tokens: Option<u32>,
     pub cache_retention: CacheRetention,
     pub headers: Vec<(String, Option<String>)>,
+    pub metadata: Map<String, Value>,
     pub sampling_params: Map<String, Value>,
     /// Global byte ceiling applied to each LLM-facing tool result message.
     /// Defaults to `Some(jimu_agent::DEFAULT_MAX_TOOL_RESULT_BYTES)` (64 KiB).
@@ -239,6 +240,7 @@ impl KitSessionConfig {
             max_tokens: None,
             cache_retention: CacheRetention::default(),
             headers: Vec::new(),
+            metadata: Map::new(),
             sampling_params: Map::new(),
             max_tool_result_bytes: Some(jimu_agent::DEFAULT_MAX_TOOL_RESULT_BYTES),
             model_resolver: None,
@@ -600,6 +602,7 @@ pub struct KitSession {
     get_api_key: Option<ApiKeyResolver>,
     cache_retention: CacheRetention,
     headers: Vec<(String, Option<String>)>,
+    metadata: Map<String, Value>,
     lifecycle_hooks: Vec<Arc<dyn SessionLifecycleHook>>,
 }
 
@@ -619,6 +622,7 @@ struct KitRuntime {
     get_api_key: Option<ApiKeyResolver>,
     cache_retention: CacheRetention,
     headers: Vec<(String, Option<String>)>,
+    metadata: Map<String, Value>,
     lifecycle_hooks: Vec<Arc<dyn SessionLifecycleHook>>,
 }
 
@@ -920,6 +924,7 @@ impl KitSession {
         agent_cfg.cache_retention = config.cache_retention;
         agent_cfg.session_id = Some(session_id);
         agent_cfg.headers = config.headers.clone();
+        agent_cfg.metadata = config.metadata.clone();
         agent_cfg.sampling_params = config.sampling_params;
         agent_cfg.initial_messages = reconstructed.messages;
 
@@ -952,6 +957,7 @@ impl KitSession {
             get_api_key: config.get_api_key,
             cache_retention: config.cache_retention,
             headers: config.headers,
+            metadata: config.metadata,
             lifecycle_hooks: config.lifecycle_hooks,
         })
     }
@@ -964,6 +970,27 @@ impl KitSession {
             .unwrap_or_else(|e| e.into_inner())
             .session_id()
             .to_string()
+    }
+
+    pub fn session_name(&self) -> Option<String> {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .session_name()
+            .map(ToString::to_string)
+    }
+
+    pub fn set_session_name(&self, name: impl AsRef<str>) -> Result<String, KitError> {
+        let entry = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .set_session_name(name)?;
+        let normalized = match entry.payload {
+            jimu_session::SessionEntryPayload::SessionInfo { name } => name,
+            _ => String::new(),
+        };
+        Ok(normalized)
     }
 
     pub fn leaf_id(&self) -> Option<String> {
@@ -2082,6 +2109,7 @@ impl KitSession {
             get_api_key: self.get_api_key.clone(),
             cache_retention: self.cache_retention,
             headers: self.headers.clone(),
+            metadata: self.metadata.clone(),
             lifecycle_hooks: self.lifecycle_hooks.clone(),
         }
     }
@@ -2821,6 +2849,7 @@ impl KitRuntime {
             cache_retention: self.cache_retention,
             session_id: Some(self.session_id()),
             headers: self.headers.clone(),
+            metadata: self.metadata.clone(),
             sampling_params: Map::new(),
             cancel,
         }

@@ -143,6 +143,21 @@ pub(crate) fn now_ms() -> u64 {
     }
 }
 
+pub(crate) fn append_session_id_header(
+    base_headers: &mut Vec<(String, String)>,
+    model: &Model,
+    options: &crate::SimpleStreamOptions,
+) {
+    if model.compat.as_ref().and_then(|c| c.send_session_id) == Some(false) {
+        return;
+    }
+    if let Some(session_id) = options.session_id.as_deref()
+        && !session_id.is_empty()
+    {
+        base_headers.push(("x-session-id".into(), session_id.to_owned()));
+    }
+}
+
 pub(crate) fn new_assistant_message(
     model: &Model,
     thinking_level: Option<ThinkingLevel>,

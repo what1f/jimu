@@ -157,6 +157,7 @@ struct WireHttpRequestHead: Decodable {
 
 struct WireSessionInfo: Decodable {
     let sessionID: String
+    let sessionName: String?
     let leafID: String?
     let model: JimuModel
     let thinkingLevel: JimuThinkingLevel
@@ -168,6 +169,7 @@ struct WireSessionInfo: Decodable {
 
     enum CodingKeys: String, CodingKey {
         case sessionID = "session_id"
+        case sessionName = "session_name"
         case leafID = "leaf_id"
         case model
         case thinkingLevel = "thinking_level"

@@ -773,6 +773,35 @@ impl RpcRuntime {
                     .map_err(|e| e.to_string());
                 self.send_result_opt(id, command_name, res);
             }
+            RpcCommand::SetSessionName { name } => {
+                let (session, session_file) = {
+                    let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
+                    (Arc::clone(&guard.session), guard.session_file.clone())
+                };
+                match session.set_session_name(&name) {
+                    Ok(normalized) => {
+                        if let Some(path) = session_file {
+                            let _ = jimu::session::update_session_title(
+                                &path,
+                                &session.session_id(),
+                                &normalized,
+                            );
+                        }
+                        self.writer.send_json(&RpcResponse::ok(
+                            id,
+                            command_name,
+                            Some(json!({ "name": normalized })),
+                        ));
+                    }
+                    Err(err) => {
+                        self.writer.send_json(&RpcResponse::error(
+                            id,
+                            command_name,
+                            err.to_string(),
+                        ));
+                    }
+                }
+            }
             RpcCommand::SetContext { name, text } => {
                 let changed = self.current_session().set_context(name, text);
                 self.writer.send_json(&RpcResponse::ok(
@@ -1676,6 +1705,7 @@ impl RpcRuntime {
             follow_up_mode: session.follow_up_mode(),
             session_file: session_file.map(|p| p.display().to_string()),
             session_id: session.session_id(),
+            session_name: session.session_name(),
             leaf_id: session.leaf_id(),
             cwd: cwd.display().to_string(),
             auto_compaction_enabled: session.compaction_config().enabled,

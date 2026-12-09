@@ -535,8 +535,8 @@ pub fn truncate_head(text: &str, max_bytes: usize, max_lines: usize) -> Truncate
     }
 }
 
-/// Truncate UTF-8 text keeping the tail (`max_lines` / `max_bytes`) and spilling the full text
-/// to a `0600` temporary file when truncated (matching Pi's shell output behavior).
+/// Truncate UTF-8 text keeping head + tail (`max_lines` / `max_bytes`) with an explicit middle
+/// cut marker and spilling the full text to a `0600` temporary file when truncated.
 pub fn truncate_tail_spillover(text: &str, max_bytes: usize, max_lines: usize) -> TruncatedOutput {
     let mut buf = TailSpilloverBuffer::with_structured_cap(max_bytes, max_lines, 0);
     buf.push(text.as_bytes());
@@ -595,9 +595,10 @@ fn open_spill_temp_file() -> Option<(std::fs::File, PathBuf)> {
     }
 }
 
-/// Streaming shell output accumulator keeping a rolling tail for model context (`max_bytes` / `max_lines`),
-/// a bounded structured prefix (`structured_cap`, default 1 MiB) for programmatic callers (codemode),
-/// and spilling the full untruncated stream to a `0600` temp file when truncated.
+/// Streaming shell output accumulator keeping bounded head + rolling tail for model context
+/// (`max_bytes` / `max_lines`), a bounded structured prefix (`structured_cap`, default 1 MiB) for
+/// programmatic callers (codemode), and spilling the full untruncated stream to a `0600` temp file
+/// when truncated.
 pub(crate) struct TailSpilloverBuffer {
     max_bytes: usize,
     max_lines: usize,
@@ -605,6 +606,8 @@ pub(crate) struct TailSpilloverBuffer {
     structured_head: Vec<u8>,
     structured_overflowed: bool,
     initial: Vec<u8>,
+    head_cap: usize,
+    head: Vec<u8>,
     tail_cap: usize,
     tail: VecDeque<u8>,
     total_bytes: usize,
@@ -634,6 +637,8 @@ impl TailSpilloverBuffer {
             structured_head: Vec::new(),
             structured_overflowed: false,
             initial: Vec::new(),
+            head_cap: max_bytes,
+            head: Vec::new(),
             tail_cap: max_bytes.saturating_mul(2).max(4096),
             tail: VecDeque::new(),
             total_bytes: 0,
@@ -677,6 +682,11 @@ impl TailSpilloverBuffer {
             }
         } else if self.structured_cap == 0 {
             self.structured_overflowed = true;
+        }
+
+        if self.head.len() < self.head_cap {
+            let take = (self.head_cap - self.head.len()).min(chunk.len());
+            self.head.extend_from_slice(&chunk[..take]);
         }
 
         Self::push_tail(&mut self.tail, self.tail_cap, chunk);
@@ -791,51 +801,93 @@ impl TailSpilloverBuffer {
             };
         }
 
+        let head_clean = trim_incomplete_utf8_tail(&self.head);
+        let head_str = String::from_utf8_lossy(head_clean);
         let tail_vec: Vec<u8> = self.tail.iter().copied().collect();
         let tail_clean = trim_incomplete_utf8_head(&tail_vec);
         let tail_str = String::from_utf8_lossy(tail_clean);
 
-        if let Some(path) = &spill_path {
-            let limit_label = format_byte_limit(effective_max);
-            let worst_notice = format!(
-                "\n\n[Showing lines {total_lines}-{total_lines} of {total_lines} ({limit_label} limit). Full output: {}]",
-                path.display()
+        let total_label = format_byte_limit(self.total_bytes);
+        let spill_capped = self.spill_path.is_some() && self.spilled_bytes < self.total_bytes;
+        let format_notice = |omitted_bytes: usize, head_lines: usize, tail_lines: usize| {
+            let suffix = match &spill_path {
+                Some(path) if spill_capped => format!(
+                    " Full output: {} (only the first {} were saved) ...]\n\n",
+                    path.display(),
+                    format_byte_limit(MAX_SPILL_FILE_BYTES)
+                ),
+                Some(path) => format!(" Full output: {} ...]\n\n", path.display()),
+                None => " ...]\n\n".to_string(),
+            };
+            format!(
+                "\n\n[... Output truncated: {omitted_bytes} bytes omitted from the middle ({total_lines} lines total, {total_label}; showing first {head_lines} and last {tail_lines} lines).{suffix}"
+            )
+        };
+
+        let worst_notice_len = format_notice(self.total_bytes, total_lines, total_lines).len();
+        if effective_max > worst_notice_len + 32 {
+            let content_budget = effective_max - worst_notice_len;
+            let head_budget = content_budget / 2;
+            let tail_budget = content_budget - head_budget;
+            let head_line_cap = (self.max_lines / 2).max(1);
+            let mut tail_line_cap = self.max_lines.saturating_sub(head_line_cap).max(1);
+
+            let head_raw = take_head_lines_and_bytes(&head_str, head_budget, head_line_cap);
+            let head_slice = head_raw.trim_end_matches('\n');
+            let head_lines = if head_slice.is_empty() {
+                0
+            } else {
+                head_slice.lines().count().max(1)
+            };
+
+            let max_non_overlapping_tail_bytes = self.total_bytes.saturating_sub(head_raw.len());
+            tail_line_cap = tail_line_cap.min(total_lines.saturating_sub(head_lines));
+            let tail_raw = take_tail_lines_and_bytes(
+                &tail_str,
+                tail_budget.min(max_non_overlapping_tail_bytes),
+                tail_line_cap,
             );
-            if effective_max > worst_notice.len() + 24 {
-                let content_budget = effective_max - worst_notice.len();
-                let tail_slice =
-                    take_tail_lines_and_bytes(&tail_str, content_budget, self.max_lines);
-                let shown_lines = tail_slice.lines().count().max(1);
-                let start_line = total_lines.saturating_sub(shown_lines) + 1;
-                let notice = format!(
-                    "\n\n[Showing lines {start_line}-{total_lines} of {total_lines} ({limit_label} limit). Full output: {}]",
-                    path.display()
-                );
-                let omitted_bytes = self.total_bytes.saturating_sub(tail_slice.len());
-                let mut out = String::with_capacity(tail_slice.len() + notice.len());
-                out.push_str(tail_slice);
-                out.push_str(&notice);
-                return TruncatedOutput {
-                    text: out,
-                    truncated: true,
-                    original_bytes: self.total_bytes,
-                    omitted_bytes,
-                    full_output_path: spill_path,
-                };
-            }
+            let tail_slice = tail_raw.trim_start_matches('\n');
+            let tail_lines = if tail_slice.is_empty() {
+                0
+            } else {
+                tail_slice.lines().count().max(1)
+            };
+
+            let kept_bytes = head_slice.len().saturating_add(tail_slice.len());
+            let omitted_bytes = self.total_bytes.saturating_sub(kept_bytes);
+            let notice = format_notice(omitted_bytes, head_lines, tail_lines);
+            let mut out = String::with_capacity(kept_bytes + notice.len());
+            out.push_str(head_slice);
+            out.push_str(&notice);
+            out.push_str(tail_slice);
+            return TruncatedOutput {
+                text: out,
+                truncated: true,
+                original_bytes: self.total_bytes,
+                omitted_bytes,
+                full_output_path: spill_path,
+            };
         }
 
         // Small-budget fallback (e.g. tight byte budgets where full temp path won't fit):
-        // strictly honor `effective_max` while preserving the UTF-8 tail.
-        let full_marker_max = format!("[... truncated {} bytes ...]\n", self.total_bytes).len();
-        if effective_max > full_marker_max {
-            let tail_budget = effective_max - full_marker_max;
-            let tail_start =
-                ceil_char_boundary(&tail_str, tail_str.len().saturating_sub(tail_budget));
+        // strictly honor `effective_max` while preserving head + tail.
+        let full_marker_max = format!("\n[... truncated {} bytes ...]\n", self.total_bytes).len();
+        if effective_max > full_marker_max + 2 {
+            let content_budget = effective_max - full_marker_max;
+            let head_budget = content_budget / 2;
+            let tail_budget = content_budget - head_budget;
+            let head_end = floor_char_boundary(&head_str, head_budget.min(head_str.len()));
+            let head_part = &head_str[..head_end];
+            let max_tail = tail_budget.min(self.total_bytes.saturating_sub(head_part.len()));
+            let tail_start = ceil_char_boundary(&tail_str, tail_str.len().saturating_sub(max_tail));
             let tail_part = &tail_str[tail_start..];
-            let omitted_bytes = self.total_bytes.saturating_sub(tail_part.len());
-            let marker = format!("[... truncated {omitted_bytes} bytes ...]\n");
-            let mut out = String::with_capacity(marker.len() + tail_part.len());
+            let omitted_bytes = self
+                .total_bytes
+                .saturating_sub(head_part.len() + tail_part.len());
+            let marker = format!("\n[... truncated {omitted_bytes} bytes ...]\n");
+            let mut out = String::with_capacity(head_part.len() + marker.len() + tail_part.len());
+            out.push_str(head_part);
             out.push_str(&marker);
             out.push_str(tail_part);
             TruncatedOutput {
@@ -859,6 +911,39 @@ impl TailSpilloverBuffer {
             }
         }
     }
+}
+
+fn take_head_lines_and_bytes(text: &str, max_bytes: usize, max_lines: usize) -> &str {
+    if text.is_empty() || max_bytes == 0 || max_lines == 0 {
+        return "";
+    }
+    let byte_ceil = floor_char_boundary(text, max_bytes.min(text.len()));
+    let bounded = &text[..byte_ceil];
+
+    // If bounded had to cut mid-line and contains a newline with meaningful leading content,
+    // snap back to the last newline so the last displayed head line isn't a broken fragment.
+    let snapped = if byte_ceil < text.len()
+        && text.as_bytes().get(byte_ceil) != Some(&b'\n')
+        && let Some(nl) = bounded.rfind('\n')
+        && !bounded[..nl].trim().is_empty()
+    {
+        &bounded[..=nl]
+    } else {
+        bounded
+    };
+
+    // Enforce `max_lines` from the start.
+    let bytes = snapped.as_bytes();
+    let mut seen_lines = 0usize;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'\n' {
+            seen_lines += 1;
+            if seen_lines >= max_lines {
+                return &snapped[..=i];
+            }
+        }
+    }
+    snapped
 }
 
 fn take_tail_lines_and_bytes(text: &str, max_bytes: usize, max_lines: usize) -> &str {
@@ -899,7 +984,6 @@ fn take_tail_lines_and_bytes(text: &str, max_bytes: usize, max_lines: usize) -> 
     snapped
 }
 
-#[cfg(all(feature = "shell", not(target_os = "ios")))]
 fn trim_incomplete_utf8_tail(bytes: &[u8]) -> &[u8] {
     if bytes.is_empty() {
         return bytes;

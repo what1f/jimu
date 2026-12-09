@@ -772,6 +772,7 @@ fn model_metadata_full_roundtrip_merge_server_tools_and_branch_usage_summary() {
     initial_model.compat = Some(jimu_ai::ModelCompat {
         max_tokens_field: None,
         anthropic_thinking: Some(jimu_ai::AnthropicThinkingMode::Adaptive),
+        ..jimu_ai::ModelCompat::default()
     });
     initial_model.server_tools.push(
         serde_json::json!({"type": "web_search_20250305", "name": "web_search"})
@@ -895,7 +896,8 @@ fn model_metadata_full_roundtrip_merge_server_tools_and_branch_usage_summary() {
     assert_eq!(b_bucket.output_tokens, 90);
 
     // 3. Reopen from JSONL and verify full metadata roundtrip + `merge_with_configured`.
-    let reopened = SessionManager::open(store, SessionConfig::new("Base system", vec![])).unwrap();
+    let mut reopened =
+        SessionManager::open(store.clone(), SessionConfig::new("Base system", vec![])).unwrap();
     let meta = reopened.header().initial_model.as_ref().unwrap();
     assert_eq!(meta.name.as_deref(), Some("Claude Sonnet 4.6"));
     assert_eq!(meta.cost.as_ref(), Some(&initial_model.cost));
@@ -934,4 +936,18 @@ fn model_metadata_full_roundtrip_merge_server_tools_and_branch_usage_summary() {
     assert!(merged_other.headers.is_empty());
     assert!(merged_other.server_tools.is_empty());
     assert_eq!(merged_other.name, "GPT-5.4 Official");
+
+    // Session display name persists as `session_info`, survives reopen, and stays invisible to LLM.
+    assert_eq!(reopened.session_name(), None);
+    assert!(reopened.set_session_name("   ").is_err());
+    reopened.set_session_name("  Refactor   auth  ").unwrap();
+    assert_eq!(reopened.session_name(), Some("Refactor auth"));
+    let messages_before = reopened.reconstruct_context().messages.len();
+    let reopened_again =
+        SessionManager::open(store, SessionConfig::new("Base system", vec![])).unwrap();
+    assert_eq!(reopened_again.session_name(), Some("Refactor auth"));
+    assert_eq!(
+        reopened_again.reconstruct_context().messages.len(),
+        messages_before
+    );
 }

@@ -154,6 +154,7 @@ pub struct AgentLoopConfig {
     pub cache_retention: CacheRetention,
     pub session_id: Option<String>,
     pub headers: Vec<(String, Option<String>)>,
+    pub metadata: Map<String, Value>,
     pub sampling_params: Map<String, Value>,
     pub max_tool_result_bytes: Option<usize>,
     pub rollback_first_turn_on_failure: bool,
@@ -184,6 +185,7 @@ impl AgentLoopConfig {
             cache_retention: CacheRetention::default(),
             session_id: None,
             headers: Vec::new(),
+            metadata: Map::new(),
             sampling_params: Map::new(),
             max_tool_result_bytes: Some(crate::DEFAULT_MAX_TOOL_RESULT_BYTES),
             rollback_first_turn_on_failure: false,
@@ -544,6 +546,7 @@ pub(crate) async fn agent_loop_with_queues(
                         cache_retention: config.cache_retention,
                         session_id: config.session_id.clone(),
                         headers: config.headers.clone(),
+                        metadata: config.metadata.clone(),
                         sampling_params: config.sampling_params.clone(),
                         cancel: cancel.clone(),
                     };

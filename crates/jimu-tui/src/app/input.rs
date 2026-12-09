@@ -32,10 +32,17 @@ impl TuiApp {
 
     fn terminal_input(&mut self, mut event: Event) {
         match &mut event {
-            Event::Key(key) if key.kind == KeyEventKind::Release => return,
-            Event::Key(key) => *key = self.normalizer.rescue_key(*key).unwrap_or(*key),
+            Event::Key(key) if key.kind == KeyEventKind::Release => {
+                self.mouse.update_modifier_from_key(key);
+                return;
+            }
+            Event::Key(key) => {
+                *key = self.normalizer.rescue_key(*key).unwrap_or(*key);
+                self.mouse.update_modifier_from_key(key);
+            }
             Event::Mouse(mouse) => {
                 self.mouse.pos = Some((mouse.column, mouse.row));
+                self.mouse.update_modifier_from_mouse(mouse);
                 if mouse.kind == MouseEventKind::Moved && self.modals.is_empty() {
                     self.composer.handle_mouse(mouse);
                 }

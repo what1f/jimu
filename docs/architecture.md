@@ -11,6 +11,7 @@
 
 Jimu 采用**「微内核分层 + 单源可裁剪工具包」**架构同时解决这两个矛盾：
 - **核心层极度纯粹**：`jimu-schema`、`jimu-ai`、`jimu-agent`、`jimu-session` 零磁盘子进程依赖、零网络库绑定，任何沙盒环境（含 iOS、边缘运行时）均可嵌入。
+- **底层通用能力内核单源、全端同步支持**：凡属会话或运行时层的通用能力（如会话重命名 `session_info`、模型/思考档位切换、上下文注入、分支 `fork`、压缩、Skills/指令刷新等），统一沉淀在 `jimu-session` / `jimu-kit` 作为单一真源，并由 **Rust SDK、`jimu-ffi` / Swift `JimuKit`、TUI、ACP、RPC** 各端同步透出，保证跨入口行为一致、存储互通，不出现只在某一端可用的孤岛能力。
 - **产品级工具单源实现、按需裁剪**：`jimu-tools` 在 Rust 内统一实现一套工业级工作区工具（内嵌 `ripgrep` 的 `find`/`grep`、4 级容错 `edit`、带 PTY 的前后台 `exec_command`/`write_stdin`、按行防抖与防刷屏的 `monitor`、可提前打断的 `sleep`、移植自 Defuddle 的 `web_fetch`）。Rust 端靠 Cargo Features 裁剪，预编译 SDK（如 Swift `.xcframework`）靠独立 C 构造入口配合链接器 `-dead_strip` 自动剔除未选工具的重型依赖，彻底终结「每种语言 SDK 各抄一遍工具」的维护灾难。
 
 ### 1.2 单会话引擎 vs 多 Agent 产品宿主的分工边界
@@ -97,7 +98,7 @@ flowchart TD
 
 - **模型网络诊断**：Responses / Codex Responses 适配器用 tracing span 标识请求，在协议层记录首条带类型的 SSE 事件及结束状态。`jimu-http` 在同一 span 内记录发送、响应头、首个正文块和 IO 错误分类，非 2xx 在读正文前记录状态。只有 CLI 宿主选择落盘，文件不包含正文或凭据。诊断不改变重试、超时或线协议。
 
-- **自报身份**：`jimu-ai` 在统一出口 `send_cancellable` 给每个模型请求（各线协议与 OAuth 换票一致）补上 `user-agent: jimu/<版本>`（`jimu_ai::USER_AGENT`），模型自身 `headers` 里的 `user-agent` 优先。请求头不参与 Prompt Cache 前缀，改它不影响缓存命中；本地网关（如 magpie）靠这段 UA 把请求归到 Jimu 名下。
+- **自报身份与会话亲和**：`jimu-ai` 在统一出口 `send_cancellable` 给每个模型请求（各线协议与 OAuth 换票一致）补上 `user-agent: jimu/<版本> (<os>; <arch>)`（`jimu_ai::USER_AGENT`），模型自身 `headers` 里的 `user-agent` 优先；五个线协议在 `options.session_id` 非空时默认发送 `x-session-id` 请求头（可通过 `ModelCompat::send_session_id` 或 `options.headers` 设为 `None` 关闭），OpenAI Responses / Completions 按 `ModelCompat::prompt_cache_key` 发送 `prompt_cache_key`，Anthropic Messages 按需透传 `options.metadata["user_id"]`。请求头不参与 Prompt Cache 前缀，本地网关（如 magpie）与上游可据此维持稳定的会话粘性路由。
 
 ### 3.2 Prompt Cache 绝对前缀保护
 所有动态能力均围绕「已发送前缀字节恒定」设计：
@@ -109,7 +110,7 @@ flowchart TD
 
 ### 3.3 前后台统一终端、`Monitor` 事件唤醒与 `Sleep`
 告别低效耗费 Token 的轮询等待：
-- **`exec_command` + `write_stdin`**：默认非 TTY 下 `stdin` 接 `/dev/null` 防假卡死，仅 `tty=true` 开启 PTY 交互输入；短命令在 `yield_time_ms`（默认 60s）内跑完直接返回输出；超过 `yield_time_ms` 被动转后台后走纯 Pull 轮询（不发退出回调，默认 300s 兜底回收，仅可提前唤醒 `sleep`）；仅显式 `background=true` 且退出尚未被 `write_stdin` 消费时触发 `ShellExited` 回调唤醒。
+- **`exec_command` + `write_stdin`**：默认非 TTY 下 `stdin` 接 `/dev/null` 防假卡死，仅 `tty=true` 开启 PTY 交互输入；短命令在 `yield_time_ms`（默认 60s）内跑完直接返回输出；大输出超限时保留头尾并在中间插入断言式截断标记与完整落盘文件路径（`0600` 临时文件）；超过 `yield_time_ms` 被动转后台后走纯 Pull 轮询（不发退出回调，默认 300s 兜底回收，仅可提前唤醒 `sleep`）；仅显式 `background=true` 且退出尚未被 `write_stdin` 消费时触发 `ShellExited` 回调唤醒。
 - **`monitor` + 会话唤醒收件箱**：在后台监听命令标准输出（200ms 防抖合并成批，stderr 仅落盘日志，1 分钟超 200 行自动触发防刷屏熔断）。当 Agent 处于空闲态时，收件箱将到达的后台事件合并为单条 `<monitor_event>` 消息自动唤醒新一轮推理（或转交重宿主自己的调度器）；当 Agent 正在执行 `sleep` 时，新消息或 `monitor` 事件会立即提前打断休眠。
 
 ### 3.4 宿主拦截切面与工具 Schema 自定义

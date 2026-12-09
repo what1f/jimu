@@ -10,7 +10,7 @@ use crate::{
     mcp::{McpServerConfig, McpServerEntry, resolve_mcp_entries},
     providers::{
         AuthStreamProvider, ProviderStore, ProviderStoreConfig, clamp_thinking_level_for_model,
-        now_ms, parse_base_url,
+        now_ms, parse_base_url, save,
     },
     tools::{ALL_BUILTIN_TOOL_NAMES, ToolSelection},
 };
@@ -1207,6 +1207,45 @@ fn collapse_session_preview(raw: &str, max_chars: usize) -> Option<String> {
     Some(collapsed.chars().take(max_chars).collect())
 }
 
+/// Derive the `.meta.json` sidecar path for a persisted `.jsonl` session transcript.
+pub fn session_meta_path(transcript_path: &Path) -> Option<PathBuf> {
+    let file_name = transcript_path.file_name()?.to_str()?;
+    let stem = file_name.strip_suffix(".jsonl")?;
+    if stem.is_empty() {
+        return None;
+    }
+    Some(transcript_path.with_file_name(format!("{stem}.meta.json")))
+}
+
+/// Persist a custom title into the session's `.meta.json` sidecar while preserving existing fields.
+pub fn update_session_title(
+    transcript_path: &Path,
+    session_id: &str,
+    raw_title: &str,
+) -> Result<String, String> {
+    let title = jimu_session::normalize_session_name(raw_title)
+        .ok_or_else(|| "Usage: /rename <name>".to_owned())?;
+    let meta_path = session_meta_path(transcript_path)
+        .ok_or_else(|| "Current session cannot be renamed.".to_owned())?;
+    let mut obj = fs::read_to_string(&meta_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+        .and_then(|val| val.as_object().cloned())
+        .unwrap_or_default();
+    obj.insert(
+        "session_id".to_owned(),
+        serde_json::Value::String(session_id.to_owned()),
+    );
+    obj.insert("title".to_owned(), serde_json::Value::String(title.clone()));
+    obj.insert(
+        "updated_at".to_owned(),
+        serde_json::Value::Number(now_ms().into()),
+    );
+    save(&meta_path, &serde_json::Value::Object(obj))
+        .map_err(|err| format!("Failed to save session title: {err}"))?;
+    Ok(title)
+}
+
 /// Flat, non-flattened serde descriptor for fast single-pass JSONL line scanning.
 ///
 /// Crucially avoids `#[serde(tag)]` and `#[serde(flatten)]` (which force serde to buffer an entire
@@ -1229,6 +1268,8 @@ struct FlatJsonlMeta<'a> {
     level: Option<ThinkingLevel>,
     #[serde(default)]
     fast: bool,
+    #[serde(default)]
+    name: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -1299,6 +1340,7 @@ struct ScannedSessionFile {
     cwd: Option<PathBuf>,
     max_entry_ts: u64,
     message_count: usize,
+    session_name: Option<String>,
     first_preview: Option<String>,
     latest_model: Option<SessionModelMetadata>,
     latest_thinking: Option<(ThinkingLevel, bool)>,
@@ -1352,6 +1394,7 @@ fn scan_single_session_file(
     let mut cwd: Option<PathBuf> = None;
     let mut header_checked = false;
     let mut max_entry_ts: u64 = 0;
+    let mut session_name: Option<String> = None;
     let mut entries: Vec<LightEntryMeta> = Vec::new();
     let mut offset: u64 = 0;
 
@@ -1419,6 +1462,15 @@ fn scan_single_session_file(
                     "thinking_change" => {
                         if let Some(level) = meta.level {
                             thinking_change = Some((level, meta.fast));
+                        }
+                    }
+                    "session_info" => {
+                        if let Some(name) = meta
+                            .name
+                            .as_deref()
+                            .and_then(|raw| collapse_session_preview(raw, 80))
+                        {
+                            session_name = Some(name);
                         }
                     }
                     _ => {}
@@ -1502,6 +1554,7 @@ fn scan_single_session_file(
         cwd,
         max_entry_ts,
         message_count,
+        session_name,
         first_preview,
         latest_model,
         latest_thinking,
@@ -1543,6 +1596,7 @@ pub fn scan_session_records(
             cwd,
             max_entry_ts,
             message_count,
+            session_name,
             first_preview,
             latest_model,
             latest_thinking,
@@ -1567,7 +1621,7 @@ pub fn scan_session_records(
                 .map(|d| d.as_millis() as u64)
                 .unwrap_or(0);
         }
-        let title = sidecar_title.or(first_preview);
+        let title = sidecar_title.or(session_name).or(first_preview);
         records.push(SessionRecord {
             id: id.to_owned(),
             path,

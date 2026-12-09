@@ -473,15 +473,23 @@ async fn bash_env_provider_utf8_truncation_and_process_group_cancel() {
         !trunc_text.contains('\u{FFFD}'),
         "UTF-8 char was corrupted: {trunc_text:?}"
     );
-    // Also verify default 50 KiB spillover writes full output to disk and cites Full output path.
+    // Also verify default 50 KiB spillover keeps both head and tail with an explicit middle cut
+    // marker, writes full output to disk, and cites the full output path.
     let spill = jimu_tools::truncate_tail_spillover(
         &format!("FIRST_LINE\n{}\nLAST_LINE", "middle-line\n".repeat(6_000)),
         jimu_tools::DEFAULT_MAX_OUTPUT_BYTES,
         jimu_tools::DEFAULT_MAX_OUTPUT_LINES,
     );
     assert!(spill.truncated);
-    assert!(spill.text.contains("LAST_LINE") && !spill.text.contains("FIRST_LINE"));
+    assert!(
+        spill.text.starts_with("FIRST_LINE\n") && spill.text.ends_with("LAST_LINE"),
+        "expected both head and tail preserved: {:?}",
+        &spill.text[..spill.text.len().min(200)]
+    );
+    assert!(spill.text.contains("Output truncated:"));
+    assert!(spill.text.contains("omitted from the middle"));
     assert!(spill.text.contains("Full output:"));
+    assert!(spill.text.len() <= jimu_tools::DEFAULT_MAX_OUTPUT_BYTES);
     let spill_path = spill.full_output_path.expect("spill temp file path");
     let spilled_full = fs::read_to_string(&spill_path).unwrap();
     assert!(spilled_full.starts_with("FIRST_LINE\n") && spilled_full.ends_with("LAST_LINE"));

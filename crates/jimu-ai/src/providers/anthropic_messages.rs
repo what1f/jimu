@@ -509,6 +509,15 @@ pub fn build_request_body(
         body.insert("temperature".into(), json!(temperature));
     }
 
+    if let Some(user_id) = options
+        .metadata
+        .get("user_id")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+    {
+        body.insert("metadata".into(), json!({ "user_id": user_id }));
+    }
+
     for (k, v) in &options.sampling_params {
         body.insert(k.clone(), v.clone());
     }
@@ -576,6 +585,7 @@ pub fn stream(
         {
             base_headers.push(("x-api-key".into(), api_key.to_string()));
         }
+        super::append_session_id_header(&mut base_headers, &model, &options);
         let headers = merge_headers(base_headers, &model.headers, &options.headers);
 
         let request = HttpRequest {

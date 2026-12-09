@@ -341,6 +341,8 @@ pub enum SessionEntryPayload {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
     },
+    /// Display name assigned to the session (not sent to the LLM).
+    SessionInfo { name: String },
     /// Arbitrary host/extension metadata (not sent directly to the LLM).
     Custom { custom_type: String, data: Value },
 }
@@ -497,6 +499,13 @@ pub enum SessionEvent {
 }
 
 /// Format a named context block into the canonical `<system-reminder>` tag.
+/// Normalize a user-supplied session display name by collapsing runs of whitespace.
+/// Returns `None` when the resulting name is empty.
+pub fn normalize_session_name(raw: &str) -> Option<String> {
+    let normalized = raw.split_whitespace().collect::<Vec<_>>().join(" ");
+    (!normalized.is_empty()).then_some(normalized)
+}
+
 pub fn format_context_block(name: &str, text: &str) -> String {
     format!("<system-reminder name=\"{name}\">\n{text}\n</system-reminder>")
 }

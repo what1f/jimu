@@ -217,10 +217,7 @@ fn all_four_protocols_stream_thinking_parallel_tools_malformed_json_and_cost() {
         let req0 = &transport.requests()[0];
         assert_eq!(req0.url, "https://api.openai.com/v1/responses");
         // every wire request names the engine, so a local gateway can tell its requests apart
-        assert_eq!(
-            req0.header("user-agent"),
-            Some(concat!("jimu/", env!("CARGO_PKG_VERSION")))
-        );
+        assert_eq!(req0.header("user-agent"), Some(jimu_ai::USER_AGENT));
         assert_eq!(req0.body_json["service_tier"], "priority");
         assert_eq!(req0.body_json["reasoning"]["effort"], "high");
         assert_eq!(
@@ -344,10 +341,7 @@ fn all_four_protocols_stream_thinking_parallel_tools_malformed_json_and_cost() {
         assert_eq!(gem_msg.usage.output, 60);
         assert_eq!(gem_msg.usage.cache_read, 100);
         let gem_req = transport.requests().pop().unwrap();
-        assert_eq!(
-            gem_req.header("user-agent"),
-            Some(concat!("jimu/", env!("CARGO_PKG_VERSION")))
-        );
+        assert_eq!(gem_req.header("user-agent"), Some(jimu_ai::USER_AGENT));
         assert_eq!(
             gem_req.url,
             "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse"
@@ -493,10 +487,7 @@ fn anthropic_tool_result_merging_error_image_splitting_cache_control_and_cross_p
 
         let ant_req = &transport.requests()[0];
         assert_eq!(ant_req.url, "https://api.anthropic.com/v1/messages");
-        assert_eq!(
-            ant_req.header("user-agent"),
-            Some(concat!("jimu/", env!("CARGO_PKG_VERSION")))
-        );
+        assert_eq!(ant_req.header("user-agent"), Some(jimu_ai::USER_AGENT));
         // Cache control Long on system, last tool, and tail user message block.
         assert_eq!(
             ant_req.body_json["system"][0]["cache_control"],
@@ -1860,5 +1851,128 @@ fn responses_reasoning_item_without_text_keeps_its_signature_and_no_blank_block(
             AssistantBlock::Thinking(t) => assert_eq!(t.thinking, "first\n\nsecond"),
             other => panic!("expected thinking block, got {other:?}"),
         }
+    });
+}
+
+#[test]
+fn session_id_header_metadata_user_agent_and_prompt_cache_key() {
+    block_on(async {
+        assert!(
+            jimu_ai::USER_AGENT.starts_with(concat!("jimu/", env!("CARGO_PKG_VERSION"), " (")),
+            "expected platform/arch in USER_AGENT: {}",
+            jimu_ai::USER_AGENT
+        );
+        assert!(
+            jimu_ai::USER_AGENT.contains(std::env::consts::OS)
+                && jimu_ai::USER_AGENT.contains(std::env::consts::ARCH),
+            "expected os/arch in USER_AGENT: {}",
+            jimu_ai::USER_AGENT
+        );
+
+        let transport = Arc::new(FauxTransport::new());
+        let mut models = Models::new(transport.clone());
+        models.register_provider("anthropic", ProviderConfig::with_api_key("sk-ant"));
+        models.register_provider("openai", ProviderConfig::with_api_key("sk-openai"));
+        let ctx = TranscriptContext::new(
+            "You are helpful.",
+            Vec::new(),
+            vec![Message::User(UserMessage::text("hello", 1))],
+        );
+
+        // 1. Anthropic: sends x-session-id by default, omits metadata when unset, forwards metadata.user_id when set.
+        transport.enqueue_sse([
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ]);
+        let mut ant_opts = SimpleStreamOptions {
+            api_key: Some("k".into()),
+            session_id: Some("sess-ant-1".into()),
+            ..Default::default()
+        };
+        let _ = models
+            .complete(&anthropic_model(), &ctx, ant_opts.clone())
+            .await;
+
+        transport.enqueue_sse([
+            "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":10}}}\n\n",
+            "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+        ]);
+        ant_opts
+            .metadata
+            .insert("user_id".into(), Value::String("user-42".into()));
+        let mut ant_no_sid = anthropic_model();
+        ant_no_sid.compat = Some(ModelCompat {
+            send_session_id: Some(false),
+            ..ModelCompat::default()
+        });
+        let _ = models.complete(&ant_no_sid, &ctx, ant_opts).await;
+
+        let reqs = transport.take_requests();
+        assert_eq!(reqs[0].header("x-session-id"), Some("sess-ant-1"));
+        assert!(reqs[0].body_json.get("metadata").is_none());
+        assert_eq!(reqs[1].header("x-session-id"), None);
+        assert_eq!(reqs[1].body_json["metadata"]["user_id"], "user-42");
+
+        // 2. OpenAI Completions: x-session-id default on; prompt_cache_key auto-only on api.openai.com,
+        //    overridable via compat.prompt_cache_key.
+        let mut oa_comp = Model::new(
+            "gpt-5",
+            "openai",
+            ApiKind::OpenaiCompletions,
+            "https://api.openai.com/v1",
+        );
+        let mut custom_comp = Model::new(
+            "deepseek-chat",
+            "deepseek",
+            ApiKind::OpenaiCompletions,
+            "https://api.deepseek.com/v1",
+        );
+        let comp_opts = SimpleStreamOptions {
+            api_key: Some("k".into()),
+            session_id: Some("sess-comp-1".into()),
+            cache_retention: CacheRetention::Short,
+            ..Default::default()
+        };
+        let oa_body = openai_completions::build_request_body(&oa_comp, &ctx, &comp_opts);
+        assert_eq!(oa_body["prompt_cache_key"], "sess-comp-1");
+
+        let custom_auto_body =
+            openai_completions::build_request_body(&custom_comp, &ctx, &comp_opts);
+        assert!(custom_auto_body.get("prompt_cache_key").is_none());
+
+        custom_comp.compat = Some(ModelCompat {
+            prompt_cache_key: Some(jimu_ai::PromptCacheKeyMode::Enabled),
+            ..ModelCompat::default()
+        });
+        let custom_enabled_body =
+            openai_completions::build_request_body(&custom_comp, &ctx, &comp_opts);
+        assert_eq!(custom_enabled_body["prompt_cache_key"], "sess-comp-1");
+
+        oa_comp.compat = Some(ModelCompat {
+            prompt_cache_key: Some(jimu_ai::PromptCacheKeyMode::Disabled),
+            ..ModelCompat::default()
+        });
+        let oa_disabled_body = openai_completions::build_request_body(&oa_comp, &ctx, &comp_opts);
+        assert!(oa_disabled_body.get("prompt_cache_key").is_none());
+
+        // 3. Responses respects prompt_cache_key=Disabled and sends x-session-id unless stripped by options.headers.
+        let mut resp_disabled = openai_responses_model();
+        resp_disabled.compat = Some(ModelCompat {
+            prompt_cache_key: Some(jimu_ai::PromptCacheKeyMode::Disabled),
+            ..ModelCompat::default()
+        });
+        let resp_body = openai_responses::build_request_body(&resp_disabled, &ctx, &comp_opts);
+        assert!(resp_body.get("prompt_cache_key").is_none());
+
+        transport.enqueue_sse([
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r1\",\"status\":\"completed\"}}\n\n",
+        ]);
+        let mut strip_opts = comp_opts.clone();
+        strip_opts.headers.push(("x-session-id".into(), None));
+        let _ = models
+            .complete(&openai_responses_model(), &ctx, strip_opts)
+            .await;
+        let strip_reqs = transport.take_requests();
+        assert_eq!(strip_reqs[0].header("x-session-id"), None);
     });
 }

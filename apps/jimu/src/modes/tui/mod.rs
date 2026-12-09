@@ -12,6 +12,7 @@ use crate::{
         BuiltWorkspaceTools, HostConfig, SessionOpenOverrides, apply_session_model_on_open,
         canonical_jsonl_path, paths_same_dir, reload_session_extensions,
         resolve_existing_session_cwd, resolve_model_metadata, scan_session_records,
+        update_session_title,
     },
     tools::{
         PermissionMode, ToolPermissionClass, classify_tool_permission, tool_requires_approval,
@@ -652,6 +653,60 @@ impl SlashCommand for FastCommand {
                     .controller
                     .push_notice(NoticeLevel::Error, err.to_string()),
             }
+        })
+    }
+}
+
+struct RenameCommand {
+    active_session: Arc<RwLock<Arc<KitSession>>>,
+    transcript_path: Arc<RwLock<Option<PathBuf>>>,
+}
+
+impl SlashCommand for RenameCommand {
+    fn name(&self) -> &str {
+        "rename"
+    }
+
+    fn description(&self) -> &str {
+        "Rename current session (/rename <name>)"
+    }
+
+    fn run(&self, ctx: SlashContext) -> TuiBoxFuture<'_, ()> {
+        Box::pin(async move {
+            let trimmed = ctx.args.trim();
+            if trimmed.is_empty() {
+                ctx.controller
+                    .push_notice(NoticeLevel::Warning, "Usage: /rename <name>");
+                return;
+            }
+            let session = self
+                .active_session
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone();
+            let title = match session.set_session_name(trimmed) {
+                Ok(title) => title,
+                Err(err) => {
+                    ctx.controller
+                        .push_notice(NoticeLevel::Error, err.to_string());
+                    return;
+                }
+            };
+            if let Some(path) = self
+                .transcript_path
+                .read()
+                .unwrap_or_else(|e| e.into_inner())
+                .clone()
+            {
+                let session_id = session.session_id();
+                if let Err(err) = update_session_title(&path, &session_id, &title) {
+                    ctx.controller.push_notice(NoticeLevel::Error, err);
+                    return;
+                }
+            }
+            ctx.controller
+                .push_notice(NoticeLevel::Info, format!("Session renamed: {title}"));
+            ctx.controller.request_redraw();
         })
     }
 }
@@ -1464,6 +1519,10 @@ pub async fn run(config: TuiLaunchConfig) -> Result<(), String> {
         Arc::new(FastCommand {
             active_session: Arc::clone(&active_session),
             jimu_home: jimu_home.clone(),
+        }),
+        Arc::new(RenameCommand {
+            active_session: Arc::clone(&active_session),
+            transcript_path: Arc::clone(&transcript_path),
         }),
         Arc::new(ReloadCommand {
             active_session: Arc::clone(&active_session),

@@ -317,19 +317,27 @@ pub fn local_link_to_file_target(
     cwd: Option<&Path>,
 ) -> Option<LinkTarget> {
     let dest = dest.trim();
-    if dest.is_empty() || dest.starts_with('#') || dest.contains("://") {
+    if dest.is_empty() || dest.starts_with('#') {
         return None;
     }
-    let lower = dest.to_ascii_lowercase();
-    if lower.starts_with("mailto:") || lower.starts_with("tel:") {
-        return None;
-    }
-    let path = Path::new(dest);
-    let target = crate::engine::render::tool_paths::resolve_tool_path_target(dest, None)?;
-    let resolved: PathBuf = if target.is_absolute() {
-        target
+    let resolved: PathBuf = if dest.contains("://") {
+        let parsed = url::Url::parse(dest).ok()?;
+        if parsed.scheme() != "file" {
+            return None;
+        }
+        parsed.to_file_path().ok()?
     } else {
-        relative_link_target(path, media_paths, cwd)?
+        let lower = dest.to_ascii_lowercase();
+        if lower.starts_with("mailto:") || lower.starts_with("tel:") {
+            return None;
+        }
+        let path = Path::new(dest);
+        let target = crate::engine::render::tool_paths::resolve_tool_path_target(dest, None)?;
+        if target.is_absolute() {
+            target
+        } else {
+            relative_link_target(path, media_paths, cwd)?
+        }
     };
     if !resolved.is_file() {
         return None;

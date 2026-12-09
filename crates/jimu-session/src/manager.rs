@@ -259,7 +259,8 @@ impl EntryMeta {
                 is_assistant: false,
                 compaction_first_kept: None,
             },
-            SessionEntryPayload::ThinkingChange { .. } => Self {
+            SessionEntryPayload::ThinkingChange { .. }
+            | SessionEntryPayload::SessionInfo { .. } => Self {
                 is_message: false,
                 is_compaction: false,
                 is_system_baseline: false,
@@ -458,6 +459,17 @@ impl SessionManager {
 
     pub fn session_id(&self) -> &str {
         &self.header.id
+    }
+
+    /// Latest display name recorded via [`SessionEntryPayload::SessionInfo`], if any.
+    pub fn session_name(&self) -> Option<&str> {
+        self.entries
+            .iter()
+            .rev()
+            .find_map(|slot| match &slot.payload {
+                Some(SessionEntryPayload::SessionInfo { name }) => Some(name.as_str()),
+                _ => None,
+            })
     }
 
     pub fn leaf_id(&self) -> Option<&str> {
@@ -807,6 +819,19 @@ impl SessionManager {
         self.append_payload(SessionEntryPayload::ThinkingChange { level, fast })
     }
 
+    /// Assign a normalized display name to the session by appending a `SessionInfo` entry.
+    pub fn set_session_name(
+        &mut self,
+        name: impl AsRef<str>,
+    ) -> Result<SessionEntry, SessionError> {
+        let Some(normalized) = crate::normalize_session_name(name.as_ref()) else {
+            return Err(SessionError::InvalidInput(
+                "session name cannot be empty".into(),
+            ));
+        };
+        self.append_payload(SessionEntryPayload::SessionInfo { name: normalized })
+    }
+
     pub fn append_custom(
         &mut self,
         custom_type: impl Into<String>,
@@ -1095,6 +1120,7 @@ impl SessionManager {
                     all_branch_context_blocks.insert(name.clone(), text.clone());
                 }
                 SessionEntryPayload::Message { .. }
+                | SessionEntryPayload::SessionInfo { .. }
                 | SessionEntryPayload::Custom { .. }
                 | SessionEntryPayload::ContextBlock {
                     ephemeral: true, ..
@@ -1146,6 +1172,7 @@ impl SessionManager {
                     SessionEntryPayload::SystemBaseline { .. }
                     | SessionEntryPayload::ModelChange { .. }
                     | SessionEntryPayload::ThinkingChange { .. }
+                    | SessionEntryPayload::SessionInfo { .. }
                     | SessionEntryPayload::Compaction { .. }
                     | SessionEntryPayload::Custom { .. } => {}
                 }

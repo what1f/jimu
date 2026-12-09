@@ -326,6 +326,23 @@ public actor JimuAgent {
         }
     }
 
+    /// Assigns a display name to the session by appending a `session_info` entry.
+    /// Returns the normalized display name.
+    @discardableResult
+    public func setSessionName(_ name: String) throws -> String {
+        let session = try requireSession()
+        var normalizedPtr: UnsafeMutablePointer<CChar>?
+        var errorPtr: UnsafeMutablePointer<CChar>?
+        let status = name.withCString { cstr in
+            jimu_session_set_name(session, cstr, &normalizedPtr, &errorPtr)
+        }
+        if status != JIMU_OK {
+            _ = takeOwnedCString(normalizedPtr)
+            throw mapStatusError(status, message: takeOwnedCString(errorPtr))
+        }
+        return takeOwnedCString(normalizedPtr) ?? name
+    }
+
     /// Updates the base system prompt while idle and appends a `system_baseline` entry when changed.
     public func setSystemPrompt(_ prompt: String) throws {
         let session = try requireSession()
@@ -472,6 +489,11 @@ public actor JimuAgent {
     /// Returns the session's stable identifier.
     public func sessionID() throws -> String {
         try fetchInfo().sessionID
+    }
+
+    /// Returns the session's display name, if one has been set.
+    public func sessionName() throws -> String? {
+        try fetchInfo().sessionName
     }
 
     /// Returns the active branch leaf entry identifier, if any.

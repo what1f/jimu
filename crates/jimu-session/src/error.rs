@@ -17,4 +17,7 @@ pub enum SessionError {
 
     #[error("compaction failed: {0}")]
     CompactionFailed(String),
+
+    #[error("invalid input: {0}")]
+    InvalidInput(String),
 }

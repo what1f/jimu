@@ -695,10 +695,16 @@ impl FfiSession {
         Ok(self.kit.entries())
     }
 
+    pub(crate) fn set_session_name(&self, name: &str) -> Result<String, (JimuStatus, String)> {
+        self.check_open()?;
+        self.kit.set_session_name(name).map_err(map_kit_error)
+    }
+
     pub(crate) fn info(&self) -> Result<FfiSessionInfo, (JimuStatus, String)> {
         self.check_open()?;
         Ok(FfiSessionInfo {
             session_id: self.kit.session_id(),
+            session_name: self.kit.session_name(),
             leaf_id: self.kit.leaf_id(),
             model: self.kit.model(),
             thinking_level: self.kit.thinking_level(),
@@ -725,6 +731,7 @@ fn map_kit_error(err: KitError) -> (JimuStatus, String) {
         KitError::Busy | KitError::Agent(AgentError::Busy) => JimuStatus::ErrBusy,
         KitError::Aborted => JimuStatus::ErrCancelled,
         KitError::Session(SessionError::EntryNotFound(_)) => JimuStatus::ErrNotFound,
+        KitError::Session(SessionError::InvalidInput(_)) => JimuStatus::ErrInvalidArgument,
         KitError::Session(SessionError::Serialization(_) | SessionError::InvalidSessionFile(_)) => {
             JimuStatus::ErrCorruptSession
         }

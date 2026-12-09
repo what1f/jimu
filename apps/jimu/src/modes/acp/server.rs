@@ -473,15 +473,14 @@ impl Connection {
                 let req: acp::SetSessionTitleRequest = params(payload)?;
                 let id = req.session_id.0.as_ref();
                 let record = self.server.sessions.get(id)?;
-                let title = req.title.split_whitespace().collect::<Vec<_>>().join(" ");
-                if title.is_empty() {
-                    return Err(invalid("Enter a session title."));
-                }
+                let title = jimu_session::normalize_session_name(&req.title)
+                    .ok_or_else(|| invalid("Enter a session title."))?;
                 let meta = self
                     .server
                     .sessions
                     .update(&record, |meta| meta.title = Some(title.clone()))?;
                 if let Ok(session) = self.live(id) {
+                    let _ = session.kit.set_session_name(&title);
                     session.notify_info(&meta);
                 }
                 encode(acp::SetSessionTitleResponse::new(title))

@@ -357,6 +357,7 @@ pub fn stream(
         {
             base_headers.push(("x-goog-api-key".into(), api_key.to_string()));
         }
+        super::append_session_id_header(&mut base_headers, &model, &options);
         let headers = merge_headers(base_headers, &model.headers, &options.headers);
 
         let request = HttpRequest {

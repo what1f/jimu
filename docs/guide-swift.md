@@ -90,7 +90,7 @@ for try await event in stream {
 
 ---
 
-CLI 的 `model-network.log` 不适用于 Swift SDK；Swift 使用宿主的 `URLSession` 传输，不创建该文件。
+CLI 的 `model-network.log` 不适用于 Swift SDK；Swift 使用宿主的 `URLSession` 传输，不创建该文件。会话显示名可通过 `try await agent.setSessionName("...")` 与 `try await agent.sessionName()` 读写（落盘为标准 `session_info` 条目，与 Rust / CLI / ACP / RPC 互通）。
 
 ## 3. 选用内置工具与编写 Swift 自定义工具
 

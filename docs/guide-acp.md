@@ -25,7 +25,7 @@ Responses / Codex Responses 的请求阶段可在 `$JIMU_HOME/model-network.log`
    ```
    登录凭证以 `0600` 权限保存在 `~/.jimu/auth.json`（若本机已通过 Codex CLI 登录过 `~/.codex/auth.json`，也会自动只读复用并在刷新时写入 `~/.jimu/auth.json`）。也可以直接在编辑器面板点击登录按钮触发内置终端登录流程。
 3. **全局服务商与模型配置（`~/.jimu/providers.json`，与 TUI / RPC / `-p` 全模式共享）**：
-   内置预设提供协议、端点和密钥变量名。使用 `api_key_env` 可以指定其他密钥变量。通过 `~/.jimu/providers.json` 覆写或禁用内置预设（`api` / `base_url` 均可选，例如 `{"openai": {"disabled": true}}`）、新增自定义服务商，并按模型声明显示名、上下文窗口（`context_window`）、最大输出（`max_output_tokens`）、图片支持（`supports_images`）与可选思考档位（`thinking_levels`）。所有模式的会话文件统一保存在 `~/.jimu/sessions/` 下：
+   内置预设提供协议、端点和密钥变量名。使用 `api_key_env` 可以指定其他密钥变量。通过 `~/.jimu/providers.json` 覆写或禁用内置预设（`api` / `base_url` 均可选，例如 `{"openai": {"disabled": true}}`）、新增自定义服务商、配置 provider 级或 model 级非敏感自定义 `headers` 与 `compat`（如 `send_session_id`、`prompt_cache_key`），并按模型声明显示名、上下文窗口（`context_window`）、最大输出（`max_output_tokens`）、图片支持（`supports_images`）与可选思考档位（`thinking_levels`）。所有模式的会话文件统一保存在 `~/.jimu/sessions/` 下：
    ```json
    {
      "openai": { "disabled": true },

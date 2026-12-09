@@ -8,12 +8,14 @@ use crate::providers::{
 use crate::sse::SseStream;
 use crate::transform::{normalize_tool_call_id_openai_completions, transform_messages};
 use crate::usage::{
-    calculate_cost, has_header, merge_headers, openai_completions_url, parse_tool_call_arguments,
+    calculate_cost, clamp_prompt_cache_key, has_header, merge_headers, openai_completions_url,
+    parse_tool_call_arguments,
 };
 use crate::{
-    AssistantBlock, AssistantEventStream, AssistantMessageEvent, ContentPart, HttpRequest,
-    HttpTransport, MaxTokensField, Message, Model, SimpleStreamOptions, StopReason, TextContent,
-    ThinkingContent, ThinkingLevel, ToolCall, ToolDefinition, TranscriptContext, Usage,
+    AssistantBlock, AssistantEventStream, AssistantMessageEvent, CacheRetention, ContentPart,
+    HttpRequest, HttpTransport, MaxTokensField, Message, Model, PromptCacheKeyMode,
+    SimpleStreamOptions, StopReason, TextContent, ThinkingContent, ThinkingLevel, ToolCall,
+    ToolDefinition, TranscriptContext, Usage,
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -327,6 +329,25 @@ pub fn build_request_body(
         }
     }
 
+    if options.cache_retention != CacheRetention::None
+        && let Some(session_id) = options.session_id.as_deref()
+        && !session_id.is_empty()
+    {
+        let send_cache_key = match model.compat.as_ref().and_then(|c| c.prompt_cache_key) {
+            Some(PromptCacheKeyMode::Enabled) => true,
+            Some(PromptCacheKeyMode::Disabled) => false,
+            Some(PromptCacheKeyMode::Auto) | None => {
+                model.provider == "openai" || model.base_url.contains("api.openai.com")
+            }
+        };
+        if send_cache_key {
+            body.insert(
+                "prompt_cache_key".into(),
+                Value::String(clamp_prompt_cache_key(session_id)),
+            );
+        }
+    }
+
     for (k, v) in &options.sampling_params {
         body.insert(k.clone(), v.clone());
     }
@@ -424,6 +445,7 @@ pub fn stream(
         {
             base_headers.push(("authorization".into(), format!("Bearer {api_key}")));
         }
+        super::append_session_id_header(&mut base_headers, &model, &options);
         let headers = merge_headers(base_headers, &model.headers, &options.headers);
 
         let request = HttpRequest {

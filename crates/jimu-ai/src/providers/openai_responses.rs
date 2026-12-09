@@ -12,9 +12,9 @@ use crate::usage::{
 };
 use crate::{
     AssistantBlock, AssistantDiagnostic, AssistantEventStream, AssistantMessageEvent,
-    CacheRetention, ContentPart, HttpRequest, HttpTransport, Message, Model, SimpleStreamOptions,
-    StopReason, TextContent, ThinkingContent, ThinkingLevel, ToolCall, ToolDefinition,
-    TranscriptContext, Usage,
+    CacheRetention, ContentPart, HttpRequest, HttpTransport, Message, Model, PromptCacheKeyMode,
+    SimpleStreamOptions, StopReason, TextContent, ThinkingContent, ThinkingLevel, ToolCall,
+    ToolDefinition, TranscriptContext, Usage,
 };
 use bytes::Bytes;
 use futures_util::StreamExt;
@@ -277,7 +277,10 @@ pub(crate) fn build_request_body_with_profile(
     }
 
     if options.cache_retention != CacheRetention::None {
-        if let Some(session_id) = options.session_id.as_deref()
+        let send_cache_key = model.compat.as_ref().and_then(|c| c.prompt_cache_key)
+            != Some(PromptCacheKeyMode::Disabled);
+        if send_cache_key
+            && let Some(session_id) = options.session_id.as_deref()
             && !session_id.is_empty()
         {
             body.insert(
@@ -401,6 +404,7 @@ pub(crate) fn stream_with_profile(
             ("accept".into(), "text/event-stream".into()),
         ];
         base_headers.extend(extra_headers);
+        super::append_session_id_header(&mut base_headers, &model, &options);
         if let Some(api_key) = options.api_key.as_deref()
             && !api_key.is_empty()
             && !has_header(&base_headers, "authorization")

@@ -440,6 +440,9 @@ impl Sessions {
                         sidecar.thinking_level = level;
                         sidecar.fast = fast;
                     }
+                    if sidecar.title.is_none() {
+                        sidecar.title = rec.title;
+                    }
                     sidecar
                 } else {
                     let Some(cwd) = rec.cwd else {

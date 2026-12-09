@@ -333,3 +333,100 @@ async fn tui_trust_choices_load_project_settings_and_report_resumable_args() {
         terminal.process.wait().unwrap();
     }
 }
+
+#[test]
+fn default_thinking_is_high_provider_headers_merge_and_session_rename_persists() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let cwd = tmp.path().join("work");
+    fs::create_dir_all(&home).unwrap();
+    fs::create_dir_all(&cwd).unwrap();
+
+    // 1. Default thinking level is High.
+    let loaded = ConfigLoader::default().resolve(&home, &cwd);
+    assert_eq!(loaded.thinking, jimu_ai::ThinkingLevel::High);
+
+    // 2. providers.json provider-level and model-level headers merge onto resolved models.
+    write_json(
+        &home.join("providers.json"),
+        &json!({
+            "custom-gw": {
+                "api": "anthropic-messages",
+                "base_url": "https://gw.example.com/v1",
+                "headers": {
+                    "x-tenant": "team-a",
+                    "x-shared": "from-provider"
+                },
+                "models": [
+                    {
+                        "id": "claude-sonnet-4-6",
+                        "headers": {
+                            "x-shared": "from-model",
+                            "x-model-tag": "sonnet"
+                        }
+                    }
+                ]
+            }
+        }),
+    );
+    let store = jimu::providers::ProviderStore::new(jimu::providers::ProviderStoreConfig {
+        env: loaded.env.clone(),
+        settings_model: None,
+        jimu_home: home.clone(),
+        provider: None,
+        model: None,
+        api: None,
+        base_url: None,
+        api_key_env: None,
+        context_window: None,
+        max_output_tokens: None,
+        provider_override: false,
+    });
+    let model = store.model("custom-gw", "claude-sonnet-4-6");
+    let header_value = |name: &str| {
+        model
+            .headers
+            .iter()
+            .rev()
+            .find(|(k, _)| k.eq_ignore_ascii_case(name))
+            .map(|(_, v)| v.as_str())
+    };
+    assert_eq!(header_value("x-tenant"), Some("team-a"));
+    assert_eq!(header_value("x-shared"), Some("from-model"));
+    assert_eq!(header_value("x-model-tag"), Some("sonnet"));
+
+    // 3. Session rename persists title into .meta.json without clobbering existing fields.
+    let sessions_dir = home.join("sessions");
+    fs::create_dir_all(&sessions_dir).unwrap();
+    let session_id = "01a259ec-ec89-7000-8000-000000000001";
+    let transcript = sessions_dir.join(format!("{session_id}.jsonl"));
+    let meta_path = sessions_dir.join(format!("{session_id}.meta.json"));
+    let header = serde_json::json!({
+        "record": "header",
+        "version": 3,
+        "id": session_id,
+        "created_at": 1000,
+        "cwd": cwd.to_string_lossy(),
+    });
+    fs::write(&transcript, format!("{header}\n")).unwrap();
+    write_json(
+        &meta_path,
+        &json!({
+            "session_id": session_id,
+            "archived": false,
+            "custom_keep": "yes"
+        }),
+    );
+
+    let title = jimu::session::update_session_title(&transcript, session_id, "  Fix   cache  bug ")
+        .unwrap();
+    assert_eq!(title, "Fix cache bug");
+
+    let saved: Value = serde_json::from_str(&fs::read_to_string(&meta_path).unwrap()).unwrap();
+    assert_eq!(saved["title"], "Fix cache bug");
+    assert_eq!(saved["custom_keep"], "yes");
+
+    let scanned = jimu::session::scan_session_records(&sessions_dir, Some(&cwd), false);
+    assert_eq!(scanned.len(), 1);
+    assert_eq!(scanned[0].title.as_deref(), Some("Fix cache bug"));
+}

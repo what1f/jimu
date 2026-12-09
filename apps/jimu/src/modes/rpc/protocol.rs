@@ -82,6 +82,9 @@ pub enum RpcCommand {
         #[serde(alias = "enabled")]
         fast: bool,
     },
+    SetSessionName {
+        name: String,
+    },
     SetContext {
         name: String,
         text: String,
@@ -171,6 +174,7 @@ impl RpcCommand {
             Self::GetAvailableModels => "get_available_models",
             Self::SetThinkingLevel { .. } => "set_thinking_level",
             Self::SetFast { .. } => "set_fast",
+            Self::SetSessionName { .. } => "set_session_name",
             Self::SetContext { .. } => "set_context",
             Self::AppendContext { .. } => "append_context",
             Self::AppendMeta { .. } => "append_meta",
@@ -294,6 +298,8 @@ pub struct RpcStateData {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub session_file: Option<String>,
     pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
     pub leaf_id: Option<String>,
     pub cwd: String,
     pub auto_compaction_enabled: bool,

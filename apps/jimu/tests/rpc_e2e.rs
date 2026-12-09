@@ -725,6 +725,17 @@ async fn rpc_full_lifecycle_over_stdio_pipes() {
         .await;
     assert_eq!(proc.read_response_for("f1").await.0["success"], true);
 
+    proc.send_json(&json!({ "id": "rn1", "type": "set_session_name", "name": "  RPC   Session " }))
+        .await;
+    let (rn1_resp, _) = proc.read_response_for("rn1").await;
+    assert_eq!(rn1_resp["success"], true);
+    assert_eq!(rn1_resp["data"]["name"], "RPC Session");
+
+    proc.send_json(&json!({ "id": "st_rn", "type": "get_state" }))
+        .await;
+    let (st_rn_resp, _) = proc.read_response_for("st_rn").await;
+    assert_eq!(st_rn_resp["data"]["session_name"], "RPC Session");
+
     proc.send_json(&json!({ "id": "ac1", "type": "set_auto_compaction", "enabled": false }))
         .await;
     assert_eq!(

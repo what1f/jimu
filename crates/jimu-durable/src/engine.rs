@@ -53,6 +53,7 @@ pub struct DurableEngineConfig {
     pub max_tokens: Option<u32>,
     pub cache_retention: CacheRetention,
     pub headers: Vec<(String, Option<String>)>,
+    pub metadata: Map<String, Value>,
     pub sampling_params: Map<String, Value>,
 }
 
@@ -71,6 +72,7 @@ impl Default for DurableEngineConfig {
             max_tokens: None,
             cache_retention: CacheRetention::default(),
             headers: Vec::new(),
+            metadata: Map::new(),
             sampling_params: Map::new(),
         }
     }
@@ -2192,6 +2194,7 @@ impl DurableEngine {
             cache_retention: self.config.cache_retention,
             session_id: Some(conv.session_id.clone()),
             headers: self.config.headers.clone(),
+            metadata: self.config.metadata.clone(),
             sampling_params: self.config.sampling_params.clone(),
             cancel,
         }

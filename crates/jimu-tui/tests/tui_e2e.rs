@@ -3937,6 +3937,82 @@ fn question_mark_help_trigger_respects_leading_space_and_dismiss_cache_e2e() {
 }
 
 #[test]
+fn file_links_underline_only_with_platform_modifier() {
+    let dir = std::env::temp_dir().join(format!("jimu-tui-link-{}", std::process::id()));
+    let _ = std::fs::create_dir_all(&dir);
+    let file_path = dir.join("demo.rs");
+    std::fs::write(&file_path, "fn main() {}\n").unwrap();
+    let file_url = url::Url::from_file_path(&file_path).unwrap().to_string();
+
+    let harness = Arc::new(ComposerHarness::new());
+    let app = TuiApp::new(
+        harness.clone(),
+        TuiAppConfig {
+            directory: Some(dir.clone()),
+            screen_mode: ScreenMode::Fullscreen,
+            theme_kind: ThemeKind::Dark,
+            ..Default::default()
+        },
+    );
+    let mut ui = TestUi::start(app);
+
+    harness.emit(TuiEvent::TurnStarted);
+    harness.emit(TuiEvent::TextDelta {
+        block_index: 0,
+        delta: format!("See [demo.rs]({file_url}) for details."),
+    });
+    harness.emit(TuiEvent::AssistantMessageEnd { error: None });
+    harness.emit(TuiEvent::TurnEnded);
+    ui.settle();
+
+    // Locate "demo.rs" in the rendered frame buffer.
+    let link_pos = ui.find("demo.rs");
+
+    // 1. Default render & plain hover: file link is NOT underlined.
+    ui.mouse(link_pos, MouseEventKind::Moved);
+    assert!(
+        !ui.frame.borrow()[(link_pos.x, link_pos.y)]
+            .style()
+            .add_modifier
+            .contains(ratatui::style::Modifier::UNDERLINED),
+        "file link must not be underlined without platform modifier"
+    );
+
+    // 2. Hover while holding platform modifier (Cmd on macOS, Ctrl elsewhere): underlined.
+    #[cfg(target_os = "macos")]
+    let link_mod = KeyModifiers::SUPER;
+    #[cfg(not(target_os = "macos"))]
+    let link_mod = KeyModifiers::CONTROL;
+
+    ui.send(Event::Mouse(MouseEvent {
+        kind: MouseEventKind::Moved,
+        column: link_pos.x,
+        row: link_pos.y,
+        modifiers: link_mod,
+    }));
+    assert!(
+        ui.frame.borrow()[(link_pos.x, link_pos.y)]
+            .style()
+            .add_modifier
+            .contains(ratatui::style::Modifier::UNDERLINED),
+        "file link must show underline when hovering with platform modifier"
+    );
+
+    // 3. Releasing modifier removes underline again.
+    ui.mouse(link_pos, MouseEventKind::Moved);
+    assert!(
+        !ui.frame.borrow()[(link_pos.x, link_pos.y)]
+            .style()
+            .add_modifier
+            .contains(ratatui::style::Modifier::UNDERLINED),
+        "file link underline must clear once platform modifier is released"
+    );
+
+    ui.stop();
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn split_sgr_mouse_bytes_do_not_abort_running_turn_or_leak_into_composer() {
     use jimu_tui::engine::input::{
         ESCAPE_TIMEOUT, SEQUENCE_TIMEOUT, TerminalInput, TerminalInputParser,

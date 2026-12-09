@@ -489,6 +489,48 @@ impl TuiApp {
                 );
             }
             if let Some(frame) = &self.hits.transcript {
+                let hovered_file_link = self
+                    .mouse
+                    .link_modifier_held()
+                    .then_some(self.mouse.pos)
+                    .flatten()
+                    .filter(|&(col, row)| {
+                        self.hits.dropdown.as_ref().is_none_or(|dropdown| {
+                            !dropdown
+                                .panel
+                                .contains(ratatui::layout::Position::new(col, row))
+                        })
+                    });
+                for link in frame.link_map.links() {
+                    if !matches!(link.target, LinkTarget::File(_)) {
+                        continue;
+                    }
+                    let active =
+                        hovered_file_link.is_some_and(|(col, row)| link.contains(col, row));
+                    for rect in &link.rects {
+                        for row in rect.y..rect.bottom() {
+                            for col in rect.x..rect.right() {
+                                if self.hits.dropdown.as_ref().is_some_and(|dropdown| {
+                                    dropdown
+                                        .panel
+                                        .contains(ratatui::layout::Position::new(col, row))
+                                }) {
+                                    continue;
+                                }
+                                if let Some(cell) = buf.cell_mut((col, row)) {
+                                    let style = if active {
+                                        cell.style()
+                                            .add_modifier(ratatui::style::Modifier::UNDERLINED)
+                                    } else {
+                                        cell.style()
+                                            .remove_modifier(ratatui::style::Modifier::UNDERLINED)
+                                    };
+                                    cell.set_style(style);
+                                }
+                            }
+                        }
+                    }
+                }
                 drawing.links = frame
                     .link_map
                     .links()

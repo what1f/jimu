@@ -171,12 +171,24 @@ pub enum AnthropicThinkingMode {
     ManualBudget,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptCacheKeyMode {
+    Auto,
+    Enabled,
+    Disabled,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub struct ModelCompat {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_tokens_field: Option<MaxTokensField>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub anthropic_thinking: Option<AnthropicThinkingMode>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub send_session_id: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prompt_cache_key: Option<PromptCacheKeyMode>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -225,10 +237,18 @@ pub const DEFAULT_CONTEXT_WINDOW: u32 = 200_000;
 /// Default maximum output tokens for [`Model::new`].
 pub const DEFAULT_MAX_OUTPUT_TOKENS: u32 = 256_000;
 
-/// The `user-agent` every model request carries, `jimu/<version>`: the name a
-/// local gateway (magpie, a relay's log) tells this engine's requests by. A
-/// model's own `user-agent` header replaces it.
-pub const USER_AGENT: &str = concat!("jimu/", env!("CARGO_PKG_VERSION"));
+/// The `user-agent` every model request carries, `jimu/<version> (<os>; <arch>)`:
+/// the name a local gateway (magpie, a relay's log) tells this engine's requests by.
+/// A model's or request's own `user-agent` header replaces it.
+pub const USER_AGENT: &str = concat!(
+    "jimu/",
+    env!("CARGO_PKG_VERSION"),
+    " (",
+    env!("JIMU_TARGET_OS"),
+    "; ",
+    env!("JIMU_TARGET_ARCH"),
+    ")"
+);
 
 impl Model {
     pub fn new(
@@ -692,6 +712,7 @@ pub struct SimpleStreamOptions {
     pub cache_retention: CacheRetention,
     pub session_id: Option<String>,
     pub headers: Vec<(String, Option<String>)>,
+    pub metadata: Map<String, Value>,
     pub sampling_params: Map<String, Value>,
     pub cancel: CancelToken,
 }

@@ -93,7 +93,7 @@ pub async fn run_example(workspace: &std::path::Path, api_key: String) -> Result
 }
 ```
 
-> **冷会话按需分页提示**：使用 `JsonlSessionStore` 时，`SessionManager` / `KitSession` 会在压缩及回合落稳后自动驱逐冷/已落盘消息体，通过字节偏移按需水合。高频只读查询优先使用零克隆接口（`has_messages()`、`entry_count()`、`usage_summary()`、`context_usage()`、`entries_since(id)`、`active_branch_since(id)`），避免不必要的全量 `entries()` 读盘。
+> **冷会话按需分页提示**：使用 `JsonlSessionStore` 时，`SessionManager` / `KitSession` 会在压缩及回合落稳后自动驱逐冷/已落盘消息体，通过字节偏移按需水合。高频只读查询优先使用零克隆接口（`has_messages()`、`entry_count()`、`usage_summary()`、`context_usage()`、`entries_since(id)`、`active_branch_since(id)`），避免不必要的全量 `entries()` 读盘。会话显示名可通过 `session.set_session_name("...")` 与 `session.session_name()` 读写（追加 `session_info` 条目，不影响 Prompt Cache）。
 
 ---
 

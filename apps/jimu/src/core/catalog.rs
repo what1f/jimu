@@ -101,6 +101,7 @@ impl ProviderStore {
                 api_key_env: None,
                 models: Vec::new(),
                 server_tools: Vec::new(),
+                headers: BTreeMap::new(),
                 disabled: false,
                 discover_models: true,
                 model_cache_ttl_secs: None,
@@ -124,6 +125,7 @@ impl ProviderStore {
                 thinking_levels: (!levels.is_empty()).then_some(levels),
                 cost: None,
                 compat: None,
+                headers: BTreeMap::new(),
             };
             if let Some(manual) = route
                 .models

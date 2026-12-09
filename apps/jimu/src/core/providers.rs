@@ -161,6 +161,8 @@ pub enum CustomModel {
         cost: Option<ModelCost>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         compat: Option<ModelCompat>,
+        #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+        headers: Headers,
     },
 }
 
@@ -196,6 +198,8 @@ pub struct ProviderRoute {
     pub models: Vec<CustomModel>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub server_tools: Vec<serde_json::Map<String, Value>>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub headers: Headers,
     #[serde(default, skip_serializing_if = "is_false")]
     pub disabled: bool,
 }
@@ -210,6 +214,7 @@ pub struct ResolvedRoute {
     pub api_key_env: Option<String>,
     pub models: Vec<CustomModel>,
     pub server_tools: Vec<serde_json::Map<String, Value>>,
+    pub headers: Headers,
     pub disabled: bool,
 }
 
@@ -469,6 +474,7 @@ impl ProviderStore {
                             .unwrap_or_default(),
                         api_key_env: route.api_key_env,
                         server_tools: route.server_tools,
+                        headers: route.headers,
                         models: route.models,
                         disabled: true,
                     },
@@ -505,6 +511,7 @@ impl ProviderStore {
                     base_url,
                     api_key_env: route.api_key_env,
                     server_tools: route.server_tools,
+                    headers: route.headers,
                     models: route.models,
                     disabled: false,
                 },
@@ -951,6 +958,14 @@ impl ProviderStore {
         });
         model.cost = ModelCost::default();
 
+        if let Some(route) = route {
+            for (k, v) in &route.headers {
+                if !k.trim().is_empty() {
+                    model.headers.push((k.clone(), v.clone()));
+                }
+            }
+        }
+
         if let Some(CustomModel::Spec {
             name,
             context_window,
@@ -959,6 +974,7 @@ impl ProviderStore {
             supports_reasoning,
             cost,
             compat,
+            headers,
             ..
         }) = route.and_then(|r| r.models.iter().find(|spec| spec.id() == id))
         {
@@ -982,6 +998,11 @@ impl ProviderStore {
             }
             if let Some(compat) = compat {
                 model.compat = Some(compat.clone());
+            }
+            for (k, v) in headers {
+                if !k.trim().is_empty() {
+                    model.headers.push((k.clone(), v.clone()));
+                }
             }
         }
 
@@ -1341,6 +1362,8 @@ impl StreamProvider for AuthStreamProvider {
                             store.api_key(&resolved, &*transport, &options.cancel).await;
                     }
                     resolved.headers.extend(headers);
+                } else {
+                    resolved.headers.clear();
                 }
                 let stream = provider.stream(&resolved, &context, options);
                 drop(context);

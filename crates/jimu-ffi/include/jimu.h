@@ -284,6 +284,13 @@ JimuStatus jimu_session_append_meta(
     char **out_error
 );
 
+JimuStatus jimu_session_set_name(
+    JimuSession *session,
+    const char *name,
+    char **out_normalized,
+    char **out_error
+);
+
 JimuStatus jimu_session_set_system_prompt(
     JimuSession *session,
     const char *prompt,

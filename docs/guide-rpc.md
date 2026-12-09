@@ -20,7 +20,7 @@ jimu --mode rpc \
   - `"type": "response"`：对应某条输入命令的同步确认或查询结果（原样回传 `"id"`、`"command"`、`"success"`、`"data"` / `"error"`）；
   - 流式会话事件：回合执行期间实时推送的 `agent_start`、`message_update`（含 `text_delta` / `thinking_delta` / `toolcall_delta`）、`tool_execution_start`、`tool_execution_end`、`agent_end`、`compaction_start` / `compaction_end`、`hook_error` 等事件；
   - `"type": "approval_request"`：当宿主通过 `set_approval_enabled` 开启双向审批后，CLI 在执行需审批的工具或远程 MCP 审批前主动发出的异步请求，等待宿主通过 `approval_response` 回复。
-- **单次命令行模式与全局配置**：若只需跑一轮非交互任务，可直接用 `jimu -p "你的问题"`（或配合 `--mode json` 输出 JSONL 事件流；失败或报错时向 `stderr` 输出原因并以非 0 状态码退出）。`jimu -p`、`--mode text|json` 与 `jimu rpc` 统一读取全局 `~/.jimu/providers.json`（`base_url`、`api`、`api_key_env`、`models`）与 `~/.jimu/auth.json`，优先级为 `CLI 参数 > providers.json > 内置接入预设`。
+- **单次命令行模式与全局配置**：若只需跑一轮非交互任务，可直接用 `jimu -p "你的问题"`（或配合 `--mode json` 输出 JSONL 事件流；失败或报错时向 `stderr` 输出原因并以非 0 状态码退出）。`jimu -p`、`--mode text|json` 与 `jimu rpc` 统一读取全局 `~/.jimu/providers.json`（`base_url`、`api`、`api_key_env`、`headers`、`models`）与 `~/.jimu/auth.json`，优先级为 `CLI 参数 > providers.json > 内置接入预设`。默认思考档位为 `high`（不支持思考的模型自动回退到 `off`）。
 - RPC 和单次执行依次读取用户、项目、本地和显式 `--settings <file|json>`。CLI 参数优先级最高。用 `--fast on` 或 `--fast off` 覆盖启动配置；RPC 的 `set_fast` 仍接收布尔值。`--setting-sources` 过滤前三层，`-e/--env KEY=VALUE` 覆盖会话环境。未信任时跳过项目和本地设置，警告写到 stderr。可传 `--trust-project` 单次加载。见 [配置手册](../apps/jimu/docs/customization.md)。
 - 四个模式默认开启 11 个工具，包括 `exec`、`sleep` 和 `monitor`。用 `--tools=-exec` 移除脚本编排，普通名替换工具集，`--no-tools` 清空内置工具。内置工具、`command_tools` 或 MCP 启用时还会注册 `tool_search` 和 `call_tool`。MCP 支持各层 `mcp_servers` 及 `--mcp-config`、`--mcp-server`；`hooks` 对标 Claude Code 协议支持 12 个单会话事件（`SessionStart`、`SessionEnd`、`UserPromptSubmit`、`PreToolUse`、`PostToolUse`、`PostToolUseFailure`、`PermissionRequest`、`PreCompact`、`PostCompact`、`Stop`、`StopFailure`、`Notification`）与 `async: true` 后台执行。
 - **Skills 自动热加载与默认展开**：每轮 `prompt`、`steer`/`follow_up` 与 `jimu -p` 前自动重扫 Skills 目录，对显式引用的 `/<skill> [args]` 与 `$<skill>` 自动以隐藏 `is_meta` 上下文展开 `SKILL.md` 正文（支持 `$ARGUMENTS` / `$1` 替换），中途增删、移动或软链重定向时自动追加 `# Skills changed` 增量而不破坏前缀缓存。
@@ -58,14 +58,16 @@ Responses / Codex Responses 的请求阶段追加到 `$JIMU_HOME/model-network.l
 - `set_context` 同名同值自动去重，仅在内容变化时于下一轮前作为 `<system-reminder>` 追加，不破坏已有前缀缓存。
 - `prompt` / `steer` / `follow_up` 携带 `"isMeta": true`（或使用 `append_context` / `append_meta`）时，消息对模型正常可见但标记 `"is_meta": true`（隐藏插话不发 `steered` 事件）；调用 `get_messages` 传 `"includeMeta": false` 可直接获取过滤掉系统注入后的纯对话列表。
 
-### 会话树、分叉、热重载与上下文压缩
+### 会话树、重命名、分叉、热重载与上下文压缩
 ```json
 {"id":"9","type":"compact","customInstructions":"保留所有文件路径和未解决报错"}
-{"id":"10","type":"get_tree"}
-{"id":"11","type":"fork","entryId":"entry_01..."}
-{"id":"12","type":"switch_session","sessionPath":"/path/to/another.jsonl"}
-{"id":"13","type":"reload"}
+{"id":"10","type":"set_session_name","name":"重构认证模块"}
+{"id":"11","type":"get_tree"}
+{"id":"12","type":"fork","entryId":"entry_01..."}
+{"id":"13","type":"switch_session","sessionPath":"/path/to/another.jsonl"}
+{"id":"14","type":"reload"}
 ```
+- `set_session_name` 追加标准 `session_info` 条目并同步更新 `.meta.json` 侧车（`get_state` 返回当前 `session_name`）。
 - `compact` 为异步可取消任务：执行期间仍可发送 `{"type":"abort"}` 立即中断压缩，不会阻塞 RPC 控制循环。
 - `reload` 在空闲态重新读取配置，热更新 `command_tools`、`hooks`、Skills，并同步刷新后续新会话的 `mcp_servers`、模型凭据与代理传输配置。
 

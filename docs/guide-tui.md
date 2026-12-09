@@ -119,13 +119,13 @@ async fn run_jimu_tui(
   - `Shift+Tab`：循环切换权限模式（补全下拉打开时用于反向导航）
   - `Alt+T`：循环切换思考强度；`Alt+P`：打开模型选择器
   - `Ctrl+O`：展开/折叠全部工具与思考块；`Ctrl+R`：输入历史搜索；`Ctrl+G`：外置编辑器；`Ctrl+S` / `Alt+S`：暂存/恢复草稿
-  - 全屏对话区内，点击标题可切换展开状态；工具或思考块展开后，单击其内容也能收起，不需要滚回标题。拖选文字和点击链接仍按原有方式处理。
+  - 全屏对话区内，点击标题可切换展开状态；工具或思考块展开后，单击其内容也能收起，不需要滚回标题。拖选文字正常生效；文件链接需按住 `Cmd`（macOS）/ `Ctrl`（Windows/Linux）悬停显示下划线后点击才触发跳转，避免普通单击误触。
   - `Enter` 发送/插话、`Shift+Enter` / `Alt+Enter` / `Ctrl+J` / `\`+`Enter` 换行、`Ctrl+Enter` 排队 `follow_up`、`Alt+M` 切换持久多行、`Tab` 补全
 - **内置 Slash Commands、Skills 与高亮**：
   - 严格行首 `/` 触发命令与 Skill（保留前导空格；多段/带点绝对路径或已存在的单段路径自动放行作为普通消息；真实拼错给出编辑距离 ≤ 2 的相近命令提示）；粘贴事件主动关闭补全不打断输入。
   - 行首 `/` 下拉同时合并内置/宿主命令与动态发现的 Skills（`/<skill-name>`，重名时支持 `/skill:<name>`），行首与句中显式引用（`/<skill>` / `$<skill>`）统一由 `jimu-kit` 内核以隐藏 `is_meta` 消息自动展开 `SKILL.md` 正文（支持 `$ARGUMENTS` / `$1` 参数替换），输入框、插话队列、已发送记录与 `resume` 回放始终只展示技能名称与原始输入；输入 `/model `、`/effort `、`/permissions `、`/theme `、`/fast ` 及任意实现 `SlashCommand::completions` 的宿主命令均支持参数 Inline 模糊补全；输入框内所有已识别的 `/command`、`/skill` 与 `$skill` 均以主题强调色实时高亮。
   - `/model`（`Alt+P`）打开组合选择器：上方可搜索模型列表（`↑`/`↓`），下方 Effort 进度条（`←`/`→` 或鼠标点选），回车应用选择。TUI 仅将用户更改的偏好字段写入 `~/.jimu/settings.json`。
-  - 会话：`/new`（别名 `/clear`，新建会话）、`/resume`、`/rewind [user|all]`（别名 `/tree [user|all]`）、`/export [path]`、`/exit`（别名 `/quit`）
+  - 会话：`/new`（别名 `/clear`，新建会话）、`/rename <name>`（重命名当前会话并写入 `.meta.json`）、`/resume`、`/rewind [user|all]`（别名 `/tree [user|all]`）、`/export [path]`、`/exit`（别名 `/quit`）
   - 模型与权限：`/model [provider/id]`、`/effort`（别名 `/thinking`）、`/fast [on|off]`、`/compact`、`/context`、`/permissions`
   - 输入与历史：`/multiline`、`/edit`、`/history`
   - 扩展与界面：`/skills`、`/mcp`、`/reload`（热重载 Command Tools、Hooks、`status_line` 与自定义 JSON 主题）、`/copy`、`/theme`、`/help`（别名 `/hotkeys`）

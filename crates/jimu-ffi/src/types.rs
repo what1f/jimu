@@ -201,6 +201,8 @@ pub struct FfiHttpRequestHead {
 #[derive(Debug, Clone, Serialize)]
 pub struct FfiSessionInfo {
     pub session_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub session_name: Option<String>,
     pub leaf_id: Option<String>,
     pub model: Model,
     pub thinking_level: ThinkingLevel,

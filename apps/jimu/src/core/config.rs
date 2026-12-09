@@ -100,7 +100,7 @@ impl Default for ResolvedConfig {
     fn default() -> Self {
         Self {
             model: None,
-            thinking: ThinkingLevel::Off,
+            thinking: ThinkingLevel::High,
             fast: false,
             initial_mode: "default".into(),
             system_prompt: None,
