@@ -592,6 +592,9 @@ pub struct KitSession {
     pause_background_on_error: bool,
     inbox: BackgroundInbox,
     compacting: Arc<AtomicBool>,
+    /// True when `SessionManager` is disk-backed and `Agent`'s in-memory message list has been
+    /// cleared while idle; rehydrated transparently from JSONL before the next turn or read.
+    agent_dehydrated: Arc<AtomicBool>,
     auto_compact_guard: Arc<AutoCompactionGuard>,
     had_deferred_catalog: Mutex<bool>,
     initial_model: Model,
@@ -617,6 +620,7 @@ struct KitRuntime {
     auto_reload_skills: bool,
     known_skills: Arc<Mutex<SkillContextState>>,
     compacting: Arc<AtomicBool>,
+    agent_dehydrated: Arc<AtomicBool>,
     auto_compact_guard: Arc<AutoCompactionGuard>,
     api_key: Arc<Mutex<Option<String>>>,
     get_api_key: Option<ApiKeyResolver>,
@@ -768,7 +772,12 @@ impl KitSession {
         }
 
         let mut session_manager = SessionManager::open(store, session_cfg)?;
-        let mut reconstructed = session_manager.reconstruct_context();
+        let disk_backed = session_manager.is_disk_backed();
+        let mut reconstructed = if disk_backed {
+            session_manager.reconstruct_metadata()
+        } else {
+            session_manager.reconstruct_context()
+        };
         let session_id = session_manager.session_id().to_string();
 
         // For any already-started persisted session with a SystemBaseline (including an empty
@@ -813,7 +822,11 @@ impl KitSession {
                     frozen.iter().map(|tool| tool.definition()).collect();
                 session_manager
                     .append_system_baseline(&reconstructed.system_prompt, updated_defs)?;
-                reconstructed = session_manager.reconstruct_context();
+                reconstructed = if disk_backed {
+                    session_manager.reconstruct_metadata()
+                } else {
+                    session_manager.reconstruct_context()
+                };
             }
             let has_gateway = frozen.iter().any(|t| {
                 let name = t.definition().name;
@@ -892,9 +905,13 @@ impl KitSession {
             had_deferred_catalog = true;
         }
 
-        // Active messages are already extracted into `reconstructed` for `Agent`; evict disk-backed
-        // message payloads from `SessionManager` so active history is never duplicated 2× in RAM.
+        // Active messages are either dehydrated on disk (`disk_backed`) or extracted into
+        // `reconstructed` for in-memory `Agent`; evict any remaining disk-backed payloads from
+        // `SessionManager` and release transient open-time heap pages.
         session_manager.evict_disk_backed_messages();
+        if disk_backed && has_started {
+            crate::reclaim_allocator_memory();
+        }
 
         let session = Arc::new(Mutex::new(session_manager));
         let auto_compact_guard = Arc::new(AutoCompactionGuard::new());
@@ -947,6 +964,7 @@ impl KitSession {
             pause_background_on_error: config.pause_background_on_error,
             inbox: BackgroundInbox::default(),
             compacting: Arc::new(AtomicBool::new(false)),
+            agent_dehydrated: Arc::new(AtomicBool::new(disk_backed)),
             auto_compact_guard,
             had_deferred_catalog: Mutex::new(had_deferred_catalog),
             initial_model,
@@ -1063,11 +1081,60 @@ impl KitSession {
     }
 
     pub fn messages(&self) -> Vec<AgentMessage> {
+        if self.agent_dehydrated.load(Ordering::Acquire) {
+            return self
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reconstruct_context()
+                .messages;
+        }
         self.agent.messages()
     }
 
     pub fn visible_messages(&self) -> Vec<AgentMessage> {
+        if self.agent_dehydrated.load(Ordering::Acquire) {
+            return self
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .reconstruct_context()
+                .messages
+                .into_iter()
+                .filter(|m| !m.is_meta())
+                .collect();
+        }
         self.agent.visible_messages()
+    }
+
+    /// Return the active LLM-visible message count in O(1)/O(branch) without hydrating or cloning
+    /// heavyweight message payloads.
+    pub fn message_count(&self) -> usize {
+        if self.agent_dehydrated.load(Ordering::Acquire) {
+            return self
+                .session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .active_window_message_count();
+        }
+        self.agent.message_count()
+    }
+
+    /// Stream visible active messages one at a time without buffering all heavyweight payloads
+    /// (such as multi-MB base64 images) in RAM simultaneously.
+    pub fn visit_visible_messages(&self, mut on_message: impl FnMut(AgentMessage)) {
+        if self.agent_dehydrated.load(Ordering::Acquire) {
+            let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            session.visit_active_messages(|msg| {
+                if !msg.is_meta() {
+                    on_message(msg);
+                }
+            });
+            return;
+        }
+        for msg in self.agent.visible_messages() {
+            on_message(msg);
+        }
     }
 
     pub fn model(&self) -> Model {
@@ -1173,13 +1240,23 @@ impl KitSession {
     }
 
     /// Reconstruct the effective non-secret model routing metadata on the active branch
-    /// (seeded from `SessionHeader.initial_model` and updated by branch `ModelChange` entries).
+    /// (seeded from `SessionHeader.initial_model` and updated by branch `ModelChange` entries)
+    /// without hydrating any disk-backed message payloads.
     pub fn reconstructed_model_metadata(&self) -> Option<SessionModelMetadata> {
         self.session
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .reconstruct_context()
+            .reconstruct_metadata()
             .model_metadata
+    }
+
+    /// Return all `ModelChange` metadata entries along the active branch without hydrating any
+    /// disk-backed message payloads.
+    pub fn active_branch_model_changes(&self) -> Vec<SessionModelMetadata> {
+        self.session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .active_branch_model_changes()
     }
 
     fn with_idle_mutation<R>(
@@ -1201,6 +1278,9 @@ impl KitSession {
         system_prompt: &str,
         tools: &[ToolDefinition],
     ) -> Result<(), KitError> {
+        if self.agent_dehydrated.load(Ordering::Acquire) {
+            return Ok(());
+        }
         let mut messages = self.agent.messages();
         if let Some(AgentMessage::Llm(Message::System(sys))) = messages.first_mut() {
             sys.content = system_prompt.to_string();
@@ -1664,7 +1744,7 @@ impl KitSession {
         let prompt = self.agent.system_prompt();
         {
             let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
-            let baseline_tools = session.reconstruct_context().tools;
+            let baseline_tools = session.reconstruct_metadata().tools;
             // Align tool order to persisted SystemBaseline when reopening so prompt-cache prefix stays byte-identical.
             if !baseline_tools.is_empty() {
                 let order: HashMap<&str, usize> = baseline_tools
@@ -1705,10 +1785,15 @@ impl KitSession {
         resolve_model: impl FnOnce(Option<&SessionModelMetadata>) -> Option<Model>,
     ) -> Result<(), KitError> {
         self.with_idle_mutation(|| {
-            let reconstructed = {
+            let (reconstructed, disk_backed) = {
                 let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
                 session.fork(entry_id)?;
-                let reconstructed = session.reconstruct_context();
+                let disk_backed = session.is_disk_backed();
+                let reconstructed = if disk_backed {
+                    session.reconstruct_metadata()
+                } else {
+                    session.reconstruct_context()
+                };
                 self.instructions
                     .lock()
                     .unwrap_or_else(|e| e.into_inner())
@@ -1721,11 +1806,18 @@ impl KitSession {
                         .get(SKILLS_CONTEXT_NAME)
                         .map(String::as_str),
                 );
-                reconstructed
+                session.evict_disk_backed_messages();
+                (reconstructed, disk_backed)
             };
             self.deferred_registry.clear_seen_schemas();
             self.agent.set_system_prompt(&reconstructed.system_prompt)?;
-            self.agent.replace_messages(reconstructed.messages)?;
+            if disk_backed {
+                self.agent.replace_messages(Vec::new())?;
+                self.agent_dehydrated.store(true, Ordering::Release);
+            } else {
+                self.agent.replace_messages(reconstructed.messages)?;
+                self.agent_dehydrated.store(false, Ordering::Release);
+            }
             let (target_thinking, target_fast) = reconstructed
                 .thinking
                 .unwrap_or((self.initial_thinking_level, self.initial_fast));
@@ -1735,6 +1827,9 @@ impl KitSession {
                 .unwrap_or_else(|| self.initial_model.clone());
             self.agent.set_model(target_model)?;
             self.auto_compact_guard.reset();
+            if disk_backed {
+                crate::reclaim_allocator_memory();
+            }
             Ok(())
         })
     }
@@ -1798,6 +1893,7 @@ impl KitSession {
                             })
                             .await
                     };
+                    runtime.dehydrate_idle_memory();
                     drop(activity);
                     let _ = tx.send(result);
                 }))
@@ -2036,6 +2132,15 @@ impl KitSession {
         self.begin_prompt_stream(None, origin)
     }
 
+    /// Detached (`'static`) variant of [`Self::run_background_turn`] for spawned driver tasks.
+    pub fn run_background_turn_owned(&self) -> Result<Option<KitEventStream<'static>>, KitError> {
+        if self.agent.is_running() {
+            return Err(KitError::Busy);
+        }
+        let origin = KitTurnOrigin::Background;
+        self.begin_prompt_stream(None, origin)
+    }
+
     /// Start a foreground turn from the next queued steering (priority) or follow-up batch while
     /// idle. Returns `Ok(None)` when no inputs are queued, or `Err(KitError::Busy)` when running.
     pub fn run_queued_turn_stream(&self) -> Result<Option<KitEventStream<'_>>, KitError> {
@@ -2104,6 +2209,7 @@ impl KitSession {
             auto_reload_skills: self.auto_reload_skills,
             known_skills: Arc::clone(&self.known_skills),
             compacting: Arc::clone(&self.compacting),
+            agent_dehydrated: Arc::clone(&self.agent_dehydrated),
             auto_compact_guard: Arc::clone(&self.auto_compact_guard),
             api_key: Arc::clone(&self.api_key),
             get_api_key: self.get_api_key.clone(),
@@ -2220,8 +2326,36 @@ impl KitRuntime {
             // next independent prompt.
             let _ = self.agent.drain_steering();
         }
+        self.dehydrate_idle_memory();
         activity.complete(succeeded);
         res.map(|(messages, _)| messages)
+    }
+
+    fn ensure_agent_hydrated(&self) -> Result<(), KitError> {
+        if !self.agent_dehydrated.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let messages = self
+            .session
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .reconstruct_context()
+            .messages;
+        self.agent.replace_messages(messages)?;
+        self.agent_dehydrated.store(false, Ordering::Release);
+        Ok(())
+    }
+
+    fn dehydrate_idle_memory(&self) {
+        let disk_backed = {
+            let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+            session.evict_disk_backed_messages();
+            session.is_disk_backed()
+        };
+        if disk_backed && self.agent.replace_messages(Vec::new()).is_ok() {
+            self.agent_dehydrated.store(true, Ordering::Release);
+        }
+        crate::reclaim_allocator_memory();
     }
 
     async fn drive_prompt_inner(
@@ -2750,6 +2884,8 @@ impl KitRuntime {
             return Ok(None);
         }
 
+        self.ensure_agent_hydrated()?;
+
         let (mut prompt_messages, flushed_events) =
             self.flush_context_with_events(skill_expansion.as_deref())?;
         if let Some(tx) = tx {
@@ -3058,6 +3194,7 @@ impl KitRuntime {
         }
 
         self.agent.replace_messages(reconstructed.messages)?;
+        self.agent_dehydrated.store(false, Ordering::Release);
         self.auto_compact_guard.record_success();
 
         let end_event = SessionEvent::CompactionEnd {

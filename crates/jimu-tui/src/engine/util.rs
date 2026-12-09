@@ -4,12 +4,28 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+static ALLOCATOR_RECLAIM_HOOK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Register an optional host-level allocator reclamation callback (such as `mi_collect(true)` in
+/// standalone binaries using a custom global allocator).
+pub fn register_allocator_reclaim_hook(hook: fn()) {
+    ALLOCATOR_RECLAIM_HOOK.store(hook as *mut (), Ordering::Release);
+}
+
 /// Hint the platform allocator to return unused freed heap pages back to the OS.
 ///
 /// On macOS, `libmalloc` retains freed `Malloc Small` magazine pages as dirty/reclaimable until
 /// pressure relief runs; calling this after releasing large caches (such as compiled `SyntaxSet`
 /// regexes or off-screen scrollback render caches) drops Physical Footprint immediately.
 pub fn reclaim_allocator_memory() {
+    let raw = ALLOCATOR_RECLAIM_HOOK.load(Ordering::Acquire);
+    if !raw.is_null() {
+        // SAFETY: Pointer was stored exclusively by `register_allocator_reclaim_hook` from a `fn()`.
+        let hook: fn() = unsafe { std::mem::transmute(raw) };
+        hook();
+    }
     #[cfg(target_os = "macos")]
     {
         unsafe extern "C" {

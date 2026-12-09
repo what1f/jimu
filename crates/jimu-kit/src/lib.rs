@@ -46,3 +46,45 @@ pub use skills::{
     Skill, SkillCatalog, SkillDiagnostic, SkillDiscoveryConfig, SkillEnableRule, SkillSelector,
 };
 pub use wakeup::{BackgroundEventSender, BackgroundInbox, BackgroundNotification, KitTurnOrigin};
+
+use std::sync::atomic::{AtomicPtr, Ordering};
+
+static ALLOCATOR_RECLAIM_HOOK: AtomicPtr<()> = AtomicPtr::new(std::ptr::null_mut());
+
+/// Register an optional host-level allocator reclamation callback (for example, `mimalloc`'s
+/// `mi_collect(true)` in a standalone CLI binary). Invoked alongside platform reclamation whenever
+/// [`reclaim_allocator_memory`] runs after session open, turn dehydration, or compaction.
+pub fn register_allocator_reclaim_hook(hook: fn()) {
+    ALLOCATOR_RECLAIM_HOOK.store(hook as *mut (), Ordering::Release);
+}
+
+/// Hint the active allocator to release unused freed heap pages back to the OS.
+pub fn reclaim_allocator_memory() {
+    let raw = ALLOCATOR_RECLAIM_HOOK.load(Ordering::Acquire);
+    if !raw.is_null() {
+        // SAFETY: Pointer was stored exclusively by `register_allocator_reclaim_hook` from a `fn()`.
+        let hook: fn() = unsafe { std::mem::transmute(raw) };
+        hook();
+    }
+    #[cfg(target_os = "macos")]
+    {
+        unsafe extern "C" {
+            fn malloc_zone_pressure_relief(zone: *mut std::ffi::c_void, goal: usize) -> usize;
+        }
+        // SAFETY: Passing NULL requests pressure relief across all malloc zones; goal = 0
+        // instructs libmalloc to release as many unused pages as possible.
+        unsafe {
+            let _ = malloc_zone_pressure_relief(std::ptr::null_mut(), 0);
+        }
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        unsafe extern "C" {
+            fn malloc_trim(pad: usize) -> std::ffi::c_int;
+        }
+        // SAFETY: Standard glibc hint to release free top-of-heap memory back to the kernel.
+        unsafe {
+            let _ = malloc_trim(0);
+        }
+    }
+}

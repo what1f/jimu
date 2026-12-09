@@ -46,11 +46,8 @@ fn find_active_branch_model(
         .header()
         .initial_model
         .filter(|m| m.provider == provider && m.model_id == model_id);
-    for entry in session.active_branch() {
-        if let Some(meta) = entry.payload.model_change_metadata()
-            && meta.provider == provider
-            && meta.model_id == model_id
-        {
+    for meta in session.active_branch_model_changes() {
+        if meta.provider == provider && meta.model_id == model_id {
             matched = Some(meta);
         }
     }
@@ -1234,10 +1231,9 @@ impl RpcRuntime {
         ) {
             upsert(&mut models, hdr_model);
         }
-        for entry in session.active_branch() {
-            if let Some(meta) = entry.payload.model_change_metadata()
-                && let Some(branch_model) =
-                    resolve_model_metadata(Some(&meta), &self.workspace.provider_store)
+        for meta in session.active_branch_model_changes() {
+            if let Some(branch_model) =
+                resolve_model_metadata(Some(&meta), &self.workspace.provider_store)
             {
                 upsert(&mut models, branch_model);
             }
@@ -1709,7 +1705,7 @@ impl RpcRuntime {
             leaf_id: session.leaf_id(),
             cwd: cwd.display().to_string(),
             auto_compaction_enabled: session.compaction_config().enabled,
-            message_count: session.messages().len(),
+            message_count: session.message_count(),
             pending_message_count,
             permission_mode: self.approval.permission_mode(),
             approval_enabled: self.approval.is_enabled(),

@@ -14,8 +14,8 @@ use crate::harness::{
     SkillSummary, SkillsCap, TasksCap, TuiEvent, TuiHarness, UsageStats, UserInput,
 };
 use events::{
-    KitEventTranslator, context_usage_to_snapshot, parts_to_user_input, queued_summary_to_item,
-    restore_history, usage_summary_to_stats, user_input_to_parts,
+    HistoryRestorer, KitEventTranslator, context_usage_to_snapshot, parts_to_user_input,
+    queued_summary_to_item, usage_summary_to_stats, user_input_to_parts,
 };
 use futures_channel::mpsc;
 use futures_core::Stream;
@@ -548,7 +548,13 @@ impl TuiHarness for JimuHarness {
     }
 
     fn initial_history(&self) -> Vec<HistoryMessage> {
-        restore_history(self.session().visible_messages())
+        let mut restorer = HistoryRestorer::default();
+        self.session().visit_visible_messages(|msg| {
+            restorer.push(msg);
+        });
+        let history = restorer.finish();
+        crate::engine::util::reclaim_allocator_memory();
+        history
     }
 
     fn initial_usage(&self) -> UsageStats {

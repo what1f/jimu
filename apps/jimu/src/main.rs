@@ -12,7 +12,27 @@ use rpc::runtime::RpcRuntime;
 use std::ffi::OsString;
 use std::process::ExitCode;
 
+#[cfg(not(target_arch = "wasm32"))]
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+#[cfg(not(target_arch = "wasm32"))]
+fn configure_allocator() {
+    fn collect_mimalloc() {
+        // SAFETY: `mi_collect(true)` is a thread-safe mimalloc C entry point that collects
+        // abandoned segments and immediately purges empty OS pages back to the kernel.
+        unsafe {
+            libmimalloc_sys::mi_collect(true);
+        }
+    }
+    jimu_kit::register_allocator_reclaim_hook(collect_mimalloc);
+    #[cfg(feature = "tui")]
+    jimu_tui::engine::util::register_allocator_reclaim_hook(collect_mimalloc);
+}
+
 fn main() -> ExitCode {
+    #[cfg(not(target_arch = "wasm32"))]
+    configure_allocator();
     // Capture and remove OSC7577_TOKEN while the process is still single-threaded so no worker
     // thread or spawned subprocess (shell tools, MCP servers, status line, external editor, etc.)
     // can ever inherit or abuse the terminal's program-resume token.

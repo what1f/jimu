@@ -818,8 +818,10 @@ impl Screen {
                 frame.set_cursor_position(cursor);
             }
         })?;
-        if app.mode == ScreenMode::Fullscreen {
-            app.history.state.evict_offscreen_render_caches();
+        if app.mode == ScreenMode::Fullscreen
+            && app.history.state.evict_offscreen_render_caches() > 0
+        {
+            crate::engine::util::reclaim_allocator_memory();
         }
         Ok(())
     }
@@ -887,8 +889,8 @@ impl Screen {
             self.mode = Some(app.mode);
             let area = term.viewport_area();
             let drawing = app.draw(term.current_buffer_mut(), area, &mut self.scratch, &tail);
-            if full {
-                app.history.state.evict_offscreen_render_caches();
+            if full && app.history.state.evict_offscreen_render_caches() > 0 {
+                crate::engine::util::reclaim_allocator_memory();
             }
             term.set_frame_links(&drawing.links);
             term.flush_with_links()?;

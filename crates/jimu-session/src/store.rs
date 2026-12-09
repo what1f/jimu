@@ -38,6 +38,12 @@ pub type IndexedSessionLoad = (
 
 /// Append-only persistence backend for [`crate::SessionManager`].
 pub trait SessionStore: Send + Sync {
+    /// Whether this store supports O(1) random-access hydration (`read_entry_at`) for evicted
+    /// disk-backed payloads.
+    fn supports_random_access(&self) -> bool {
+        false
+    }
+
     /// Load existing header (if initialized) and all appended entries in write order.
     fn load(&self) -> Result<(Option<SessionHeader>, Vec<SessionEntry>), SessionError>;
 
@@ -47,6 +53,19 @@ pub trait SessionStore: Send + Sync {
     fn load_indexed(&self) -> Result<IndexedSessionLoad, SessionError> {
         let (header, entries) = self.load()?;
         Ok((header, entries.into_iter().map(|e| (e, None)).collect()))
+    }
+
+    /// Stream header and indexed entries one record at a time so callers can index metadata and
+    /// immediately evict heavyweight payloads without ever buffering the whole session file in RAM.
+    fn stream_indexed(
+        &self,
+        on_entry: &mut dyn FnMut(SessionEntry, Option<EntryLocation>),
+    ) -> Result<Option<SessionHeader>, SessionError> {
+        let (header, entries) = self.load_indexed()?;
+        for (entry, location) in entries {
+            on_entry(entry, location);
+        }
+        Ok(header)
     }
 
     /// Persist the session header record.
@@ -151,26 +170,45 @@ impl JsonlSessionStore {
 }
 
 impl SessionStore for JsonlSessionStore {
+    fn supports_random_access(&self) -> bool {
+        true
+    }
+
     fn load(&self) -> Result<(Option<SessionHeader>, Vec<SessionEntry>), SessionError> {
         let (header, indexed) = self.load_indexed()?;
         Ok((header, indexed.into_iter().map(|(e, _)| e).collect()))
     }
 
     fn load_indexed(&self) -> Result<IndexedSessionLoad, SessionError> {
+        let mut entries = Vec::new();
+        let header = self.stream_indexed(&mut |entry, location| {
+            entries.push((entry, location));
+        })?;
+        Ok((header, entries))
+    }
+
+    fn stream_indexed(
+        &self,
+        on_entry: &mut dyn FnMut(SessionEntry, Option<EntryLocation>),
+    ) -> Result<Option<SessionHeader>, SessionError> {
+        const MAX_RETAINED_LINE_BUF_BYTES: usize = 64 * 1024;
         let _guard = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         if !self.path.exists() {
-            return Ok((None, Vec::new()));
+            return Ok(None);
         }
         let file = fs::File::open(&self.path)?;
         let mut reader = BufReader::new(file);
         let mut header: Option<SessionHeader> = None;
-        let mut entries = Vec::new();
         let mut line_buf = String::new();
         let mut offset: u64 = 0;
         let mut line_idx: usize = 0;
 
         loop {
-            line_buf.clear();
+            if line_buf.capacity() > MAX_RETAINED_LINE_BUF_BYTES {
+                line_buf = String::new();
+            } else {
+                line_buf.clear();
+            }
             let bytes_read = reader.read_line(&mut line_buf)?;
             if bytes_read == 0 {
                 break;
@@ -197,18 +235,18 @@ impl SessionStore for JsonlSessionStore {
                     }
                 }
                 SessionRecord::Entry(e) => {
-                    entries.push((
+                    on_entry(
                         e,
                         Some(EntryLocation {
                             offset: line_offset,
                             len: bytes_read,
                         }),
-                    ));
+                    );
                 }
             }
         }
 
-        Ok((header, entries))
+        Ok(header)
     }
 
     fn write_header(&self, header: &SessionHeader) -> Result<(), SessionError> {

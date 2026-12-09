@@ -182,123 +182,159 @@ pub(crate) fn queued_summary_to_item(q: QueuedInputSummary) -> QueuedItem {
     }
 }
 
-pub(crate) fn restore_history(messages: Vec<AgentMessage>) -> Vec<HistoryMessage> {
-    enum ReplayItem {
-        Message(Box<AgentMessage>),
-        OrphanToolResult(String),
-    }
+struct CompactToolResult {
+    tool_call_id: String,
+    tool_name: String,
+    text: String,
+    is_error: bool,
+}
 
-    let mut tool_results: HashMap<String, jimu_ai::ToolResultMessage> = HashMap::new();
-    let mut items = Vec::with_capacity(messages.len());
-    for msg in messages {
+/// Streaming transcript restorer that strips heavyweight media payloads (e.g. multi-MB base64
+/// images inside `ToolResult`) immediately as each message arrives so resuming huge sessions
+/// never holds all raw messages in RAM at once.
+#[derive(Default)]
+pub(crate) struct HistoryRestorer {
+    out: Vec<HistoryMessage>,
+    /// Index into `out` for emitted `HistoryMessage::Tool` entries still awaiting their result.
+    pending_calls: HashMap<String, usize>,
+    /// Results that arrived before any matching tool call (orphan or out-of-order).
+    early_results: HashMap<String, CompactToolResult>,
+    early_order: Vec<String>,
+}
+
+impl HistoryRestorer {
+    pub(crate) fn push(&mut self, msg: AgentMessage) {
         if msg.is_meta() {
-            continue;
+            return;
         }
         match msg {
-            AgentMessage::Llm(Message::ToolResult(r)) => {
-                let id = r.tool_call_id.clone();
-                tool_results.insert(id.clone(), r);
-                items.push(ReplayItem::OrphanToolResult(id));
+            AgentMessage::Llm(Message::User(u)) => {
+                self.out.push(HistoryMessage::User {
+                    text: user_parts_to_display(&u.content),
+                    steered: u.steered,
+                });
             }
-            other => items.push(ReplayItem::Message(Box::new(other))),
-        }
-    }
-
-    let mut out = Vec::new();
-    for item in items {
-        match item {
-            ReplayItem::Message(msg) => match *msg {
-                AgentMessage::Llm(Message::User(u)) => {
-                    out.push(HistoryMessage::User {
-                        text: user_parts_to_display(&u.content),
-                        steered: u.steered,
-                    });
-                }
-                AgentMessage::Llm(Message::Assistant(a)) => {
-                    for block in a.content {
-                        match block {
-                            AssistantBlock::Thinking(t)
-                                if !t.redacted && !t.thinking.trim().is_empty() =>
-                            {
-                                out.push(HistoryMessage::Assistant {
-                                    thinking: Some(t.thinking),
-                                    text: String::new(),
-                                    error: None,
-                                });
-                            }
-                            AssistantBlock::Text(t) if !t.text.trim().is_empty() => {
-                                out.push(HistoryMessage::Assistant {
-                                    thinking: None,
-                                    text: t.text,
-                                    error: None,
-                                });
-                            }
-                            AssistantBlock::ToolCall(tc) => {
-                                let args = Value::Object(tc.arguments);
-                                if let Some(r) = tool_results.remove(&tc.id) {
-                                    let effective_name =
-                                        delegated_tool_name(&r.tool_name, Some(&args), None);
-                                    out.push(HistoryMessage::Tool {
-                                        call_id: r.tool_call_id,
-                                        name: r.tool_name,
-                                        effective_name,
-                                        args,
-                                        output: ToolOutput {
-                                            text: parts_to_text(&r.content),
-                                            is_error: r.is_error,
-                                            ..ToolOutput::default()
-                                        },
-                                    });
-                                } else {
-                                    let effective_name =
-                                        delegated_tool_name(&tc.name, Some(&args), None);
-                                    out.push(HistoryMessage::Tool {
-                                        call_id: tc.id,
-                                        name: tc.name,
-                                        effective_name,
-                                        args,
-                                        output: ToolOutput::default(),
-                                    });
-                                }
-                            }
-                            _ => {}
+            AgentMessage::Llm(Message::Assistant(a)) => {
+                for block in a.content {
+                    match block {
+                        AssistantBlock::Thinking(t)
+                            if !t.redacted && !t.thinking.trim().is_empty() =>
+                        {
+                            self.out.push(HistoryMessage::Assistant {
+                                thinking: Some(t.thinking),
+                                text: String::new(),
+                                error: None,
+                            });
                         }
-                    }
-                    if let Some(err) = a.error_message {
-                        out.push(HistoryMessage::Notice {
-                            level: NoticeLevel::Error,
-                            message: err,
-                        });
+                        AssistantBlock::Text(t) if !t.text.trim().is_empty() => {
+                            self.out.push(HistoryMessage::Assistant {
+                                thinking: None,
+                                text: t.text,
+                                error: None,
+                            });
+                        }
+                        AssistantBlock::ToolCall(tc) => {
+                            let args = Value::Object(tc.arguments);
+                            if let Some(r) = self.early_results.remove(&tc.id) {
+                                let effective_name =
+                                    delegated_tool_name(&r.tool_name, Some(&args), None);
+                                self.out.push(HistoryMessage::Tool {
+                                    call_id: r.tool_call_id,
+                                    name: r.tool_name,
+                                    effective_name,
+                                    args,
+                                    output: ToolOutput {
+                                        text: r.text,
+                                        is_error: r.is_error,
+                                        ..ToolOutput::default()
+                                    },
+                                });
+                            } else {
+                                let effective_name =
+                                    delegated_tool_name(&tc.name, Some(&args), None);
+                                let idx = self.out.len();
+                                self.pending_calls.insert(tc.id.clone(), idx);
+                                self.out.push(HistoryMessage::Tool {
+                                    call_id: tc.id,
+                                    name: tc.name,
+                                    effective_name,
+                                    args,
+                                    output: ToolOutput::default(),
+                                });
+                            }
+                        }
+                        _ => {}
                     }
                 }
-                AgentMessage::Custom { content, .. } => {
-                    out.push(HistoryMessage::Notice {
-                        level: NoticeLevel::Info,
-                        message: parts_to_text(&content),
-                    });
-                }
-                AgentMessage::Llm(Message::System(_) | Message::ToolResult(_)) => {}
-            },
-            ReplayItem::OrphanToolResult(call_id) => {
-                if let Some(r) = tool_results.remove(&call_id) {
-                    let effective_name = delegated_tool_name(&r.tool_name, None, None);
-                    out.push(HistoryMessage::Tool {
-                        call_id: r.tool_call_id,
-                        name: r.tool_name,
-                        effective_name,
-                        args: Value::Null,
-                        output: ToolOutput {
-                            text: parts_to_text(&r.content),
-                            is_error: r.is_error,
-                            ..ToolOutput::default()
-                        },
+                if let Some(err) = a.error_message {
+                    self.out.push(HistoryMessage::Notice {
+                        level: NoticeLevel::Error,
+                        message: err,
                     });
                 }
             }
+            AgentMessage::Llm(Message::ToolResult(r)) => {
+                // Immediately project to text/placeholders so raw base64 images drop on this line.
+                let text = parts_to_text(&r.content);
+                if let Some(idx) = self.pending_calls.remove(&r.tool_call_id)
+                    && let Some(HistoryMessage::Tool {
+                        name,
+                        effective_name,
+                        args,
+                        output,
+                        ..
+                    }) = self.out.get_mut(idx)
+                {
+                    *effective_name = delegated_tool_name(&r.tool_name, Some(args), None);
+                    *name = r.tool_name;
+                    *output = ToolOutput {
+                        text,
+                        is_error: r.is_error,
+                        ..ToolOutput::default()
+                    };
+                } else {
+                    let id = r.tool_call_id.clone();
+                    self.early_order.push(id.clone());
+                    self.early_results.insert(
+                        id,
+                        CompactToolResult {
+                            tool_call_id: r.tool_call_id,
+                            tool_name: r.tool_name,
+                            text,
+                            is_error: r.is_error,
+                        },
+                    );
+                }
+            }
+            AgentMessage::Custom { content, .. } => {
+                self.out.push(HistoryMessage::Notice {
+                    level: NoticeLevel::Info,
+                    message: parts_to_text(&content),
+                });
+            }
+            AgentMessage::Llm(Message::System(_)) => {}
         }
     }
 
-    out
+    pub(crate) fn finish(mut self) -> Vec<HistoryMessage> {
+        for call_id in self.early_order {
+            if let Some(r) = self.early_results.remove(&call_id) {
+                let effective_name = delegated_tool_name(&r.tool_name, None, None);
+                self.out.push(HistoryMessage::Tool {
+                    call_id: r.tool_call_id,
+                    name: r.tool_name,
+                    effective_name,
+                    args: Value::Null,
+                    output: ToolOutput {
+                        text: r.text,
+                        is_error: r.is_error,
+                        ..ToolOutput::default()
+                    },
+                });
+            }
+        }
+        self.out
+    }
 }
 
 use std::time::Instant;

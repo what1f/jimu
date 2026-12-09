@@ -388,7 +388,17 @@ impl SessionManager {
     /// Open an existing store (replaying entries and setting `leaf_id` to the latest entry) or
     /// initialize a new session with `SessionHeader` + `SystemBaseline`.
     pub fn open(store: Arc<dyn SessionStore>, config: SessionConfig) -> Result<Self, SessionError> {
-        let (existing_header, existing_entries) = store.load_indexed()?;
+        let mut by_id = HashMap::new();
+        let mut slots = Vec::new();
+        let existing_header = store.stream_indexed(&mut |entry, location| {
+            let idx = slots.len();
+            by_id.insert(entry.id.clone(), idx);
+            let mut slot = EntrySlot::from_entry(entry, location);
+            // Evict heavyweight disk-backed payloads immediately per line so opening multi-dozen-MB
+            // JSONL sessions keeps peak RAM at O(single line) instead of O(entire file).
+            slot.evict();
+            slots.push(slot);
+        })?;
 
         let header = match existing_header {
             Some(h) => h,
@@ -408,12 +418,6 @@ impl SessionManager {
             }
         };
 
-        let mut by_id = HashMap::with_capacity(existing_entries.len());
-        let mut slots = Vec::with_capacity(existing_entries.len());
-        for (idx, (entry, location)) in existing_entries.into_iter().enumerate() {
-            by_id.insert(entry.id.clone(), idx);
-            slots.push(EntrySlot::from_entry(entry, location));
-        }
         let leaf_id = slots.last().map(|e| e.id.clone());
 
         let strategy = config
@@ -452,6 +456,12 @@ impl SessionManager {
     }
 
     // ---- Inspection ----
+
+    /// Whether the underlying store supports random-access disk hydration (e.g. JSONL), allowing
+    /// idle hosts to dehydrate in-memory message lists and reload them on demand.
+    pub fn is_disk_backed(&self) -> bool {
+        self.store.supports_random_access()
+    }
 
     pub fn header(&self) -> &SessionHeader {
         &self.header
@@ -1057,17 +1067,161 @@ impl SessionManager {
 
     // ---- Context Reconstruction ----
 
-    /// Walk root -> active leaf and reconstruct the LLM-visible context.
-    ///
-    /// Invariants:
-    /// - The latest `SystemBaseline` on the active branch is ALWAYS placed at index 0.
-    /// - If one or more `Compaction` entries exist on the branch, replay starts from ONLY the
-    ///   latest `Compaction` summary + its kept tail (`first_kept_entry_id..compaction`) + entries
-    ///   appended after the compaction (never stacking old summaries).
-    /// - `ContextBlock` entries render as `<system-reminder name="{name}">\n{text}\n</system-reminder>`.
-    pub fn reconstruct_context(&self) -> ReconstructedContext {
-        let branch_indices = self.active_branch_indices();
+    /// Return all `ModelChange` metadata entries along the active branch without hydrating any
+    /// evicted message payloads from disk.
+    pub fn active_branch_model_changes(&self) -> Vec<SessionModelMetadata> {
+        let mut out = Vec::new();
+        for idx in self.active_branch_indices() {
+            let slot = &self.entries[idx];
+            if slot.meta.is_model_change
+                && let Some(payload) = &slot.payload
+                && let Some(meta) = payload.model_change_metadata()
+            {
+                out.push(meta);
+            }
+        }
+        out
+    }
 
+    /// Reconstruct only lightweight active-branch metadata (`system_prompt`, `tools`, `model`,
+    /// `thinking`, `latest_compaction`, `all_branch_context_blocks`) without hydrating any
+    /// disk-backed message payloads (`messages` is returned empty).
+    pub fn reconstruct_metadata(&self) -> ReconstructedContext {
+        let branch_indices = self.active_branch_indices();
+        let (
+            system_prompt,
+            tools,
+            _baseline_timestamp,
+            model,
+            model_metadata,
+            thinking,
+            all_branch_context_blocks,
+            latest_compaction_pos,
+        ) = self.scan_branch_metadata(&branch_indices);
+
+        let latest_compaction = latest_compaction_pos.and_then(|comp_pos| {
+            let comp_slot = &self.entries[branch_indices[comp_pos]];
+            match &comp_slot.payload {
+                Some(SessionEntryPayload::Compaction {
+                    summary,
+                    first_kept_entry_id,
+                    tokens_before,
+                    usage,
+                }) => Some(CompactionCheckpoint {
+                    entry_id: comp_slot.id.clone(),
+                    summary: summary.clone(),
+                    first_kept_entry_id: first_kept_entry_id.clone(),
+                    tokens_before: *tokens_before,
+                    usage: usage.clone(),
+                }),
+                _ => None,
+            }
+        });
+
+        ReconstructedContext {
+            system_prompt,
+            tools,
+            messages: Vec::new(),
+            model,
+            model_metadata,
+            thinking,
+            latest_compaction,
+            visible_context_blocks: BTreeMap::new(),
+            all_branch_context_blocks,
+        }
+    }
+
+    /// Stream the active post-compaction LLM-visible message list one message at a time without
+    /// buffering the whole active window in RAM. Disk-backed entries are hydrated and dropped per
+    /// slot, keeping peak memory at O(single message).
+    pub fn visit_active_messages(&self, mut on_message: impl FnMut(AgentMessage)) {
+        let branch_indices = self.active_branch_indices();
+        let (
+            system_prompt,
+            tools,
+            baseline_timestamp,
+            _model,
+            _model_metadata,
+            _thinking,
+            _all_branch_context_blocks,
+            latest_compaction_pos,
+        ) = self.scan_branch_metadata(&branch_indices);
+
+        on_message(baseline_to_system_message(
+            &system_prompt,
+            &tools,
+            baseline_timestamp,
+        ));
+
+        let emit_slot = |slot: &EntrySlot, on_message: &mut dyn FnMut(AgentMessage)| {
+            if !slot.meta.emits_message {
+                return;
+            }
+            if let Some(payload) = &slot.payload {
+                match payload {
+                    SessionEntryPayload::Message { message } => on_message(message.clone()),
+                    SessionEntryPayload::ContextBlock { name, text, .. } => {
+                        on_message(context_block_to_agent_message(name, text, slot.timestamp));
+                    }
+                    _ => {}
+                }
+            } else {
+                match slot.materialize(self.store.as_ref()).payload {
+                    SessionEntryPayload::Message { message } => on_message(message),
+                    SessionEntryPayload::ContextBlock { name, text, .. } => {
+                        on_message(context_block_to_agent_message(&name, &text, slot.timestamp));
+                    }
+                    _ => {}
+                }
+            }
+        };
+
+        if let Some(comp_pos) = latest_compaction_pos {
+            let comp_slot = &self.entries[branch_indices[comp_pos]];
+            if let Some(SessionEntryPayload::Compaction {
+                summary,
+                first_kept_entry_id,
+                ..
+            }) = &comp_slot.payload
+            {
+                on_message(compaction_summary_to_agent_message(
+                    summary,
+                    comp_slot.timestamp,
+                ));
+                if !first_kept_entry_id.is_empty()
+                    && let Some(kept_start) = branch_indices[..comp_pos]
+                        .iter()
+                        .position(|&idx| self.entries[idx].id == *first_kept_entry_id)
+                {
+                    for &idx in &branch_indices[kept_start..comp_pos] {
+                        emit_slot(&self.entries[idx], &mut on_message);
+                    }
+                }
+            }
+            for &idx in &branch_indices[comp_pos + 1..] {
+                emit_slot(&self.entries[idx], &mut on_message);
+            }
+        } else {
+            for &idx in &branch_indices {
+                emit_slot(&self.entries[idx], &mut on_message);
+            }
+        }
+    }
+
+    #[allow(clippy::type_complexity)]
+    fn scan_branch_metadata(
+        &self,
+        branch_indices: &[usize],
+    ) -> (
+        String,
+        Vec<ToolDefinition>,
+        u64,
+        Option<(String, String)>,
+        Option<SessionModelMetadata>,
+        Option<(ThinkingLevel, bool)>,
+        BTreeMap<String, String>,
+        Option<usize>,
+    ) {
         let mut system_prompt = String::new();
         let mut tools: Vec<ToolDefinition> = Vec::new();
         let mut baseline_timestamp: u64 = 0;
@@ -1083,8 +1237,8 @@ impl SessionManager {
         let mut all_branch_context_blocks: BTreeMap<String, String> = BTreeMap::new();
         let mut latest_compaction_pos: Option<usize> = None;
 
-        // First pass reads ONLY non-evictable metadata entries (SystemBaseline, ModelChange,
-        // ThinkingChange, persistent ContextBlock, Compaction) — zero pre-compaction message reads.
+        // Reads ONLY non-evictable metadata entries (SystemBaseline, ModelChange,
+        // ThinkingChange, persistent ContextBlock, Compaction) — zero message disk reads.
         for (pos, &slot_idx) in branch_indices.iter().enumerate() {
             let slot = &self.entries[slot_idx];
             if slot.meta.is_compaction {
@@ -1129,6 +1283,39 @@ impl SessionManager {
             }
         }
 
+        (
+            system_prompt,
+            tools,
+            baseline_timestamp,
+            model,
+            model_metadata,
+            thinking,
+            all_branch_context_blocks,
+            latest_compaction_pos,
+        )
+    }
+
+    /// Walk root -> active leaf and reconstruct the LLM-visible context.
+    ///
+    /// Invariants:
+    /// - The latest `SystemBaseline` on the active branch is ALWAYS placed at index 0.
+    /// - If one or more `Compaction` entries exist on the branch, replay starts from ONLY the
+    ///   latest `Compaction` summary + its kept tail (`first_kept_entry_id..compaction`) + entries
+    ///   appended after the compaction (never stacking old summaries).
+    /// - `ContextBlock` entries render as `<system-reminder name="{name}">\n{text}\n</system-reminder>`.
+    pub fn reconstruct_context(&self) -> ReconstructedContext {
+        let branch_indices = self.active_branch_indices();
+        let (
+            system_prompt,
+            tools,
+            baseline_timestamp,
+            model,
+            model_metadata,
+            thinking,
+            all_branch_context_blocks,
+            latest_compaction_pos,
+        ) = self.scan_branch_metadata(&branch_indices);
+
         let mut messages = Vec::new();
         // Always place the original SystemBaseline at index 0.
         messages.push(baseline_to_system_message(
@@ -1148,33 +1335,58 @@ impl SessionManager {
                 if !slot.meta.emits_message {
                     return;
                 }
-                let owned_payload;
-                let payload = if let Some(p) = &slot.payload {
-                    p
-                } else {
-                    owned_payload = slot.materialize(store).payload;
-                    &owned_payload
-                };
-                match payload {
-                    SessionEntryPayload::Message { message } => {
-                        messages.push(message.clone());
-                    }
-                    SessionEntryPayload::ContextBlock {
-                        name,
-                        text,
-                        ephemeral,
-                    } => {
-                        if !ephemeral {
-                            visible_ctx.insert(name.clone(), text.clone());
+                if let Some(payload) = &slot.payload {
+                    match payload {
+                        SessionEntryPayload::Message { message } => {
+                            messages.push(message.clone());
                         }
-                        messages.push(context_block_to_agent_message(name, text, slot.timestamp));
+                        SessionEntryPayload::ContextBlock {
+                            name,
+                            text,
+                            ephemeral,
+                        } => {
+                            if !ephemeral {
+                                visible_ctx.insert(name.clone(), text.clone());
+                            }
+                            messages.push(context_block_to_agent_message(
+                                name,
+                                text,
+                                slot.timestamp,
+                            ));
+                        }
+                        SessionEntryPayload::SystemBaseline { .. }
+                        | SessionEntryPayload::ModelChange { .. }
+                        | SessionEntryPayload::ThinkingChange { .. }
+                        | SessionEntryPayload::SessionInfo { .. }
+                        | SessionEntryPayload::Compaction { .. }
+                        | SessionEntryPayload::Custom { .. } => {}
                     }
-                    SessionEntryPayload::SystemBaseline { .. }
-                    | SessionEntryPayload::ModelChange { .. }
-                    | SessionEntryPayload::ThinkingChange { .. }
-                    | SessionEntryPayload::SessionInfo { .. }
-                    | SessionEntryPayload::Compaction { .. }
-                    | SessionEntryPayload::Custom { .. } => {}
+                } else {
+                    match slot.materialize(store).payload {
+                        SessionEntryPayload::Message { message } => {
+                            messages.push(message);
+                        }
+                        SessionEntryPayload::ContextBlock {
+                            name,
+                            text,
+                            ephemeral,
+                        } => {
+                            if !ephemeral {
+                                visible_ctx.insert(name.clone(), text.clone());
+                            }
+                            messages.push(context_block_to_agent_message(
+                                &name,
+                                &text,
+                                slot.timestamp,
+                            ));
+                        }
+                        SessionEntryPayload::SystemBaseline { .. }
+                        | SessionEntryPayload::ModelChange { .. }
+                        | SessionEntryPayload::ThinkingChange { .. }
+                        | SessionEntryPayload::SessionInfo { .. }
+                        | SessionEntryPayload::Compaction { .. }
+                        | SessionEntryPayload::Custom { .. } => {}
+                    }
                 }
             };
 

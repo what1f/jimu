@@ -728,6 +728,15 @@ impl Agent {
             .clone()
     }
 
+    /// Return the number of messages currently held by the agent without cloning them.
+    pub fn message_count(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .messages
+            .len()
+    }
+
     /// Return the transcript for display.
     pub fn visible_messages(&self) -> Vec<AgentMessage> {
         self.inner
