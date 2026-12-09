@@ -18,7 +18,6 @@ pub mod textarea;
 pub mod theme;
 pub mod tty;
 pub mod util;
-pub mod x10_filter;
 
 #[cfg(feature = "mermaid")]
 pub mod mermaid;

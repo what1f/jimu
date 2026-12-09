@@ -2,6 +2,7 @@ use super::{Outcome, TuiApp, TuiInput, screen::Screen};
 use crate::{
     engine::{
         inline::Terminal,
+        input::{TerminalInput, TerminalInputStream},
         terminal::{
             SetDefaultCursor,
             image::{probe_unknown_capabilities, set_probed_kitty_graphics},
@@ -10,6 +11,7 @@ use crate::{
             osc7577::ProgramResumeReporter,
             set_pushed_kitty_flags, terminal_context,
         },
+        theme::system_appearance::SystemAppearance,
     },
     harness::{NoticeLevel, TuiEvent},
 };
@@ -17,7 +19,7 @@ use crossterm::{
     cursor::{SetCursorStyle, Show},
     event::{
         DisableBracketedPaste, DisableFocusChange, DisableMouseCapture, EnableBracketedPaste,
-        EnableFocusChange, EnableMouseCapture, EventStream, KeyboardEnhancementFlags,
+        EnableFocusChange, EnableMouseCapture, KeyboardEnhancementFlags,
         PopKeyboardEnhancementFlags, PushKeyboardEnhancementFlags,
     },
     execute,
@@ -322,6 +324,11 @@ impl<W: Write> Drop for StatusOutput<W> {
     }
 }
 
+enum LoopInput {
+    App(TuiInput),
+    BackgroundColor(SystemAppearance),
+}
+
 impl TuiApp {
     pub async fn run(mut self) -> io::Result<()> {
         let mut guard = TerminalGuard::enter()?;
@@ -358,7 +365,12 @@ impl TuiApp {
         let mut events = self.harness.subscribe().fuse();
         self.apply_startup_actions();
         let result = loop {
-            let input = EventStream::new().map(|e| e.map(TuiInput::Terminal));
+            let input = TerminalInputStream::new()?.map(|item| {
+                item.map(|ti| match ti {
+                    TerminalInput::Event(ev) => LoopInput::App(TuiInput::Terminal(ev)),
+                    TerminalInput::BackgroundColor(a) => LoopInput::BackgroundColor(a),
+                })
+            });
             let res = self
                 .drive(&mut events, input, ticks.by_ref(), &mut status, |app| {
                     screen.native(&mut term, app, &mut guard)
@@ -429,7 +441,7 @@ impl TuiApp {
         let result = self
             .drive(
                 &mut events,
-                input.map(Ok),
+                input.map(|i| Ok(LoopInput::App(i))),
                 futures_util::stream::pending(),
                 &mut status,
                 |app| screen.backend(&mut term, app),
@@ -491,7 +503,7 @@ impl TuiApp {
     async fn drive(
         &mut self,
         events: &mut futures_util::stream::Fuse<crate::harness::BoxEventStream>,
-        input: impl Stream<Item = io::Result<TuiInput>>,
+        input: impl Stream<Item = io::Result<LoopInput>>,
         ticks: impl Stream<Item = ()>,
         status: &mut StatusOutput<impl Write>,
         mut draw: impl FnMut(&mut Self) -> io::Result<()>,
@@ -534,8 +546,12 @@ impl TuiApp {
             if dirty && let Err(e) = draw(self) {
                 break Err(e);
             }
-            if self.native && self.effective_base_kind().is_auto() {
-                self.background_probe.request();
+            if self.native && self.effective_base_kind().is_auto() && !self.background_probe_sent {
+                self.background_probe_sent = true;
+                #[cfg(unix)]
+                {
+                    let _ = crate::engine::input::terminal::probe::write_query(b"\x1b]11;?\x07");
+                }
             }
             if self.quit
                 || self.terminated
@@ -619,10 +635,6 @@ impl TuiApp {
                 },
                 ()=ticks.select_next_some()=>{
                     dirty = self.appearance_changed();
-                    for event in self.background_probe.expired() {
-                        self.input(TuiInput::Terminal(event));
-                        dirty = true;
-                    }
                     dirty |= self.history.state.tick();
                     dirty |= self.history.state.poll_search();
                     dirty |= self.pointer_tick();
@@ -640,28 +652,23 @@ impl TuiApp {
             }
         }
     }
-    fn deliver_input(&mut self, input: TuiInput) {
+    fn deliver_input(&mut self, input: LoopInput) {
         // A host future may enqueue a modal and return Pending during the same
         // select poll in which the next key becomes ready.
         while let Ok(cmd) = self.controls.try_recv() {
             self.control(cmd);
         }
         if !self.quit && !self.terminated {
-            if let TuiInput::Terminal(event) = &input
-                && let Some((events, background)) = self.background_probe.intercept(event)
-            {
-                if let Some(a) = background {
+            match input {
+                LoopInput::App(app_input) => self.input(app_input),
+                LoopInput::BackgroundColor(a) => {
+                    self.background_color_received = true;
                     self.auto_palette =
                         crate::engine::theme::system_appearance::to_theme_kind(a, None, None);
                     if self.effective_base_kind().is_auto() {
                         self.recompute_active_theme();
                     }
                 }
-                for event in events {
-                    self.input(TuiInput::Terminal(event));
-                }
-            } else {
-                self.input(input);
             }
         }
     }

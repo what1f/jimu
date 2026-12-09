@@ -6,7 +6,6 @@ use crate::{
     engine::{
         input::{key::KeyShortcut, line_editor::LineEditOutcome},
         theme::ThemeKind,
-        x10_filter::TimedInputEvent,
     },
     harness::{AutocompleteProvider, UserInput, is_valid_slash_query},
     ui::views::{
@@ -27,11 +26,7 @@ impl TuiApp {
     pub(super) fn input(&mut self, input: TuiInput) {
         match input {
             TuiInput::Parts(parts) => self.submit(parts, false),
-            TuiInput::Terminal(event) => {
-                for input in self.x10.filter(vec![TimedInputEvent::now(event)]) {
-                    self.terminal_input(input.event);
-                }
-            }
+            TuiInput::Terminal(event) => self.terminal_input(event),
         }
     }
 

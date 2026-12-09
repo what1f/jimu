@@ -1,5 +1,4 @@
 //! Harness-independent terminal conversation host.
-mod background_color;
 mod commands;
 mod dialogs;
 mod external_editor;
@@ -17,7 +16,6 @@ use crate::{
         input::KeyboardNormalizer,
         terminal::{osc7501::ProgramStatus, osc7577::ProgramResumeCommand},
         theme::{Theme, ThemeKind, ThemeOverrides, cache, env_appearance, system_appearance},
-        x10_filter::X10ReassemblyFilter,
     },
     harness::{
         AutocompleteProvider, BoxFuture, ChromeConfig, CombinedAutocompleteProvider,
@@ -176,7 +174,6 @@ pub struct TuiApp {
     focus: Focus,
     hits: FrameHits,
     mouse: mouse::MouseState,
-    x10: X10ReassemblyFilter,
     search: Option<crate::engine::input::line_editor::LineEditor>,
     queue_pane: crate::ui::views::queue_pane::QueuePane,
     queue_open: bool,
@@ -190,7 +187,8 @@ pub struct TuiApp {
     normalizer: KeyboardNormalizer,
     theme: Theme,
     auto_palette: ThemeKind,
-    background_probe: background_color::BackgroundColorProbe,
+    background_probe_sent: bool,
+    background_color_received: bool,
     active_custom_theme: Option<String>,
     overlay_overrides: Option<ThemeOverrides>,
     native: bool,
@@ -309,7 +307,6 @@ impl TuiApp {
             focus: Focus::Prompt,
             hits: Default::default(),
             mouse: Default::default(),
-            x10: X10ReassemblyFilter::new(),
             search: None,
             queue_pane: crate::ui::views::queue_pane::QueuePane::new(),
             queue_open: false,
@@ -323,7 +320,8 @@ impl TuiApp {
             normalizer: KeyboardNormalizer::from_terminal_context(),
             theme: Theme::current(),
             auto_palette: ThemeKind::Dark,
-            background_probe: Default::default(),
+            background_probe_sent: false,
+            background_color_received: false,
             active_custom_theme: None,
             overlay_overrides,
             native: false,
@@ -555,7 +553,7 @@ impl TuiApp {
         // It is a fallback, not an appearance change overriding that reply.
         let initial = self.observed.is_none();
         self.observed = current;
-        if initial && self.background_probe.received() {
+        if initial && self.background_color_received {
             return false;
         }
         let Some(a) = current else { return false };

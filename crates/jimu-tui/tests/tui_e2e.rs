@@ -3935,3 +3935,236 @@ fn question_mark_help_trigger_respects_leading_space_and_dismiss_cache_e2e() {
     assert_eq!(*harness.shell_commands.lock().unwrap(), vec!["?"]);
     ui.stop();
 }
+
+#[test]
+fn split_sgr_mouse_bytes_do_not_abort_running_turn_or_leak_into_composer() {
+    use jimu_tui::engine::input::{
+        ESCAPE_TIMEOUT, SEQUENCE_TIMEOUT, TerminalInput, TerminalInputParser,
+    };
+    use jimu_tui::engine::theme::system_appearance::SystemAppearance;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::{Duration, Instant};
+
+    struct AbortCountingHarness {
+        tx: Mutex<Option<mpsc::UnboundedSender<TuiEvent>>>,
+        aborts: AtomicUsize,
+    }
+    impl AbortCountingHarness {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                tx: Mutex::new(None),
+                aborts: AtomicUsize::new(0),
+            })
+        }
+        fn push(&self, event: TuiEvent) {
+            self.tx
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .unbounded_send(event)
+                .unwrap();
+        }
+    }
+    impl TuiHarness for AbortCountingHarness {
+        fn submit(&self, _input: UserInput) -> BoxFuture<'_, Result<(), String>> {
+            Box::pin(async { Ok(()) })
+        }
+        fn subscribe(&self) -> BoxEventStream {
+            let (tx, rx) = mpsc::unbounded();
+            *self.tx.lock().unwrap() = Some(tx);
+            Box::pin(rx)
+        }
+        fn abort(&self) -> BoxFuture<'_, ()> {
+            self.aborts.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {})
+        }
+    }
+
+    let _guard = UI_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let harness = AbortCountingHarness::new();
+    let mut ui = TestUi::start(TuiApp::new(
+        harness.clone(),
+        TuiAppConfig {
+            screen_mode: ScreenMode::Fullscreen,
+            ..TuiAppConfig::default()
+        },
+    ));
+
+    // Start an in-flight turn.
+    ui.enter("mark issues resolved");
+    harness.push(TuiEvent::TurnStarted);
+    harness.push(TuiEvent::TextDelta {
+        block_index: 0,
+        delta: "working...".into(),
+    });
+    ui.settle();
+
+    // Feed split SGR mouse motion sequences, split focus report, DECRPM, XTVERSION DCS,
+    // and split OSC 11 background reply — mirroring real PTY chunk boundaries on `\x1b`.
+    let mut parser = TerminalInputParser::new();
+    let t0 = Instant::now();
+    let chunks: &[(&[u8], u64)] = &[
+        (b"\x1b", 0),
+        (b"[<35;66;46M", 4),
+        (b"\x1b", 8),
+        (b"[<35;55;14M", 12),
+        (b"\x1b", 16),
+        (b"[I", 19),
+        (b"\x1b[?2026;2$y", 22),
+        (b"\x1bP>|Ghostty 1.1\x1b\\", 25),
+        (b"\x1b", 28),
+        (b"]11;rgb:1a1a/1b1b/2626\x07", 32),
+        // Truncated SGR mouse that never finishes must be discarded on sequence timeout.
+        (b"\x1b[<35;10", 36),
+    ];
+
+    let mut saw_dark_bg = false;
+    let mut saw_mouse_moves = 0usize;
+    for &(bytes, offset_ms) in chunks {
+        parser.push(bytes, t0 + Duration::from_millis(offset_ms));
+        while let Some(item) = parser.pop() {
+            match item {
+                TerminalInput::Event(ev) => {
+                    if matches!(
+                        ev,
+                        Event::Mouse(crossterm::event::MouseEvent {
+                            kind: MouseEventKind::Moved,
+                            ..
+                        })
+                    ) {
+                        saw_mouse_moves += 1;
+                    }
+                    ui.send(ev);
+                }
+                TerminalInput::BackgroundColor(SystemAppearance::Dark) => saw_dark_bg = true,
+                TerminalInput::BackgroundColor(_) => {}
+            }
+        }
+    }
+    parser.flush_expired(t0 + Duration::from_millis(36) + SEQUENCE_TIMEOUT);
+    while let Some(item) = parser.pop() {
+        if let TerminalInput::Event(ev) = item {
+            ui.send(ev);
+        }
+    }
+
+    assert_eq!(
+        saw_mouse_moves, 2,
+        "both split SGR mouse reports must decode"
+    );
+    assert!(saw_dark_bg, "split OSC 11 reply must decode as Dark");
+    assert_eq!(
+        harness.aborts.load(Ordering::SeqCst),
+        0,
+        "split mouse ESC bytes must never abort an in-flight turn"
+    );
+    let screen = ui.screen();
+    assert!(
+        !screen.contains("[<35;") && !screen.contains("Ghostty") && !screen.contains("rgb:"),
+        "no raw escape fragments may leak into composer:\n{screen}"
+    );
+
+    // Now verify a genuine standalone Esc (held past ESCAPE_TIMEOUT) DOES abort the turn.
+    let t_esc = t0 + Duration::from_secs(1);
+    parser.push(b"\x1b", t_esc);
+    assert!(
+        parser.pop().is_none(),
+        "lone ESC must wait for disambiguation window"
+    );
+    parser.flush_expired(t_esc + ESCAPE_TIMEOUT);
+    let esc_item = parser.pop().expect("lone ESC must emit after timeout");
+    assert_eq!(
+        esc_item,
+        TerminalInput::Event(Event::Key(KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE)))
+    );
+    if let TerminalInput::Event(ev) = esc_item {
+        ui.send(ev);
+    }
+    assert_eq!(
+        harness.aborts.load(Ordering::SeqCst),
+        1,
+        "genuine Esc after timeout must abort the active turn"
+    );
+
+    ui.stop();
+}
+
+#[test]
+fn byte_parser_handles_double_esc_mouse_utf8_x10_kitty_and_bracketed_paste() {
+    use jimu_tui::engine::input::{SEQUENCE_TIMEOUT, TerminalInput, TerminalInputParser};
+    use std::time::{Duration, Instant};
+
+    let mut parser = TerminalInputParser::new();
+    let t0 = Instant::now();
+
+    // 1. Real Esc press immediately followed by an SGR mouse report (`\x1b\x1b[<35;66;46M`):
+    //    must emit Esc AND the complete mouse move without corrupting the second ESC.
+    parser.push(b"\x1b\x1b[<35;66;46M", t0);
+    assert_eq!(
+        parser.pop(),
+        Some(TerminalInput::Event(Event::Key(KeyEvent::new(
+            KeyCode::Esc,
+            KeyModifiers::NONE
+        ))))
+    );
+    assert_eq!(
+        parser.pop(),
+        Some(TerminalInput::Event(Event::Mouse(
+            crossterm::event::MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: 65,
+                row: 45,
+                modifiers: KeyModifiers::NONE,
+            }
+        )))
+    );
+    assert_eq!(parser.pop(), None);
+
+    // 2. UTF-8 1005 X10 mouse coordinate > 95 (`col = 160` -> 160+33=193 -> 0xC3 0x81, `row = 20` -> 53):
+    parser.push(b"\x1b[M\x20\xc3\x81\x35", t0 + Duration::from_millis(10));
+    assert_eq!(
+        parser.pop(),
+        Some(TerminalInput::Event(Event::Mouse(
+            crossterm::event::MouseEvent {
+                kind: MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: 160,
+                row: 20,
+                modifiers: KeyModifiers::NONE,
+            }
+        )))
+    );
+
+    // 3. Kitty keyboard protocol `Shift+Enter` (`\x1b[13;2u`) + split bracketed paste.
+    parser.push(b"\x1b[13;2u", t0 + Duration::from_millis(20));
+    assert_eq!(
+        parser.pop(),
+        Some(TerminalInput::Event(Event::Key(KeyEvent::new(
+            KeyCode::Enter,
+            KeyModifiers::SHIFT
+        ))))
+    );
+
+    parser.push(b"\x1b[200~hello ", t0 + Duration::from_millis(30));
+    assert_eq!(parser.pop(), None);
+    // Bracketed paste must not expire prematurely on SEQUENCE_TIMEOUT.
+    parser.flush_expired(t0 + Duration::from_secs(5));
+    parser.push(b"world\x1b[201~", t0 + Duration::from_secs(6));
+    assert_eq!(
+        parser.pop(),
+        Some(TerminalInput::Event(Event::Paste("hello world".into())))
+    );
+
+    // 4. Lone `Alt+]` (`\x1b]` with no OSC body) flushes as Alt+] after SEQUENCE_TIMEOUT.
+    let t_alt = t0 + Duration::from_secs(10);
+    parser.push(b"\x1b]", t_alt);
+    assert_eq!(parser.pop(), None);
+    parser.flush_expired(t_alt + SEQUENCE_TIMEOUT);
+    assert_eq!(
+        parser.pop(),
+        Some(TerminalInput::Event(Event::Key(KeyEvent::new(
+            KeyCode::Char(']'),
+            KeyModifiers::ALT
+        ))))
+    );
+}
