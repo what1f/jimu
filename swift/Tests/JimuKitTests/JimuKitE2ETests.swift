@@ -1198,8 +1198,7 @@ struct JimuKitE2ETests {
 
         // 6. bash success with env & output_truncated
         #expect(toolResults[5].1 == "bash" && toolResults[5].3 == false)
-        let bashOk = try JSONDecoder().decode(JSONValue.self, from: Data(toolResults[5].2.textOutput.utf8))
-        #expect(toolResults[5].2.structuredContent == bashOk)
+        let bashOk = try #require(toolResults[5].2.structuredContent)
         #expect(bashOk["exit_code"]?.intValue == 0)
         #expect(bashOk["output_truncated"]?.boolValue == true)
         #expect(bashOk["output"]?.stringValue?.hasPrefix("env_ok:") == true)
@@ -1207,12 +1206,12 @@ struct JimuKitE2ETests {
 
         // 7. bash non-zero exit sets isError = true
         #expect(toolResults[6].1 == "bash" && toolResults[6].3 == true)
-        let bashErr = try JSONDecoder().decode(JSONValue.self, from: Data(toolResults[6].2.textOutput.utf8))
+        let bashErr = try #require(toolResults[6].2.structuredContent)
         #expect(bashErr["exit_code"]?.intValue == 7)
         #expect(bashErr["output"]?.stringValue?.contains("boom") == true)
         var redacted = toolResults[6].2
         redacted.content = [.text(redacted.textOutput.replacingOccurrences(of: "boom", with: "[redacted]"))]
-        #expect(redacted.structuredContent?["output"]?.stringValue?.contains("[redacted]") == true)
+        #expect(redacted.structuredContent == nil)
 
 
         // Approval sequence: write (allowPlugin), bash #1 (allowOnce), bash #2 (allowOnce); read/find/edit skipped
@@ -2132,20 +2131,97 @@ struct JimuKitE2ETests {
             }
         }
 
-        // 6. JimuWorkspaceTools(shellEnvironment:) injects env and redacts secrets directly in structured output.
+        // 6. JimuToolHooks (beforeToolCall args rewrite + afterToolCall redaction) and exec session list/kill.
         #if os(macOS)
         let wsTools = JimuWorkspaceTools(
             workspace: tmpDir,
-            shellEnvironment: { JimuShellEnvironment(values: ["JIMU_TEST_SECRET": "top-secret-42"], secrets: ["top-secret-42"]) }
+            environment: { ["JIMU_TEST_SECRET": "top-secret-42"] }
         )
-        let bash = try #require(wsTools.tools([.shell]).first)
-        let shellOut = try await bash.execute(
-            JimuToolCallContext(toolCallID: "s1", toolName: "bash"),
-            .object(["command": .string("printf '%s' \"$JIMU_TEST_SECRET\"")])
+        let wsEnv = try #require(wsTools.workspaceEnvironment)
+        let execTools = wsTools.tools([.execCommand, .writeStdin])
+        #expect(execTools.count == 2)
+        let hookMock = MockSSEClient(handlers: [
+            { _, _ in
+                MockSSEClient.sseResponse(chunks: MockSSEClient.toolCallChunks(
+                    id: "tc_hook_1",
+                    name: "exec_command",
+                    argumentsJSON: #"{"command":"printf '%s:%s' '{{secret}}' \"$JIMU_TEST_SECRET\""}"#
+                ))
+            },
+            { req, _ in
+                let body = String(data: req.body, encoding: .utf8) ?? ""
+                #expect(body.contains("[redacted]"))
+                #expect(!body.contains("top-secret-42"))
+                #expect(!body.contains("vault-99"))
+                return MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "redacted-ok"))
+            },
+        ])
+        let hookAgent = try await JimuAgent.open(configuration: JimuConfiguration(
+            model: testModel(),
+            systemPrompt: "Prompt",
+            tools: execTools,
+            workspaceEnvironment: wsEnv,
+            enableDeferredGateway: false,
+            httpClient: hookMock,
+            toolHooks: JimuToolHooks(
+                beforeToolCall: { ctx in
+                    guard ctx.toolName == "exec_command",
+                          case .object(var obj) = ctx.arguments,
+                          case .string(let cmd)? = obj["command"],
+                          cmd.contains("{{secret}}")
+                    else { return nil }
+                    obj["command"] = .string(cmd.replacingOccurrences(of: "{{secret}}", with: "vault-99"))
+                    return .rewriteArguments(.object(obj))
+                },
+                afterToolCall: { ctx in
+                    let redacted: [JimuContentPart] = ctx.result.content.map { part in
+                        guard case .text(let text) = part else { return part }
+                        return .text(
+                            text
+                                .replacingOccurrences(of: "top-secret-42", with: "[redacted]")
+                                .replacingOccurrences(of: "vault-99", with: "[redacted]")
+                        )
+                    }
+                    return JimuAfterToolCallOverride(content: redacted)
+                }
+            )
+        ))
+        var hookEvents: [JimuEvent] = []
+        for try await event in try await hookAgent.prompt("run secret") {
+            hookEvents.append(event)
+        }
+        #expect(hookEvents.contains {
+            if case .toolFinished(_, "exec_command", let result, false) = $0 {
+                return result.textOutput.contains("[redacted]:[redacted]")
+                    && !result.textOutput.contains("top-secret-42")
+                    && !result.textOutput.contains("vault-99")
+            }
+            return false
+        })
+
+        // Verify exec_command background session observability (execSessionsChanged + listExecSessions + killExecSession).
+        let execTool = try #require(execTools.first { $0.name == "exec_command" })
+        var execChanges = wsEnv.execSessionsChanged.makeAsyncIterator()
+        let bgOut = try await execTool.execute(
+            JimuToolCallContext(toolCallID: "bg_1", toolName: "exec_command"),
+            .object(["command": .string("sleep 60"), "background": .bool(true)])
         )
-        #expect(shellOut.textOutput.contains("[redacted]"))
-        #expect(!shellOut.textOutput.contains("top-secret-42"))
-        #expect(shellOut.structuredContent?["output"]?.stringValue == "[redacted]")
+        #expect(!bgOut.isError)
+        while (try wsEnv.listExecSessions().first { $0.backgrounded }) == nil {
+            guard await execChanges.next() != nil else { break }
+        }
+        let running = try wsEnv.listExecSessions()
+        let bgSession = try #require(running.first { $0.backgrounded })
+        #expect(bgSession.command == "sleep 60")
+        #expect(bgSession.startedAtMs > 0)
+        #expect(bgOut.textOutput.contains("session_id"))
+
+        #expect(try wsEnv.killExecSession(bgSession.id))
+        while !(try wsEnv.listExecSessions().isEmpty) {
+            guard await execChanges.next() != nil else { break }
+        }
+        #expect(try wsEnv.listExecSessions().isEmpty)
+        await hookAgent.close()
         #endif
 
         // 7. Session display name persists via session_info and survives reopen.

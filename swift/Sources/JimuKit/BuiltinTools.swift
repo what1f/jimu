@@ -75,13 +75,31 @@ public struct JimuBackgroundEvent: Decodable, Sendable, Equatable {
     }
 }
 
+/// Read-only summary of an active `exec_command` session managed by a workspace environment.
+public struct JimuExecSessionInfo: Decodable, Sendable, Equatable {
+    public let id: UInt32
+    public let command: String
+    public let cwd: String
+    public let backgrounded: Bool
+    public let startedAtMs: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case id, command, cwd, backgrounded
+        case startedAtMs = "started_at_ms"
+    }
+}
+
 /// Shared working directory, HTTP client and lifetime for a set of built-in tools.
 public final class JimuWorkspaceEnvironment: @unchecked Sendable {
     public let workspace: URL
     /// One consumer receives up to 256 buffered events. New events replace the oldest when full.
     public let backgroundEvents: AsyncStream<JimuBackgroundEvent>
-    fileprivate let raw: OpaquePointer
+    /// Fires whenever active or backgrounded `exec_command` sessions start, move to the background, or exit.
+    public let execSessionsChanged: AsyncStream<Void>
+    @usableFromInline
+    let raw: OpaquePointer
     private let events: AsyncStream<JimuBackgroundEvent>.Continuation
+    private let execChanges: AsyncStream<Void>.Continuation
 
     public static let defaultMaxOutputBytes: Int = 50 * 1024
 
@@ -121,7 +139,8 @@ public final class JimuWorkspaceEnvironment: @unchecked Sendable {
         }
         let json = try encodeJSONString(config)
         let (stream, events) = AsyncStream<JimuBackgroundEvent>.makeStream(bufferingPolicy: .bufferingNewest(256))
-        let host = BuiltinHost(environment: environment, events: events)
+        let (execChangeStream, execChanges) = AsyncStream<Void>.makeStream(bufferingPolicy: .bufferingNewest(1))
+        let host = BuiltinHost(environment: environment, events: events, execChanges: execChanges)
         let hostPointer = Unmanaged.passRetained(host).toOpaque()
         let httpBridge = JimuSessionBridge(
             httpClient: httpClient, authorizeRequest: nil, beforeRequest: nil, initialTools: []
@@ -131,6 +150,7 @@ public final class JimuWorkspaceEnvironment: @unchecked Sendable {
             ctx: hostPointer,
             environment: environment == nil ? nil : builtinEnvironment,
             background_event: builtinBackgroundEvent,
+            exec_sessions_changed: builtinExecSessionsChanged,
             destroy: builtinHostDestroy
         )
         var http = JimuHttpCallbacks(
@@ -148,8 +168,48 @@ public final class JimuWorkspaceEnvironment: @unchecked Sendable {
         self.raw = raw
         self.workspace = workspace
         self.backgroundEvents = stream
+        self.execSessionsChanged = execChangeStream
         self.events = events
+        self.execChanges = execChanges
     }
+
+    #if os(macOS)
+    /// Lists currently running `exec_command` sessions in ascending ID order.
+    @_alwaysEmitIntoClient
+    public func listExecSessions() throws -> [JimuExecSessionInfo] {
+        var outJSON: UnsafeMutablePointer<CChar>?
+        var outError: UnsafeMutablePointer<CChar>?
+        let status = jimu_builtin_env_list_exec_sessions(raw, &outJSON, &outError)
+        let message = outError.map { ptr -> String in
+            defer { jimu_string_free(ptr) }
+            return String(cString: ptr)
+        }
+        guard status == JIMU_OK else {
+            throw JimuError.internalError(message ?? "Failed to list exec sessions")
+        }
+        guard let outJSON else { return [] }
+        defer { jimu_string_free(outJSON) }
+        let json = String(cString: outJSON)
+        return try JSONDecoder().decode([JimuExecSessionInfo].self, from: Data(json.utf8))
+    }
+
+    /// Requests termination of a running `exec_command` session by ID. Returns `true` if found.
+    @discardableResult
+    @_alwaysEmitIntoClient
+    public func killExecSession(_ id: UInt32) throws -> Bool {
+        var killed = false
+        var outError: UnsafeMutablePointer<CChar>?
+        let status = jimu_builtin_env_kill_exec_session(raw, id, &killed, &outError)
+        let message = outError.map { ptr -> String in
+            defer { jimu_string_free(ptr) }
+            return String(cString: ptr)
+        }
+        guard status == JIMU_OK else {
+            throw JimuError.internalError(message ?? "Failed to stop exec session")
+        }
+        return killed
+    }
+    #endif
 
     /// Cancels active tools and waits for subprocesses to exit.
     public func shutdown() async {
@@ -158,26 +218,35 @@ public final class JimuWorkspaceEnvironment: @unchecked Sendable {
             jimu_builtin_env_shutdown(raw, Unmanaged.passRetained(box).toOpaque(), jimuVoidDoneTrampoline)
         }
         events.finish()
+        execChanges.finish()
     }
 
     func beginShutdown() {
         jimu_builtin_env_shutdown(raw, nil, nil)
         events.finish()
+        execChanges.finish()
     }
 
     deinit {
         jimu_builtin_env_destroy(raw)
         events.finish()
+        execChanges.finish()
     }
 }
 
 private final class BuiltinHost: Sendable {
     let environment: (@Sendable () async -> [String: String])?
     let events: AsyncStream<JimuBackgroundEvent>.Continuation
+    let execChanges: AsyncStream<Void>.Continuation
 
-    init(environment: (@Sendable () async -> [String: String])?, events: AsyncStream<JimuBackgroundEvent>.Continuation) {
+    init(
+        environment: (@Sendable () async -> [String: String])?,
+        events: AsyncStream<JimuBackgroundEvent>.Continuation,
+        execChanges: AsyncStream<Void>.Continuation
+    ) {
         self.environment = environment
         self.events = events
+        self.execChanges = execChanges
     }
 }
 
@@ -201,6 +270,12 @@ private let builtinBackgroundEvent: JimuEventFn = { context, json in
     if let event = try? JSONDecoder().decode(JimuBackgroundEvent.self, from: Data(String(cString: json).utf8)) {
         host.events.yield(event)
     }
+}
+
+private let builtinExecSessionsChanged: JimuVoidDoneFn = { context in
+    guard let context else { return }
+    let host = Unmanaged<BuiltinHost>.fromOpaque(context).takeUnretainedValue()
+    host.execChanges.yield(())
 }
 
 private let builtinHostDestroy: JimuVoidDoneFn = { context in

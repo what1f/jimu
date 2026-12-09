@@ -7,8 +7,8 @@ use jimu_agent::{AgentTool, AgentToolResult, ToolProgressCallback};
 use jimu_ai::{BoxFuture, CancelToken, HttpTransport};
 #[cfg(not(target_os = "ios"))]
 use jimu_tools::{
-    BackgroundEventCallback, ExecCommandTool, MonitorManager, MonitorTool, ProcessSessionManager,
-    WriteStdinTool,
+    BackgroundEventCallback, ExecCommandTool, MonitorManager, MonitorTool, ProcessChangeCallback,
+    ProcessSessionManager, WriteStdinTool,
 };
 use jimu_tools::{
     EditTool, FindTool, GrepTool, ReadTool, SleepTool, ToolDefinitionOverride, WakeGate,
@@ -51,6 +51,7 @@ pub struct JimuBuiltinCallbacks {
     pub ctx: *mut c_void,
     pub environment: Option<JimuBuiltinEnvProviderFn>,
     pub background_event: Option<JimuEventFn>,
+    pub exec_sessions_changed: Option<JimuVoidDoneFn>,
     pub destroy: Option<JimuVoidDoneFn>,
 }
 
@@ -59,6 +60,8 @@ struct HostCallbacks {
     environment: Option<JimuBuiltinEnvProviderFn>,
     #[cfg(not(target_os = "ios"))]
     background_event: Option<JimuEventFn>,
+    #[cfg(not(target_os = "ios"))]
+    exec_sessions_changed: Option<JimuVoidDoneFn>,
     destroy: Option<JimuVoidDoneFn>,
 }
 
@@ -102,6 +105,8 @@ struct BuiltinEnv {
     wake_gate: WakeGate,
     #[cfg(not(target_os = "ios"))]
     background_event: Option<BackgroundEventCallback>,
+    #[cfg(not(target_os = "ios"))]
+    exec_sessions_changed: Option<ProcessChangeCallback>,
     #[cfg(not(target_os = "ios"))]
     process_manager: ManagerSlot,
     #[cfg(not(target_os = "ios"))]
@@ -201,9 +206,14 @@ impl BuiltinEnv {
 
     #[cfg(not(target_os = "ios"))]
     fn process_manager(&self) -> Result<ProcessSessionManager, String> {
+        let on_change = self.exec_sessions_changed.clone();
         self.manager(
             &self.process_manager,
-            ProcessSessionManager::new,
+            move |config, wake_gate, background_event| {
+                let manager = ProcessSessionManager::new(config, wake_gate, background_event);
+                manager.set_on_change(on_change);
+                manager
+            },
             |manager| Box::pin(async move { manager.shutdown().await }),
         )
     }
@@ -273,6 +283,8 @@ pub unsafe extern "C" fn jimu_builtin_env_create(
                 environment: callbacks.environment,
                 #[cfg(not(target_os = "ios"))]
                 background_event: callbacks.background_event,
+                #[cfg(not(target_os = "ios"))]
+                exec_sessions_changed: callbacks.exec_sessions_changed,
                 destroy: callbacks.destroy,
             })
         });
@@ -297,14 +309,23 @@ pub unsafe extern "C" fn jimu_builtin_env_create(
             }));
         }
         #[cfg(not(target_os = "ios"))]
-        let background_event = host.and_then(|host| {
+        let background_event = host.as_ref().and_then(|host| {
             let send = host.background_event?;
+            let host = host.clone();
             let callback: BackgroundEventCallback = Arc::new(move |event| {
                 if let Ok(json) = serde_json::to_string(&event)
                     && let Ok(json) = CString::new(json)
                 {
                     send(host.ctx.as_ptr(), json.as_ptr());
                 }
+            });
+            Some(callback)
+        });
+        #[cfg(not(target_os = "ios"))]
+        let exec_sessions_changed = host.and_then(|host| {
+            let notify = host.exec_sessions_changed?;
+            let callback: ProcessChangeCallback = Arc::new(move || {
+                notify(host.ctx.as_ptr());
             });
             Some(callback)
         });
@@ -320,6 +341,8 @@ pub unsafe extern "C" fn jimu_builtin_env_create(
             wake_gate: WakeGate::new(),
             #[cfg(not(target_os = "ios"))]
             background_event,
+            #[cfg(not(target_os = "ios"))]
+            exec_sessions_changed,
             #[cfg(not(target_os = "ios"))]
             process_manager: OnceLock::new(),
             #[cfg(not(target_os = "ios"))]
@@ -664,6 +687,94 @@ pub unsafe extern "C" fn jimu_builtin_run_destroy(run: *mut JimuBuiltinRun) {
             drop(unsafe { Box::from_raw(run) });
         }
     }));
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jimu_builtin_env_list_exec_sessions(
+    env: *mut JimuBuiltinEnv,
+    out_json: *mut *mut c_char,
+    out_error: *mut *mut c_char,
+) -> JimuStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_json.is_null() {
+            unsafe { write_out_string(out_error, "out_json is null") };
+            return JimuStatus::ErrInvalidArgument;
+        }
+        unsafe { *out_json = null_mut() };
+        let Some(env) = (unsafe { env.as_ref() }) else {
+            unsafe { write_out_string(out_error, "env is null") };
+            return JimuStatus::ErrInvalidArgument;
+        };
+        #[cfg(not(target_os = "ios"))]
+        let json = {
+            let sessions = env
+                .0
+                .process_manager
+                .get()
+                .and_then(|slot| slot.downcast_ref::<ProcessSessionManager>())
+                .map(ProcessSessionManager::list_running)
+                .unwrap_or_default();
+            match serde_json::to_string(&sessions) {
+                Ok(json) => json,
+                Err(e) => {
+                    unsafe { write_out_string(out_error, e.to_string()) };
+                    return JimuStatus::ErrInternal;
+                }
+            }
+        };
+        #[cfg(target_os = "ios")]
+        let json = {
+            let _ = env;
+            "[]".to_string()
+        };
+        unsafe { write_out_string(out_json, json) };
+        JimuStatus::Ok
+    }))
+    .unwrap_or_else(|_| {
+        unsafe {
+            write_out_string(
+                out_error,
+                "panic inside jimu_builtin_env_list_exec_sessions",
+            )
+        };
+        JimuStatus::ErrInternal
+    })
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jimu_builtin_env_kill_exec_session(
+    env: *mut JimuBuiltinEnv,
+    session_id: u32,
+    out_killed: *mut bool,
+    out_error: *mut *mut c_char,
+) -> JimuStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(env) = (unsafe { env.as_ref() }) else {
+            unsafe { write_out_string(out_error, "env is null") };
+            return JimuStatus::ErrInvalidArgument;
+        };
+        #[cfg(not(target_os = "ios"))]
+        let killed = env
+            .0
+            .process_manager
+            .get()
+            .and_then(|slot| slot.downcast_ref::<ProcessSessionManager>())
+            .map(|manager| manager.kill(session_id))
+            .unwrap_or(false);
+        #[cfg(target_os = "ios")]
+        let killed = {
+            let _ = (env, session_id);
+            false
+        };
+        if !out_killed.is_null() {
+            unsafe { *out_killed = killed };
+        }
+        JimuStatus::Ok
+    }))
+    .unwrap_or_else(|_| {
+        unsafe { write_out_string(out_error, "panic inside jimu_builtin_env_kill_exec_session") };
+        JimuStatus::ErrInternal
+    })
 }
 
 #[unsafe(no_mangle)]

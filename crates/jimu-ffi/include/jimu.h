@@ -12,6 +12,7 @@ extern "C" {
 typedef struct JimuSession JimuSession;
 typedef struct JimuHttpStream JimuHttpStream;
 typedef struct JimuToolCompletion JimuToolCompletion;
+typedef struct JimuMiddlewareCompletion JimuMiddlewareCompletion;
 
 typedef enum JimuStatus {
     JIMU_OK = 0,
@@ -82,6 +83,27 @@ typedef struct JimuToolCallbacks {
     JimuToolCancelFn cancel;
 } JimuToolCallbacks;
 
+/* ---- Host Tool Middleware Hook Callbacks ---- */
+
+typedef void (*JimuMiddlewareHookFn)(
+    void *ctx,
+    uint64_t call_handle_id,
+    const char *payload_json,
+    JimuMiddlewareCompletion *completion
+);
+
+typedef void (*JimuMiddlewareCancelFn)(
+    void *ctx,
+    uint64_t call_handle_id
+);
+
+typedef struct JimuMiddlewareCallbacks {
+    void *ctx;
+    JimuMiddlewareHookFn before_tool_call;
+    JimuMiddlewareHookFn after_tool_call;
+    JimuMiddlewareCancelFn cancel;
+} JimuMiddlewareCallbacks;
+
 /* ---- Event & Async Completion Callbacks ---- */
 
 typedef void (*JimuEventFn)(
@@ -139,6 +161,12 @@ void jimu_tool_complete(
     const char *error_message
 );
 
+/* Complete a middleware hook invocation. Pass NULL for result_json to leave unchanged. */
+void jimu_middleware_complete(
+    JimuMiddlewareCompletion *completion,
+    const char *result_json
+);
+
 /* ---- Independent Workspace Tools ---- */
 
 typedef struct JimuBuiltinEnv JimuBuiltinEnv;
@@ -152,6 +180,7 @@ typedef struct JimuBuiltinCallbacks {
     void *ctx;
     JimuBuiltinEnvProviderFn environment;
     JimuEventFn background_event;
+    JimuVoidDoneFn exec_sessions_changed;
     JimuVoidDoneFn destroy;
 } JimuBuiltinCallbacks;
 
@@ -173,6 +202,21 @@ void jimu_builtin_env_complete(JimuBuiltinEnvCompletion *completion, const char 
  * Destroy starts the same shutdown and frees the handle without waiting. */
 void jimu_builtin_env_shutdown(JimuBuiltinEnv *env, void *ctx, JimuVoidDoneFn on_done);
 void jimu_builtin_env_destroy(JimuBuiltinEnv *env);
+
+/* Lists currently running exec_command sessions as a JSON array (empty on iOS). */
+JimuStatus jimu_builtin_env_list_exec_sessions(
+    JimuBuiltinEnv *env,
+    char **out_json,
+    char **out_error
+);
+
+/* Requests termination of a running exec_command session by ID (false on iOS). */
+JimuStatus jimu_builtin_env_kill_exec_session(
+    JimuBuiltinEnv *env,
+    uint32_t session_id,
+    bool *out_killed,
+    char **out_error
+);
 
 JimuBuiltinTool *jimu_builtin_tool_read(JimuBuiltinEnv *env, char **out_error);
 JimuBuiltinTool *jimu_builtin_tool_write(JimuBuiltinEnv *env, char **out_error);
@@ -216,6 +260,7 @@ JimuStatus jimu_session_open(
     const char *config_json,
     JimuHttpCallbacks http_callbacks,
     JimuToolCallbacks tool_callbacks,
+    JimuMiddlewareCallbacks middleware_callbacks,
     JimuSession **out_session,
     char **out_error
 );

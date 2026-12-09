@@ -638,6 +638,114 @@ public struct JimuSessionEntry: Sendable, Equatable {
     }
 }
 
+/// Context passed to `JimuToolHooks.beforeToolCall`.
+public struct JimuBeforeToolCallContext: Sendable, Equatable {
+    public let toolCallID: String
+    public let toolName: String
+    public let arguments: JSONValue
+
+    public init(toolCallID: String, toolName: String, arguments: JSONValue) {
+        self.toolCallID = toolCallID
+        self.toolName = toolName
+        self.arguments = arguments
+    }
+}
+
+/// Decision returned by `JimuToolHooks.beforeToolCall`.
+public struct JimuBeforeToolCallDecision: Sendable, Equatable, Encodable {
+    public var block: Bool
+    public var reason: String?
+    public var terminate: Bool
+    public var argumentsOverride: JSONValue?
+
+    public init(
+        block: Bool = false,
+        reason: String? = nil,
+        terminate: Bool = false,
+        argumentsOverride: JSONValue? = nil
+    ) {
+        self.block = block
+        self.reason = reason
+        self.terminate = terminate
+        self.argumentsOverride = argumentsOverride
+    }
+
+    public static func block(reason: String, terminate: Bool = false) -> Self {
+        Self(block: true, reason: reason, terminate: terminate, argumentsOverride: nil)
+    }
+
+    public static func rewriteArguments(_ arguments: JSONValue) -> Self {
+        Self(block: false, reason: nil, terminate: false, argumentsOverride: arguments)
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case block
+        case reason
+        case terminate
+        case argumentsOverride = "args_override"
+    }
+}
+
+/// Context passed to `JimuToolHooks.afterToolCall`.
+public struct JimuAfterToolCallContext: Sendable, Equatable {
+    public let toolCallID: String
+    public let toolName: String
+    public let arguments: JSONValue
+    public let result: JimuToolOutput
+
+    public init(toolCallID: String, toolName: String, arguments: JSONValue, result: JimuToolOutput) {
+        self.toolCallID = toolCallID
+        self.toolName = toolName
+        self.arguments = arguments
+        self.result = result
+    }
+}
+
+/// Partial override returned by `JimuToolHooks.afterToolCall`.
+public struct JimuAfterToolCallOverride: Sendable, Equatable, Encodable {
+    public var content: [JimuContentPart]?
+    public var details: JSONValue?
+    public var structuredContent: JSONValue?
+    public var isError: Bool?
+    public var terminate: Bool?
+
+    public init(
+        content: [JimuContentPart]? = nil,
+        details: JSONValue? = nil,
+        structuredContent: JSONValue? = nil,
+        isError: Bool? = nil,
+        terminate: Bool? = nil
+    ) {
+        self.content = content
+        self.details = details
+        self.structuredContent = structuredContent
+        self.isError = isError
+        self.terminate = terminate
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case content
+        case details
+        case structuredContent = "structured_content"
+        case isError = "is_error"
+        case terminate
+    }
+}
+
+/// Session-wide hooks invoked before and after every tool call (resident, deferred, and codemode).
+public struct JimuToolHooks: Sendable {
+    public var beforeToolCall: (@Sendable (JimuBeforeToolCallContext) async throws -> JimuBeforeToolCallDecision?)?
+    public var afterToolCall: (@Sendable (JimuAfterToolCallContext) async throws -> JimuAfterToolCallOverride?)?
+
+    public init(
+        beforeToolCall: (@Sendable (JimuBeforeToolCallContext) async throws -> JimuBeforeToolCallDecision?)? = nil,
+        afterToolCall: (@Sendable (JimuAfterToolCallContext) async throws -> JimuAfterToolCallOverride?)? = nil
+    ) {
+        self.beforeToolCall = beforeToolCall
+        self.afterToolCall = afterToolCall
+    }
+}
+
 /// Dynamic per-request authorization hook invoked before every outbound LLM HTTP request.
 public typealias JimuRequestAuthorizer = @Sendable (inout URLRequest) async throws -> Void
 
@@ -678,6 +786,8 @@ public struct JimuConfiguration: Sendable {
     public var authorizeRequest: JimuRequestAuthorizer?
     /// Optional hook invoked right before every LLM HTTP request with the exact JSON request body bytes.
     public var beforeRequest: (@Sendable (Data) async throws -> Void)?
+    /// Optional session-wide hooks invoked before and after every tool call.
+    public var toolHooks: JimuToolHooks?
 
     public init(
         model: JimuModel,
@@ -709,7 +819,8 @@ public struct JimuConfiguration: Sendable {
         rollbackFirstTurnOnFailure: Bool = false,
         httpClient: (any JimuHTTPClient)? = nil,
         authorizeRequest: JimuRequestAuthorizer? = nil,
-        beforeRequest: (@Sendable (Data) async throws -> Void)? = nil
+        beforeRequest: (@Sendable (Data) async throws -> Void)? = nil,
+        toolHooks: JimuToolHooks? = nil
     ) {
         self.model = model
         self.systemPrompt = systemPrompt
@@ -741,5 +852,6 @@ public struct JimuConfiguration: Sendable {
         self.httpClient = httpClient
         self.authorizeRequest = authorizeRequest
         self.beforeRequest = beforeRequest
+        self.toolHooks = toolHooks
     }
 }

@@ -1,3 +1,4 @@
+use crate::middleware::{FfiAgentMiddleware, JimuMiddlewareCallbacks, SendMiddlewareCallbacks};
 use crate::tools::{FfiAgentTool, JimuToolCallbacks, SendToolCallbacks};
 use crate::transport::{FfiHttpTransport, JimuHttpCallbacks, SendHttpCallbacks};
 use crate::types::{
@@ -76,10 +77,14 @@ impl FfiSession {
         config: FfiSessionConfig,
         http_callbacks: JimuHttpCallbacks,
         tool_callbacks: JimuToolCallbacks,
+        middleware_callbacks: JimuMiddlewareCallbacks,
     ) -> Result<Arc<Self>, (JimuStatus, String)> {
         let http_cb = SendHttpCallbacks::new(http_callbacks)
             .map_err(|e| (JimuStatus::ErrInvalidArgument, e))?;
         let tool_cb = SendToolCallbacks::new(tool_callbacks, Some(Arc::clone(&http_cb)));
+        let middleware_cb = middleware_callbacks.has_hooks().then(|| {
+            SendMiddlewareCallbacks::new(middleware_callbacks, Some(Arc::clone(&http_cb)))
+        });
         let next_tool_call_id = Arc::new(AtomicU64::new(1));
 
         let transport = Arc::new(FfiHttpTransport::new(Arc::clone(&http_cb)));
@@ -156,6 +161,12 @@ impl FfiSession {
                 KitToolSpec::resident(tool)
             };
             kit_cfg.tools.push(kit_spec);
+        }
+
+        if let Some(middleware_cb) = middleware_cb {
+            kit_cfg
+                .middlewares
+                .push(Arc::new(FfiAgentMiddleware::new(middleware_cb)));
         }
 
         let kit = Arc::new(KitSession::new(provider, kit_cfg).map_err(|e| {

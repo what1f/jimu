@@ -86,6 +86,7 @@ public actor JimuAgent {
             httpClient: httpClient,
             authorizeRequest: configuration.authorizeRequest,
             beforeRequest: configuration.beforeRequest,
+            toolHooks: configuration.toolHooks,
             initialTools: configuration.tools
         )
         let bridgePtr = Unmanaged.passRetained(bridge).toOpaque()
@@ -101,6 +102,12 @@ public actor JimuAgent {
             execute: jimuToolExecuteTrampoline,
             cancel: jimuToolCancelTrampoline
         )
+        let middlewareCallbacks = JimuMiddlewareCallbacks(
+            ctx: bridgePtr,
+            before_tool_call: configuration.toolHooks?.beforeToolCall == nil ? nil : jimuBeforeToolCallTrampoline,
+            after_tool_call: configuration.toolHooks?.afterToolCall == nil ? nil : jimuAfterToolCallTrampoline,
+            cancel: configuration.toolHooks == nil ? nil : jimuMiddlewareCancelTrampoline
+        )
 
         let configJSON: String
         do {
@@ -113,7 +120,7 @@ public actor JimuAgent {
         var sessionPtr: OpaquePointer?
         var errorPtr: UnsafeMutablePointer<CChar>?
         let status = configJSON.withCString { cstr in
-            jimu_session_open(cstr, httpCallbacks, toolCallbacks, &sessionPtr, &errorPtr)
+            jimu_session_open(cstr, httpCallbacks, toolCallbacks, middlewareCallbacks, &sessionPtr, &errorPtr)
         }
         guard status == JIMU_OK, let sessionPtr else {
             Unmanaged<JimuSessionBridge>.fromOpaque(bridgePtr).release()

@@ -6,7 +6,7 @@ use crate::util::{TailSpilloverBuffer, TruncatedOutput, display_path, resolve_pa
 use jimu_agent::{AgentTool, AgentToolResult, ToolExecutionMode, ToolProgressCallback};
 use jimu_ai::{BoxFuture, CancelToken, ToolDefinition};
 use jimu_schema::{bool_schema, int_schema, obj_schema, str_schema, with_bounds, with_description};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 #[cfg(unix)]
@@ -19,7 +19,7 @@ use std::os::fd::{AsRawFd, FromRawFd};
 use std::path::PathBuf;
 use std::process::{ExitStatus, Stdio};
 use std::sync::{Arc, Mutex, Weak};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 #[cfg(unix)]
 use tokio::io::Interest;
 #[cfg(unix)]
@@ -174,15 +174,20 @@ fn format_signal_notice(_status: Option<ExitStatus>) -> String {
     "Command failed.".to_string()
 }
 
+/// Synchronous notification fired when active or backgrounded command sessions change.
+/// Enqueue work and return promptly without blocking.
+pub type ProcessChangeCallback = Arc<dyn Fn() + Send + Sync>;
+
 /// Owns running commands and a bounded set of completed background sessions
 /// whose final output can still be collected. Clones share the same sessions.
 /// Read-only summary of an active command session managed by [`ProcessSessionManager`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RunningProcessInfo {
     pub id: u32,
     pub command: String,
     pub cwd: PathBuf,
     pub backgrounded: bool,
+    pub started_at_ms: u64,
 }
 
 #[derive(Clone)]
@@ -191,8 +196,29 @@ pub struct ProcessSessionManager(Arc<SessionManagerInner>);
 struct SessionManagerInner {
     workspace: Arc<WorkspaceToolsConfig>,
     events: BackgroundEvents,
+    on_change: Mutex<Option<ProcessChangeCallback>>,
     max_sessions: usize,
     sessions: Mutex<Sessions>,
+}
+
+impl SessionManagerInner {
+    fn notify_changed(&self) {
+        let callback = self
+            .on_change
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        if let Some(callback) = callback {
+            let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback()));
+        }
+    }
+}
+
+fn now_unix_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 #[derive(Default)]
@@ -246,9 +272,16 @@ impl ProcessSessionManager {
                 wake_gate,
                 callback,
             },
+            on_change: Mutex::new(None),
             max_sessions,
             sessions: Mutex::default(),
         }))
+    }
+
+    /// Registers or replaces a synchronous observer notified whenever active or backgrounded
+    /// command sessions start, transition to the background, or exit.
+    pub fn set_on_change(&self, callback: Option<ProcessChangeCallback>) {
+        *self.0.on_change.lock().unwrap_or_else(|e| e.into_inner()) = callback;
     }
 
     /// List currently running command sessions in ascending ID order.
@@ -264,6 +297,7 @@ impl ProcessSessionManager {
                     command: session.command.clone(),
                     cwd: session.cwd.clone(),
                     backgrounded: state.backgrounded,
+                    started_at_ms: session.started_at_ms,
                 })
             })
             .collect();
@@ -334,6 +368,7 @@ impl ProcessSessionManager {
             id,
             command: command.clone(),
             cwd,
+            started_at_ms: now_unix_ms(),
             tty: args.tty,
             notify_on_exit: args.background,
             control: child.control.clone(),
@@ -354,6 +389,9 @@ impl ProcessSessionManager {
         sessions.active.insert(id, session.clone());
 
         drop(sessions);
+        if args.background {
+            self.0.notify_changed();
+        }
         let manager = Arc::downgrade(&self.0);
         let cleanup_manager = manager.clone();
         let cleanup_session = session.clone();
@@ -369,24 +407,35 @@ impl ProcessSessionManager {
                 progress,
             ),
             move || {
-                if let Some(manager) = cleanup_manager.upgrade() {
-                    manager
+                let was_active = if let Some(manager) = cleanup_manager.upgrade() {
+                    let removed = manager
                         .sessions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .active
-                        .remove(&id);
-                }
-                cleanup_session
-                    .state
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .exit
-                    .get_or_insert(ProcessExit {
+                        .remove(&id)
+                        .is_some();
+                    (Some(manager), removed)
+                } else {
+                    (None, false)
+                };
+                let was_backgrounded = {
+                    let mut state = cleanup_session
+                        .state
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    state.exit.get_or_insert(ProcessExit {
                         reason: ProcessEnd::Stopped,
                         status: None,
                     });
+                    state.backgrounded
+                };
                 cleanup_session.changed.notify_waiters();
+                if let (Some(manager), true) = was_active
+                    && was_backgrounded
+                {
+                    manager.notify_changed();
+                }
             },
         );
         Ok(session)
@@ -397,6 +446,7 @@ impl ProcessSessionManager {
         session: &Session,
         explicit_background: bool,
     ) -> Result<AgentToolResult, String> {
+        let mut transitioned_to_background = false;
         let (unread, exit) = {
             let sessions = self.0.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
@@ -406,6 +456,7 @@ impl ProcessSessionManager {
                 }
                 sessions.check_background_capacity(self.0.max_sessions, Some(session.id))?;
                 state.backgrounded = true;
+                transitioned_to_background = true;
             }
             let unread = session.take_output(&mut state);
             let exit = if explicit_background {
@@ -418,6 +469,9 @@ impl ProcessSessionManager {
             };
             (unread, exit)
         };
+        if transitioned_to_background {
+            self.0.notify_changed();
+        }
         Ok(session.render(unread, exit))
     }
 
@@ -455,6 +509,7 @@ struct Session {
     id: u32,
     command: String,
     cwd: PathBuf,
+    started_at_ms: u64,
     tty: bool,
     notify_on_exit: bool,
     control: Arc<ProcessControl>,
@@ -635,7 +690,9 @@ async fn run_shell(
         });
     };
     let (exit, ()) = tokio::join!(child.wait(deadline, None), read);
-    let (emit_callback, wake_only_reason, event_output) = if let Some(manager) = manager.upgrade() {
+    let (emit_callback, wake_only_reason, event_output, notify_changed) = if let Some(manager) =
+        manager.upgrade()
+    {
         let mut sessions = manager.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
         state.exit = Some(exit);
@@ -652,28 +709,32 @@ async fn run_shell(
                 sessions.finished.pop_front();
             }
             if !should_deliver {
-                (false, None, String::new())
+                (false, None, String::new(), true)
             } else if session.notify_on_exit {
-                (true, None, rendered)
+                (true, None, rendered, true)
             } else {
                 let reason = match exit.reason {
                     ProcessEnd::Timeout => ShellStopReason::Timeout,
                     _ => ShellStopReason::Exited,
                 };
-                (false, Some(reason.wake_reason()), String::new())
+                (false, Some(reason.wake_reason()), String::new(), true)
             }
         } else {
-            (false, None, String::new())
+            (false, None, String::new(), false)
         }
     } else {
         session.state.lock().unwrap_or_else(|e| e.into_inner()).exit = Some(exit);
-        (false, None, String::new())
+        (false, None, String::new(), false)
     };
     session.changed.notify_waiters();
     session.input.lock().await.take();
     drop(output);
 
-    if let Some(events) = manager.upgrade().map(|manager| manager.events.clone()) {
+    if let Some(manager) = manager.upgrade() {
+        if notify_changed {
+            manager.notify_changed();
+        }
+        let events = manager.events.clone();
         if emit_callback {
             let reason = match exit.reason {
                 ProcessEnd::Timeout => ShellStopReason::Timeout,

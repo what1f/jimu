@@ -126,9 +126,13 @@ pub trait AgentTool: Send + Sync {
 
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BeforeToolCallResult {
+    #[serde(default)]
     pub block: bool,
+    #[serde(default)]
     pub reason: Option<String>,
+    #[serde(default)]
     pub terminate: bool,
+    #[serde(default)]
     pub args_override: Option<Value>,
 }
 

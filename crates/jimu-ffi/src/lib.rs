@@ -8,6 +8,7 @@
 #![allow(clippy::missing_safety_doc)]
 
 mod builtin_tools;
+mod middleware;
 mod oauth;
 mod session;
 mod tools;
@@ -15,6 +16,9 @@ mod transport;
 mod types;
 
 pub use builtin_tools::*;
+pub use middleware::{
+    JimuMiddlewareCallbacks, JimuMiddlewareCancelFn, JimuMiddlewareCompletion, JimuMiddlewareHookFn,
+};
 pub use oauth::*;
 pub use session::{JimuEventFn, JimuResultDoneFn, JimuSession, JimuStreamDoneFn, JimuVoidDoneFn};
 pub use tools::{JimuToolCallbacks, JimuToolCancelFn, JimuToolCompletion, JimuToolExecuteFn};
@@ -208,6 +212,25 @@ pub unsafe extern "C" fn jimu_tool_complete(
     }));
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jimu_middleware_complete(
+    completion: *mut JimuMiddlewareCompletion,
+    result_json: *const c_char,
+) {
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        if completion.is_null() {
+            return;
+        }
+        let boxed = unsafe { Box::from_raw(completion) };
+        if result_json.is_null() {
+            boxed.complete(None);
+            return;
+        }
+        let raw = unsafe { read_cstr(result_json, "result_json") }.ok();
+        boxed.complete(raw.map(str::to_owned));
+    }));
+}
+
 /* ---- Session Lifecycle & Operations ---- */
 
 #[unsafe(no_mangle)]
@@ -215,6 +238,7 @@ pub unsafe extern "C" fn jimu_session_open(
     config_json: *const c_char,
     http_callbacks: JimuHttpCallbacks,
     tool_callbacks: JimuToolCallbacks,
+    middleware_callbacks: JimuMiddlewareCallbacks,
     out_session: *mut *mut JimuSession,
     out_error: *mut *mut c_char,
 ) -> JimuStatus {
@@ -238,7 +262,7 @@ pub unsafe extern "C" fn jimu_session_open(
                 return JimuStatus::ErrInvalidArgument;
             }
         };
-        match FfiSession::create(cfg, http_callbacks, tool_callbacks) {
+        match FfiSession::create(cfg, http_callbacks, tool_callbacks, middleware_callbacks) {
             Ok(inner) => {
                 unsafe { *out_session = Box::into_raw(Box::new(JimuSession { inner })) };
                 JimuStatus::Ok

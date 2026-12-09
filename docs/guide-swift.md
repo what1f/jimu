@@ -118,10 +118,11 @@ let clipboardTool = JimuTool(
 }
 ```
 
-### 3.3 权限审批弹窗与输出脱敏
-通过 `JimuToolApproval`（或执行前后拦截回调）集中处理高危操作确认与密钥脱敏，无需自己重包工具逻辑：
-- 只读工具（`read` / `find` / `grep`）可直接放行；
-- 写入与终端工具（`write` / `edit` / `execCommand`）在执行前挂起等待用户在 UI 审批卡片点击允许或拒绝；用户取消回复时审批等待会自动响应 Swift Concurrency `CancellationError` 立即退出。
+### 3.3 权限审批、输入改写与输出脱敏（`JimuToolHooks`）
+通过 `JimuConfiguration.toolHooks`（底层桥接 `jimu-agent::AgentMiddleware`，统一覆盖常驻、延迟 `call_tool` 与 `exec` 沙盒内的全部工具调用）集中处理审批拦截、参数改写与密钥脱敏，无需逐个手包工具：
+- `beforeToolCall`：返回 `.block(reason:)` 拦截执行，或返回 `.rewriteArguments(...)` 在执行前改写参数（如展开密钥占位符）；用户取消回复时任务会自动收到 `CancellationError`。
+- `afterToolCall`：按字段替换工具结果（如统一对输出文本做密钥脱敏或截断），`JimuWorkspaceTools` 仅负责透传 `environment` 环境变量。
+- 后台终端观测（macOS）：`JimuWorkspaceEnvironment` 提供 `execSessionsChanged` 事件流、`listExecSessions()` 与 `killExecSession(_:)`（均经 `@_alwaysEmitIntoClient` 保持未使用时 `-dead_strip` 零体积开销），供宿主展示与手动停止后台 `exec_command` 会话。
 
 ---
 

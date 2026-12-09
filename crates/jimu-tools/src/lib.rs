@@ -41,7 +41,8 @@ pub use events::{
 };
 #[cfg(all(feature = "shell", not(target_os = "ios")))]
 pub use exec_session::{
-    ExecCommandTool, ProcessSessionManager, RunningProcessInfo, WriteStdinTool,
+    ExecCommandTool, ProcessChangeCallback, ProcessSessionManager, RunningProcessInfo,
+    WriteStdinTool,
 };
 #[cfg(feature = "search")]
 pub use find::FindTool;

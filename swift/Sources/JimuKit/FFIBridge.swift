@@ -349,22 +349,27 @@ final class JimuSessionBridge: @unchecked Sendable {
     private let httpClient: any JimuHTTPClient
     private let authorizeRequest: JimuRequestAuthorizer?
     private let beforeRequest: (@Sendable (Data) async throws -> Void)?
+    private let toolHooks: JimuToolHooks?
 
     private let lock = NSLock()
     private var toolsByName: [String: JimuTool]
     private var httpTasks: [UInt64: Task<Void, Never>] = [:]
     private var toolTasks: [UInt64: Task<Void, Never>] = [:]
     private var cancelledToolHandles: Set<UInt64> = []
+    private var middlewareTasks: [UInt64: Task<Void, Never>] = [:]
+    private var cancelledMiddlewareHandles: Set<UInt64> = []
 
     init(
         httpClient: any JimuHTTPClient,
         authorizeRequest: JimuRequestAuthorizer?,
         beforeRequest: (@Sendable (Data) async throws -> Void)?,
+        toolHooks: JimuToolHooks? = nil,
         initialTools: [JimuTool]
     ) {
         self.httpClient = httpClient
         self.authorizeRequest = authorizeRequest
         self.beforeRequest = beforeRequest
+        self.toolHooks = toolHooks
         self.toolsByName = Dictionary(initialTools.map { ($0.name, $0) }, uniquingKeysWith: { _, last in last })
     }
 
@@ -385,16 +390,20 @@ final class JimuSessionBridge: @unchecked Sendable {
     }
 
     func cancelAll() {
-        let (httpList, toolList) = lock.withLock { () -> ([Task<Void, Never>], [Task<Void, Never>]) in
+        let (httpList, toolList, mwList) = lock.withLock { () -> ([Task<Void, Never>], [Task<Void, Never>], [Task<Void, Never>]) in
             let h = Array(httpTasks.values)
             let t = Array(toolTasks.values)
+            let m = Array(middlewareTasks.values)
             httpTasks.removeAll()
             toolTasks.removeAll()
             cancelledToolHandles.removeAll()
-            return (h, t)
+            middlewareTasks.removeAll()
+            cancelledMiddlewareHandles.removeAll()
+            return (h, t, m)
         }
         for task in httpList { task.cancel() }
         for task in toolList { task.cancel() }
+        for task in mwList { task.cancel() }
     }
 
     // MARK: HTTP Dispatch
@@ -695,6 +704,153 @@ final class JimuSessionBridge: @unchecked Sendable {
             guardBox.complete(resultJSON: nil, errorMessage: error.localizedDescription)
         }
     }
+
+    // MARK: Middleware Dispatch
+
+    private struct WireBeforePayload: Decodable {
+        let toolCallID: String
+        let toolName: String
+        let arguments: JSONValue
+
+        enum CodingKeys: String, CodingKey {
+            case toolCallID = "tool_call_id"
+            case toolName = "tool_name"
+            case arguments
+        }
+    }
+
+    private struct WireAfterPayload: Decodable {
+        let toolCallID: String
+        let toolName: String
+        let arguments: JSONValue
+        let result: JimuToolOutput
+
+        enum CodingKeys: String, CodingKey {
+            case toolCallID = "tool_call_id"
+            case toolName = "tool_name"
+            case arguments
+            case result
+        }
+    }
+
+    func startBeforeToolCall(
+        callHandleID: UInt64,
+        payloadJSON: String,
+        completionPtr: SendableToolCompletionPtr
+    ) {
+        startMiddlewareTask(callHandleID: callHandleID, completionPtr: completionPtr) { [weak self] in
+            guard let self, let hook = self.toolHooks?.beforeToolCall else {
+                jimu_middleware_complete(completionPtr.raw, nil)
+                return
+            }
+            guard let data = payloadJSON.data(using: .utf8),
+                  let payload = try? JSONDecoder().decode(WireBeforePayload.self, from: data)
+            else {
+                jimu_middleware_complete(completionPtr.raw, nil)
+                return
+            }
+            do {
+                try Task.checkCancellation()
+                let ctx = JimuBeforeToolCallContext(
+                    toolCallID: payload.toolCallID,
+                    toolName: payload.toolName,
+                    arguments: payload.arguments
+                )
+                if let decision = try await hook(ctx), let json = try? encodeJSONString(decision) {
+                    json.withCString { jimu_middleware_complete(completionPtr.raw, $0) }
+                } else {
+                    jimu_middleware_complete(completionPtr.raw, nil)
+                }
+            } catch is CancellationError {
+                let decision = JimuBeforeToolCallDecision(block: true, reason: "Cancelled", terminate: true)
+                if let json = try? encodeJSONString(decision) {
+                    json.withCString { jimu_middleware_complete(completionPtr.raw, $0) }
+                } else {
+                    jimu_middleware_complete(completionPtr.raw, nil)
+                }
+            } catch {
+                let decision = JimuBeforeToolCallDecision(block: true, reason: error.localizedDescription)
+                if let json = try? encodeJSONString(decision) {
+                    json.withCString { jimu_middleware_complete(completionPtr.raw, $0) }
+                } else {
+                    jimu_middleware_complete(completionPtr.raw, nil)
+                }
+            }
+        }
+    }
+
+    func startAfterToolCall(
+        callHandleID: UInt64,
+        payloadJSON: String,
+        completionPtr: SendableToolCompletionPtr
+    ) {
+        startMiddlewareTask(callHandleID: callHandleID, completionPtr: completionPtr) { [weak self] in
+            guard let self, let hook = self.toolHooks?.afterToolCall else {
+                jimu_middleware_complete(completionPtr.raw, nil)
+                return
+            }
+            guard let data = payloadJSON.data(using: .utf8),
+                  let payload = try? JSONDecoder().decode(WireAfterPayload.self, from: data)
+            else {
+                jimu_middleware_complete(completionPtr.raw, nil)
+                return
+            }
+            do {
+                try Task.checkCancellation()
+                let ctx = JimuAfterToolCallContext(
+                    toolCallID: payload.toolCallID,
+                    toolName: payload.toolName,
+                    arguments: payload.arguments,
+                    result: payload.result
+                )
+                if let override = try await hook(ctx), let json = try? encodeJSONString(override) {
+                    json.withCString { jimu_middleware_complete(completionPtr.raw, $0) }
+                } else {
+                    jimu_middleware_complete(completionPtr.raw, nil)
+                }
+            } catch {
+                jimu_middleware_complete(completionPtr.raw, nil)
+            }
+        }
+    }
+
+    private func startMiddlewareTask(
+        callHandleID: UInt64,
+        completionPtr: SendableToolCompletionPtr,
+        operation: @escaping @Sendable () async -> Void
+    ) {
+        let alreadyCancelled = lock.withLock { () -> Bool in
+            if cancelledMiddlewareHandles.remove(callHandleID) != nil {
+                return true
+            }
+            middlewareTasks[callHandleID] = Task { [weak self] in
+                defer { self?.removeMiddlewareTask(callHandleID) }
+                await operation()
+            }
+            return false
+        }
+        if alreadyCancelled {
+            jimu_middleware_complete(completionPtr.raw, nil)
+        }
+    }
+
+    func cancelMiddleware(callHandleID: UInt64) {
+        let task = lock.withLock { () -> Task<Void, Never>? in
+            if let existing = middlewareTasks.removeValue(forKey: callHandleID) {
+                return existing
+            }
+            cancelledMiddlewareHandles.insert(callHandleID)
+            return nil
+        }
+        task?.cancel()
+    }
+
+    private func removeMiddlewareTask(_ callHandleID: UInt64) {
+        lock.withLock {
+            _ = middlewareTasks.removeValue(forKey: callHandleID)
+            _ = cancelledMiddlewareHandles.remove(callHandleID)
+        }
+    }
 }
 
 // MARK: - C Trampolines
@@ -748,6 +904,34 @@ let jimuToolCancelTrampoline: JimuToolCancelFn = { ctx, callHandleID in
     guard let ctx else { return }
     let bridge = Unmanaged<JimuSessionBridge>.fromOpaque(ctx).takeUnretainedValue()
     bridge.cancelTool(callHandleID: callHandleID)
+}
+
+let jimuBeforeToolCallTrampoline: JimuMiddlewareHookFn = { ctx, callHandleID, payloadJSONPtr, completionPtr in
+    guard let ctx, let completionPtr else { return }
+    let bridge = Unmanaged<JimuSessionBridge>.fromOpaque(ctx).takeUnretainedValue()
+    let payloadJSON = payloadJSONPtr.map { String(cString: $0) } ?? "{}"
+    bridge.startBeforeToolCall(
+        callHandleID: callHandleID,
+        payloadJSON: payloadJSON,
+        completionPtr: SendableToolCompletionPtr(raw: completionPtr)
+    )
+}
+
+let jimuAfterToolCallTrampoline: JimuMiddlewareHookFn = { ctx, callHandleID, payloadJSONPtr, completionPtr in
+    guard let ctx, let completionPtr else { return }
+    let bridge = Unmanaged<JimuSessionBridge>.fromOpaque(ctx).takeUnretainedValue()
+    let payloadJSON = payloadJSONPtr.map { String(cString: $0) } ?? "{}"
+    bridge.startAfterToolCall(
+        callHandleID: callHandleID,
+        payloadJSON: payloadJSON,
+        completionPtr: SendableToolCompletionPtr(raw: completionPtr)
+    )
+}
+
+let jimuMiddlewareCancelTrampoline: JimuMiddlewareCancelFn = { ctx, callHandleID in
+    guard let ctx else { return }
+    let bridge = Unmanaged<JimuSessionBridge>.fromOpaque(ctx).takeUnretainedValue()
+    bridge.cancelMiddleware(callHandleID: callHandleID)
 }
 
 // MARK: - Async Continuation Boxes
