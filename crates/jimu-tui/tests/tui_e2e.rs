@@ -4866,3 +4866,68 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
         set_probed_kitty_graphics(false);
     }
 }
+
+#[test]
+fn inline_html_tags_stay_inline_without_code_block_background_e2e() {
+    use jimu_tui::ui::scrollback::AgentMessageBlock;
+    use ratatui::style::Modifier;
+
+    let _terminal = UI_TEST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    // Inline HTML/XML tags in prose must stay inline without code-block background shading or
+    // forced line breaks, while `<br>` keeps breaking lines and ancestor formatting is preserved.
+    let block = AgentMessageBlock::new(
+        "Prefix text <command>run</command> suffix\n\n\
+         **bold <span>tag</span> end**\n\n\
+         Before<br>After",
+    );
+    let output = block.content().output(120);
+    let plain_lines: Vec<String> = output
+        .lines
+        .iter()
+        .map(|l| {
+            l.content
+                .spans
+                .iter()
+                .map(|s| s.content.as_ref())
+                .collect::<String>()
+        })
+        .collect();
+
+    assert_eq!(
+        plain_lines,
+        vec![
+            "Prefix text <command>run</command> suffix",
+            "",
+            "bold <span>tag</span> end",
+            "",
+            "Before",
+            "After",
+        ]
+    );
+    for (idx, line) in output.lines.iter().enumerate() {
+        assert!(
+            line.background.is_none(),
+            "line {idx} ({:?}) unexpectedly inherited a code-block background: {:?}",
+            plain_lines[idx],
+            line.background
+        );
+        assert!(
+            line.content.spans.iter().all(|s| s.style.bg.is_none()),
+            "line {idx} ({:?}) unexpectedly painted a span background",
+            plain_lines[idx]
+        );
+    }
+    let bold_line = &output.lines[2].content;
+    assert!(
+        bold_line
+            .spans
+            .iter()
+            .filter(|s| !s.content.is_empty())
+            .all(|s| s.style.add_modifier.contains(Modifier::BOLD)),
+        "inline HTML inside **bold** must preserve bold styling: {:?}",
+        bold_line.spans
+    );
+}

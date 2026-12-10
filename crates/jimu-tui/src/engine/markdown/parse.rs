@@ -786,12 +786,13 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
                 } else if let Some(ref mut state) = self.table_state {
                     state.push_text(&html);
                     self.push_highlight(Some(self.ms.text), &range);
-                } else if let Some(highlighted) = syntax_highlight_raw(self.syntect, "html", &html)
-                {
-                    self.buffers.replaces.push(Replace {
-                        highlighted,
-                        range: range.clone(),
-                    });
+                } else if ancestor_styles.is_empty() {
+                    // Render inline HTML/XML tags (e.g. <span>, <command>) as regular prose rather
+                    // than pushing them into the block-level `Replace` buffer, which paints the
+                    // entire line with code-block background and forces a line break.
+                    self.push_highlight(Some(self.ms.text), &range);
+                } else {
+                    self.push_highlight(None, &range);
                 }
             }
             Event::DisplayMath(math) => {
