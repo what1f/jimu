@@ -16,6 +16,7 @@ struct CachedOutput {
     theme_revision: u64,
     is_selected: bool,
     cwd: Option<PathBuf>,
+    native_scrollback_media: bool,
     rendered: RenderedBlockOutput,
 }
 
@@ -309,6 +310,17 @@ impl ScrollbackEntry {
         is_selected: bool,
         cwd: Option<&Path>,
     ) {
+        self.ensure_cached_for_surface(width, appearance, is_selected, cwd, false);
+    }
+
+    pub fn ensure_cached_for_surface(
+        &self,
+        width: u16,
+        appearance: &AppearanceConfig,
+        is_selected: bool,
+        cwd: Option<&Path>,
+        native_scrollback_media: bool,
+    ) {
         // UserPrompt, ToolCall, Thinking, BgTask and Subagent vary their output() based on is_selected; for all other blocks the output is identical
         // Normalize to false for those blocks so selection changes don't thrash the cache
         let effective_selected = is_selected
@@ -330,6 +342,7 @@ impl ScrollbackEntry {
                 && cached.theme_revision == current_revision
                 && cached.is_selected == effective_selected
                 && cached.cwd == cwd_key
+                && cached.native_scrollback_media == native_scrollback_media
             {
                 return; // cache hit
             }
@@ -345,6 +358,7 @@ impl ScrollbackEntry {
             appearance: appearance.clone(),
             is_selected: effective_selected,
             cwd: cwd_key.clone(),
+            native_scrollback_media,
         };
         let rendered = self.block.rendered_output(&ctx);
         *self.cached_output.borrow_mut() = Some(CachedOutput {
@@ -354,6 +368,7 @@ impl ScrollbackEntry {
             theme_revision: current_revision,
             is_selected: effective_selected,
             cwd: cwd_key,
+            native_scrollback_media,
             rendered,
         });
     }
@@ -482,7 +497,19 @@ impl ScrollbackEntry {
             appearance: appearance.clone(),
             is_selected: false,
             cwd: cwd.map(|p| p.to_path_buf()),
+            native_scrollback_media: false,
         }
+    }
+
+    pub fn context_for_native_scrollback(
+        &self,
+        width: u16,
+        appearance: &AppearanceConfig,
+        cwd: Option<&Path>,
+    ) -> BlockContext {
+        let mut ctx = self.context(width, appearance, cwd);
+        ctx.native_scrollback_media = true;
+        ctx
     }
 
     pub fn is_foldable(&self) -> bool {
@@ -515,6 +542,7 @@ impl ScrollbackEntry {
             appearance: appearance.clone(),
             is_selected: false,
             cwd: cwd.map(|p| p.to_path_buf()),
+            native_scrollback_media: false,
         }
     }
 
@@ -535,6 +563,7 @@ impl ScrollbackEntry {
             appearance: appearance.clone(),
             is_selected: false,
             cwd: cwd.map(|p| p.to_path_buf()),
+            native_scrollback_media: false,
         }
     }
 
@@ -558,6 +587,7 @@ impl ScrollbackEntry {
             appearance: appearance.clone(),
             is_selected,
             cwd: cwd.map(|p| p.to_path_buf()),
+            native_scrollback_media: false,
         }
     }
 }

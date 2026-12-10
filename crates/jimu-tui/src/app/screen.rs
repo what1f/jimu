@@ -73,17 +73,19 @@ struct Drawing {
     cursor: Option<(u16, u16)>,
     post_flush: Option<PromptPostFlush>,
     links: Vec<LinkSpan>,
+    #[cfg(feature = "inline-image")]
+    allow_scrollback_media: bool,
 }
 
 /// Manages Kitty graphics placements for visible scrollback inline media (`frame.inline_media`),
 /// keeping image IDs scoped above `KITTY_PLACEMENT_ID` (`>= 100`).
 ///
 /// Decouples image transmission (`a=t`, once per unique image key, LRU-cached in terminal RAM)
-/// from placement (`a=p`, ~60 bytes per visible move/crop) so scrolling never re-uploads PNG bytes.
+/// from placement (`a=p`, ~60 bytes per visible move/crop) so scrolling and resizing never re-upload PNG bytes.
 #[cfg(feature = "inline-image")]
-pub(super) struct ScrollbackMediaState {
+pub struct ScrollbackMediaState {
     next_id: u32,
-    transmitted: std::collections::HashMap<ScrollbackMediaKey, u32>,
+    transmitted: std::collections::HashMap<ScrollbackMediaKey, TransmittedKittyImage>,
     transmitted_order: std::collections::VecDeque<ScrollbackMediaKey>,
     active: Vec<ActiveScrollbackPlacement>,
     file_png_cache: std::collections::HashMap<std::path::PathBuf, Option<Arc<[u8]>>>,
@@ -92,10 +94,36 @@ pub(super) struct ScrollbackMediaState {
 
 #[cfg(feature = "inline-image")]
 const SCROLLBACK_KITTY_ID_BASE: u32 = 100;
+/// Maximum number of off-screen Kitty images kept uploaded in terminal RAM.
 #[cfg(feature = "inline-image")]
-const MAX_TRANSMITTED_IMAGES: usize = 48;
+pub const MAX_CACHED_OFFSCREEN_KITTY_IMAGES: usize = 16;
+/// Maximum total transmitted payload bytes of off-screen Kitty images kept in terminal RAM (32 MiB).
+#[cfg(feature = "inline-image")]
+pub const MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES: usize = 32 * 1024 * 1024;
+/// Maximum estimated decoded RGBA bytes (`w * h * 4`) of off-screen Kitty images kept in terminal GPU/RAM (64 MiB).
+#[cfg(feature = "inline-image")]
+pub const MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(feature = "inline-image")]
 const MAX_CACHED_FILE_PNGS: usize = 32;
+
+#[cfg(feature = "inline-image")]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct TransmittedKittyImage {
+    image_id: u32,
+    transmission_bytes: usize,
+    estimated_decoded_bytes: usize,
+}
+
+#[cfg(feature = "inline-image")]
+fn rect_intersects_dirty_rows(rect: Rect, dirty_rows: &[u16]) -> bool {
+    if rect.height == 0 || dirty_rows.is_empty() {
+        return false;
+    }
+    let start = rect.top();
+    let end = rect.bottom();
+    let idx = dirty_rows.partition_point(|&row| row < start);
+    dirty_rows.get(idx).is_some_and(|&row| row < end)
+}
 
 #[cfg(feature = "inline-image")]
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -182,9 +210,10 @@ impl ScrollbackMediaState {
         prepared
     }
 
-    pub(super) fn reconcile(
+    pub fn reconcile(
         &mut self,
         placements: &[crate::ui::scrollback::render::InlineMediaPlacement],
+        dirty_rows: &[u16],
     ) -> Option<String> {
         use crate::engine::terminal::image::{
             KittyImageFormat, clear_kitty_placement, free_kitty_image, place_inline_image,
@@ -233,17 +262,21 @@ impl ScrollbackMediaState {
                 .iter()
                 .find(|(key, occ, _)| *key == old.key && *occ == old.occurrence)
             {
+                // Some terminals (WezTerm, xterm.js/Orca) store Kitty images inside covered cells,
+                // so writing/clearing any row intersecting the image erases that strip. Re-emit the
+                // ~60-byte `a=p` placement after text flush whenever a covered row was dirtied.
                 let unchanged = p.screen_rect == old.screen_rect
                     && p.full_rows == old.full_rows
                     && p.top_crop_rows == old.top_crop_rows
                     && p.info.width == old.img_w
                     && p.info.height == old.img_h
-                    && p.info.max_cols == old.max_cols;
+                    && p.info.max_cols == old.max_cols
+                    && !rect_intersects_dirty_rows(old.screen_rect, dirty_rows);
                 if unchanged {
                     kept.push(old);
                 }
-                // If it moved/cropped, do NOT delete it — the `a=p` with the same (image_id,
-                // placement_id) below replaces it atomically in-place without flicker.
+                // If it moved/cropped or a covered row was dirtied, do NOT delete it — the `a=p`
+                // with the same (image_id, placement_id) below replaces/repaints atomically in-place.
             } else {
                 // Scrolled off-screen or covered by modal/dropdown: remove placement only (`d=i`)
                 // so the uploaded image stays warm in terminal RAM for instant scroll-back.
@@ -261,16 +294,28 @@ impl ScrollbackMediaState {
                 continue;
             }
 
-            let image_id = if let Some(&existing_id) = self.transmitted.get(key) {
+            let image_id = if let Some(existing) = self.transmitted.get(key).copied() {
                 self.touch_transmitted(key);
-                existing_id
+                existing.image_id
             } else {
                 let Some(png) = self.resolve_png_bytes(&p.info) else {
                     continue;
                 };
                 let new_id = self.alloc_id();
-                paint_buf.push_str(&transmit_kitty_image(&png, KittyImageFormat::Png, new_id));
-                self.transmitted.insert(key.clone(), new_id);
+                let tx_esc = transmit_kitty_image(&png, KittyImageFormat::Png, new_id);
+                let tx_bytes = tx_esc.len();
+                let decoded_bytes = (p.info.width as usize)
+                    .saturating_mul(p.info.height as usize)
+                    .saturating_mul(4);
+                paint_buf.push_str(&tx_esc);
+                self.transmitted.insert(
+                    key.clone(),
+                    TransmittedKittyImage {
+                        image_id: new_id,
+                        transmission_bytes: tx_bytes,
+                        estimated_decoded_bytes: decoded_bytes,
+                    },
+                );
                 self.touch_transmitted(key);
                 new_id
             };
@@ -305,8 +350,24 @@ impl ScrollbackMediaState {
             });
         }
 
-        // Evict oldest off-screen transmitted images above the LRU cap to bound terminal GPU/RAM.
-        while self.transmitted_order.len() > MAX_TRANSMITTED_IMAGES {
+        // Enforce three-dimensional off-screen VRAM/RAM budget (count + transmitted bytes + decoded RGBA bytes).
+        let mut offscreen_count = 0usize;
+        let mut offscreen_tx_bytes = 0usize;
+        let mut offscreen_decoded_bytes = 0usize;
+        for (key, meta) in &self.transmitted {
+            if kept.iter().any(|a| a.key == *key) {
+                continue;
+            }
+            offscreen_count += 1;
+            offscreen_tx_bytes = offscreen_tx_bytes.saturating_add(meta.transmission_bytes);
+            offscreen_decoded_bytes =
+                offscreen_decoded_bytes.saturating_add(meta.estimated_decoded_bytes);
+        }
+
+        while offscreen_count > MAX_CACHED_OFFSCREEN_KITTY_IMAGES
+            || offscreen_tx_bytes > MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES
+            || offscreen_decoded_bytes > MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES
+        {
             let Some(evict_pos) = self
                 .transmitted_order
                 .iter()
@@ -315,9 +376,13 @@ impl ScrollbackMediaState {
                 break;
             };
             if let Some(evicted_key) = self.transmitted_order.remove(evict_pos)
-                && let Some(evicted_id) = self.transmitted.remove(&evicted_key)
+                && let Some(evicted) = self.transmitted.remove(&evicted_key)
             {
-                esc.push_str(&free_kitty_image(evicted_id));
+                esc.push_str(&free_kitty_image(evicted.image_id));
+                offscreen_count = offscreen_count.saturating_sub(1);
+                offscreen_tx_bytes = offscreen_tx_bytes.saturating_sub(evicted.transmission_bytes);
+                offscreen_decoded_bytes =
+                    offscreen_decoded_bytes.saturating_sub(evicted.estimated_decoded_bytes);
             }
         }
 
@@ -331,15 +396,41 @@ impl ScrollbackMediaState {
         (!esc.is_empty()).then_some(esc)
     }
 
-    pub(super) fn clear_all(&mut self) -> Option<String> {
+    /// Clear visible placements (`a=d,d=a`) for an in-screen resize while keeping uploaded
+    /// image payloads in terminal RAM so resized frames only re-emit ~60-byte `a=p` placements.
+    pub fn clear_placements_for_resize(&mut self) -> Option<String> {
+        if self.active.is_empty() {
+            return None;
+        }
+        self.active.clear();
+        Some(crate::engine::terminal::image::delete_all_kitty_placements().to_string())
+    }
+
+    /// Reset transmitted and active tracking without emitting deletes, for use after a full
+    /// `\x1b[2J` screen clear or alternate-screen suspend/resume where Kitty may have freed
+    /// unplaced images silently.
+    pub fn invalidate_transmitted(&mut self) {
+        self.transmitted.clear();
+        self.transmitted_order.clear();
+        self.active.clear();
+    }
+
+    /// Number of currently tracked uploaded images (for telemetry/testing).
+    pub fn transmitted_count(&self) -> usize {
+        self.transmitted.len()
+    }
+
+    pub fn clear_all(&mut self) -> Option<String> {
         if self.active.is_empty() && self.transmitted.is_empty() {
             return None;
         }
         let mut esc = String::new();
         let mut freed = std::collections::HashSet::new();
-        for (_, id) in self.transmitted.drain() {
-            if freed.insert(id) {
-                esc.push_str(&crate::engine::terminal::image::free_kitty_image(id));
+        for (_, meta) in self.transmitted.drain() {
+            if freed.insert(meta.image_id) {
+                esc.push_str(&crate::engine::terminal::image::free_kitty_image(
+                    meta.image_id,
+                ));
             }
         }
         self.transmitted_order.clear();
@@ -866,28 +957,13 @@ impl TuiApp {
             if !static_overlay_active && crate::engine::terminal::overlay::has_committed_owner() {
                 drawing.post_flush = crate::engine::terminal::overlay::clear().map(Into::into);
             }
-            let allow_scrollback = crate::engine::terminal::image::graphics_capabilities()
-                .scrollback_inline
-                && self.mode == ScreenMode::Fullscreen
-                && !on_welcome
-                && self.modals.is_empty()
-                && self.hits.dropdown.is_none()
-                && !static_overlay_active;
-            let placements = if allow_scrollback {
-                self.hits
-                    .transcript
-                    .as_deref()
-                    .map(|frame| frame.output.inline_media.as_slice())
-                    .unwrap_or(&[])
-            } else {
-                &[]
-            };
-            if let Some(scrollback_esc) = self.scrollback_media.reconcile(placements) {
-                match &mut drawing.post_flush {
-                    Some(existing) => existing.append_plain(&scrollback_esc),
-                    None => drawing.post_flush = Some(PromptPostFlush::plain(scrollback_esc)),
-                }
-            }
+            drawing.allow_scrollback_media =
+                crate::engine::terminal::image::graphics_capabilities().scrollback_inline
+                    && self.mode == ScreenMode::Fullscreen
+                    && !on_welcome
+                    && self.modals.is_empty()
+                    && self.hits.dropdown.is_none()
+                    && !static_overlay_active;
         }
         if let Some((text, _)) = &self.toast {
             paint_welcome_toast(
@@ -898,6 +974,57 @@ impl TuiApp {
             );
         }
         drawing
+    }
+
+    #[cfg(feature = "inline-image")]
+    pub(super) fn flush_scrollback_media(
+        &mut self,
+        writer: &mut impl Write,
+        allow_scrollback: bool,
+        dirty_rows: &[u16],
+    ) -> io::Result<()> {
+        let placements = if allow_scrollback {
+            self.hits
+                .transcript
+                .as_deref()
+                .map(|frame| frame.output.inline_media.as_slice())
+                .unwrap_or(&[])
+        } else {
+            &[]
+        };
+        if let Some(scrollback_esc) = self.scrollback_media.reconcile(placements, dirty_rows) {
+            writer.write_all(scrollback_esc.as_bytes())?;
+        }
+        Ok(())
+    }
+
+    pub(super) fn clear_placements_for_resize(
+        &mut self,
+        writer: &mut impl Write,
+    ) -> io::Result<()> {
+        #[cfg(feature = "inline-image")]
+        {
+            if let Some(esc) = self.scrollback_media.clear_placements_for_resize() {
+                writer.write_all(esc.as_bytes())?;
+            }
+            if crate::engine::terminal::overlay::has_committed_owner()
+                && let Some(clear) = crate::engine::terminal::overlay::clear()
+            {
+                let post: PromptPostFlush = clear.into();
+                post.write_to(writer)?;
+            }
+        }
+        #[cfg(not(feature = "inline-image"))]
+        let _ = writer;
+        Ok(())
+    }
+
+    pub(super) fn invalidate_graphics_state(&mut self) {
+        #[cfg(feature = "inline-image")]
+        {
+            self.scrollback_media.invalidate_transmitted();
+            crate::engine::terminal::overlay::invalidate_committed();
+        }
     }
 
     pub(super) fn clear_graphics_on_exit(&mut self, writer: &mut impl Write) -> io::Result<()> {
@@ -1164,6 +1291,7 @@ impl Screen {
             self.main_area = term.viewport_area();
         }
         if full && !guard.alternate() && self.mode.is_some() {
+            app.invalidate_graphics_state();
             term.clear()?;
         }
         guard.set_alternate(term.backend_mut(), full)?;
@@ -1174,8 +1302,14 @@ impl Screen {
             let mut tail = Vec::new();
             if full {
                 let area = Rect::new(0, 0, size.width, size.height);
-                if switched || term.viewport_area() != area {
+                if switched {
                     app.clear_graphics_on_exit(term.backend_mut())?;
+                    term.set_viewport(Viewport::Fixed(area))?;
+                    term.clear()?;
+                } else if term.viewport_area() != area {
+                    // Same alt-screen resize: drop placements only (`a=d,d=a`) and clear per-row
+                    // with `\x1b[2K` so Kitty preserves uploaded images in RAM for instant `a=p`.
+                    app.clear_placements_for_resize(term.backend_mut())?;
                     term.set_viewport(Viewport::Fixed(area))?;
                     term.clear()?;
                 }
@@ -1191,8 +1325,21 @@ impl Screen {
                     term.set_viewport(Viewport::Fixed(area))?;
                 }
                 self.commit_inline(app, size.width, |rows| {
-                    for row in rows {
-                        emit_to_scrollback(term, &ansi_row(&row.line, size.width))?;
+                    let mut idx = 0usize;
+                    while idx < rows.len() {
+                        #[cfg(feature = "inline-image")]
+                        if let Some(media) = rows[idx].media.as_ref()
+                            && let Some((img_esc, img_rows)) =
+                                encode_native_scrollback_image(media, size.width, size.height)
+                        {
+                            crate::engine::inline::emit_image_to_scrollback(
+                                term, &img_esc, img_rows,
+                            )?;
+                            idx = idx.saturating_add(usize::from(media.placeholder_rows.max(1)));
+                            continue;
+                        }
+                        emit_to_scrollback(term, &ansi_row(&rows[idx].line, size.width))?;
+                        idx += 1;
                     }
                     Ok(())
                 })?;
@@ -1208,6 +1355,7 @@ impl Screen {
                         term.backend_mut().append_lines(origin)?;
                     }
                     term.set_viewport_area(Rect::new(0, 0, size.width, size.height));
+                    app.invalidate_graphics_state();
                     term.clear()?;
                 }
                 self.main_area = term.viewport_area();
@@ -1220,6 +1368,15 @@ impl Screen {
             }
             term.set_frame_links(&drawing.links);
             term.flush_with_links()?;
+            #[cfg(feature = "inline-image")]
+            {
+                let dirty_rows = term.last_dirty_rows().to_vec();
+                app.flush_scrollback_media(
+                    term.backend_mut(),
+                    drawing.allow_scrollback_media,
+                    &dirty_rows,
+                )?;
+            }
             if let Some(post_flush) = drawing.post_flush {
                 post_flush.write_to(term.backend_mut())?;
             }
@@ -1323,6 +1480,48 @@ fn default_status_line(
         return vec![render_default_status_line_with_spinner(&compact, spinner)];
     }
     vec![render_default_status_line_with_spinner(state, spinner)]
+}
+
+#[cfg(feature = "inline-image")]
+fn encode_native_scrollback_image(
+    media: &crate::ui::scrollback::inline::InlineMediaRow,
+    term_width: u16,
+    term_height: u16,
+) -> Option<(String, u16)> {
+    use crate::engine::terminal::image::{
+        GraphicsProtocol, fit_image_to_cells, graphics_capabilities,
+        prepare_kitty_overlay_image_bytes, prepare_overlay_image_bytes,
+        render_native_scrollback_image,
+    };
+
+    let protocol = graphics_capabilities().native_scrollback_protocol();
+    if protocol == GraphicsProtocol::None {
+        return None;
+    }
+
+    let bytes: std::borrow::Cow<'_, [u8]> = if let Some(png) = media.info.inline_png.as_deref() {
+        std::borrow::Cow::Borrowed(png)
+    } else if !media.info.path.as_os_str().is_empty() {
+        let raw = std::fs::read(&media.info.path).ok()?;
+        let prepared = match protocol {
+            GraphicsProtocol::Kitty => prepare_kitty_overlay_image_bytes(&raw)?,
+            GraphicsProtocol::ITerm2 => prepare_overlay_image_bytes(&raw)?,
+            GraphicsProtocol::None => return None,
+        };
+        std::borrow::Cow::Owned(prepared)
+    } else {
+        return None;
+    };
+
+    let max_cols = media.cols.min(term_width).max(1);
+    let max_rows = term_height.max(1);
+    let (cols, rows) = if media.rows <= max_rows {
+        (max_cols, media.rows.max(1))
+    } else {
+        fit_image_to_cells(media.info.width, media.info.height, max_cols, max_rows)
+    };
+    let esc = render_native_scrollback_image(protocol, &bytes, cols, rows)?;
+    Some((esc, rows))
 }
 
 fn ansi_row(row: &Line<'_>, width: u16) -> String {

@@ -15,21 +15,20 @@ impl MerrowEngine {
         Self
     }
 
-    /// Render a diagram directly sized to `max_columns` terminal cells for inline display.
-    pub fn render_for_columns(
+    /// Render a diagram once at its natural readable size (capped at the 255-cell Kitty limit).
+    ///
+    /// Width changes are handled by terminal placement scaling (`a=p`) rather than re-rasterizing.
+    pub fn render_natural(
         &self,
         source: &str,
         theme: MermaidTheme,
-        max_columns: u16,
         background: Option<Rgba>,
     ) -> Result<RenderedDiagram, MermaidError> {
         let mut merrow_theme = merrow_theme_for(theme);
         if let Some(bg) = background {
             merrow_theme = merrow_theme.with_background(bg.to_hex());
         }
-        let options = merrow::RenderOptions::png()
-            .with_theme(merrow_theme)
-            .with_max_width(usize::from(max_columns.max(16)));
+        let options = merrow::RenderOptions::png().with_theme(merrow_theme);
         render_with_options(source, &options, 0)
     }
 }

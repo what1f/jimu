@@ -69,3 +69,74 @@ pub fn emit_to_scrollback<T: TerminalLike>(terminal: &mut T, content: &str) -> i
 
     Ok(())
 }
+
+/// Emit a multi-row inline image escape sequence into the terminal's native main-screen scrollback.
+///
+/// Pre-allocates `rows - 1` vertical lines with `\r\n` and moves the cursor back up with CSI `A`
+/// before emitting the graphics escape sequence so tall images near the bottom edge trigger any
+/// needed terminal autoscroll *before* pixel placement, avoiding clipped or shifted graphics.
+pub fn emit_image_to_scrollback<T: TerminalLike>(
+    terminal: &mut T,
+    image_escape: &str,
+    rows: u16,
+) -> io::Result<()> {
+    macro_rules! queue {
+        ($($command:expr),* $(,)?) => {{
+            $(crossterm::queue!(terminal.writer_mut(), $command)?;)*
+            Ok::<(), io::Error>(())
+        }};
+    }
+
+    let size = terminal.size()?;
+    let viewport_area = terminal.viewport_area();
+    let img_rows = rows.clamp(1, size.height.max(1));
+    let new_viewport_y = viewport_area
+        .y
+        .saturating_add(img_rows)
+        .min(size.height.saturating_sub(viewport_area.height));
+
+    // Clear the live inline viewport before committing the image above it.
+    queue!(
+        MoveTo(0, viewport_area.y),
+        Print(ANSI_CLEAR_FROM_CURSOR_DOWN),
+        MoveTo(0, viewport_area.y),
+    )?;
+
+    // Pre-allocate vertical rows so bottom-edge autoscrolling settles before drawing pixels.
+    if img_rows > 1 {
+        for _ in 1..img_rows {
+            queue!(Print("\r\n"))?;
+        }
+        queue!(Print(format!("\x1b[{}A\r", img_rows - 1)))?;
+    }
+
+    // Save/restore cursor around the image sequence so both Kitty (`C=1`) and iTerm2 (OSC 1337)
+    // leave the cursor at the image's top-left anchor before advancing to its final row.
+    queue!(Print("\x1b7"), Print(image_escape), Print("\x1b8"))?;
+
+    if img_rows > 1 {
+        queue!(Print(format!("\x1b[{}B", img_rows - 1)))?;
+    }
+
+    // Reserve exact viewport space below the committed image, matching `emit_to_scrollback`.
+    for _ in 0..viewport_area.height {
+        queue!(Print("\r\n"))?;
+    }
+
+    queue!(
+        MoveTo(0, new_viewport_y),
+        Print(ANSI_CLEAR_FROM_CURSOR_DOWN),
+    )?;
+
+    terminal.writer_mut().flush()?;
+    terminal.reset_back_buffer();
+
+    if new_viewport_y != viewport_area.y {
+        terminal.set_viewport_area(Rect {
+            y: new_viewport_y,
+            ..viewport_area
+        });
+    }
+
+    Ok(())
+}

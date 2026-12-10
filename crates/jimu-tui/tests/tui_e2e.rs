@@ -4263,7 +4263,7 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
         protocol_for_brand(TerminalName::Iterm2, false),
         GraphicsProtocol::ITerm2
     );
-    // iTerm2 honestly reports ITerm2; static_overlay requires TERM_FEATURES `F` or SSH, scrollback_inline stays false.
+    // iTerm2 honestly reports ITerm2; static_overlay + main_screen_inline require TERM_FEATURES `F` or SSH, alt-screen scrollback_inline stays false.
     assert_eq!(
         graphics_capabilities_for(
             None,
@@ -4279,6 +4279,7 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
             protocol: GraphicsProtocol::ITerm2,
             static_overlay: false,
             scrollback_inline: false,
+            main_screen_inline: false,
         }
     );
     assert_eq!(
@@ -4296,6 +4297,7 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
             protocol: GraphicsProtocol::ITerm2,
             static_overlay: true,
             scrollback_inline: false,
+            main_screen_inline: true,
         }
     );
     assert_eq!(
@@ -4313,9 +4315,10 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
             protocol: GraphicsProtocol::ITerm2,
             static_overlay: true,
             scrollback_inline: false,
+            main_screen_inline: true,
         }
     );
-    // Warp supports static overlays but not scrollback inline placement.
+    // Warp supports static overlays and main-screen inline commits, but not alt-screen scrollback placement.
     assert_eq!(
         graphics_capabilities_for(
             None,
@@ -4331,14 +4334,16 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
             protocol: GraphicsProtocol::Kitty,
             static_overlay: true,
             scrollback_inline: false,
+            main_screen_inline: true,
         }
     );
-    // Kitty / Ghostty / WezTerm / Rex / probed-Kitty enable scrollback_inline unless forced off or skipped.
+    // Kitty / Ghostty / WezTerm / Rex / Herdr / probed-Kitty enable scrollback_inline + main_screen_inline unless forced off or skipped.
     for brand in [
         TerminalName::Kitty,
         TerminalName::Ghostty,
         TerminalName::WezTerm,
         TerminalName::Rex,
+        TerminalName::Herdr,
     ] {
         assert_eq!(
             graphics_capabilities_for(None, brand, false, false, None, false, false, false),
@@ -4346,11 +4351,16 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
                 protocol: GraphicsProtocol::Kitty,
                 static_overlay: true,
                 scrollback_inline: true,
+                main_screen_inline: true,
             }
         );
         assert!(
             !graphics_capabilities_for(None, brand, false, false, None, false, false, true)
                 .scrollback_inline
+        );
+        assert!(
+            !graphics_capabilities_for(None, brand, false, false, None, false, false, true)
+                .main_screen_inline
         );
         assert_eq!(
             graphics_capabilities_for(None, brand, false, true, None, false, false, false),
@@ -4372,6 +4382,7 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
             protocol: GraphicsProtocol::Kitty,
             static_overlay: true,
             scrollback_inline: true,
+            main_screen_inline: true,
         }
     );
     assert_eq!(
@@ -4389,8 +4400,69 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
             protocol: GraphicsProtocol::Kitty,
             static_overlay: true,
             scrollback_inline: true,
+            main_screen_inline: true,
         }
     );
+
+    // 1b. Herdr precedence over leaked outer-terminal markers + Orca ORCA_IMAGE_PROTOCOL=kitty double check.
+    {
+        use jimu_tui::engine::terminal::{
+            build_terminal_context_from_env, image::graphics_capabilities_for_context,
+        };
+        use std::collections::HashMap;
+        let mut herdr_env = HashMap::new();
+        herdr_env.insert("HERDR_ENV".to_string(), "1".to_string());
+        herdr_env.insert("ITERM_SESSION_ID".to_string(), "w0t0p0:leaked".to_string());
+        let herdr_ctx = build_terminal_context_from_env(&herdr_env);
+        assert_eq!(herdr_ctx.brand, TerminalName::Herdr);
+        assert_eq!(
+            graphics_capabilities_for_context(&herdr_ctx, None, false, false, false),
+            GraphicsCapabilities {
+                protocol: GraphicsProtocol::Kitty,
+                static_overlay: true,
+                scrollback_inline: true,
+                main_screen_inline: true,
+            }
+        );
+
+        let mut orca_legacy_env = HashMap::new();
+        orca_legacy_env.insert("TERM_PROGRAM".to_string(), "orca".to_string());
+        let orca_legacy_ctx = build_terminal_context_from_env(&orca_legacy_env);
+        assert_eq!(orca_legacy_ctx.brand, TerminalName::Orca);
+        assert_eq!(
+            graphics_capabilities_for_context(&orca_legacy_ctx, None, false, false, false),
+            GraphicsCapabilities::default()
+        );
+
+        let mut orca_kitty_env = orca_legacy_env;
+        orca_kitty_env.insert("ORCA_IMAGE_PROTOCOL".to_string(), "kitty".to_string());
+        let orca_kitty_ctx = build_terminal_context_from_env(&orca_kitty_env);
+        assert_eq!(
+            graphics_capabilities_for_context(&orca_kitty_ctx, None, false, false, false),
+            GraphicsCapabilities {
+                protocol: GraphicsProtocol::Kitty,
+                static_overlay: true,
+                scrollback_inline: true,
+                main_screen_inline: true,
+            }
+        );
+    }
+
+    // 1c. Distortion-minimizing cell fitting + floor/ceil vertical crop preserving bottom edge pixels.
+    {
+        use jimu_tui::engine::terminal::image::{
+            crop_source_y_range, fit_image_to_cells_with_aspect,
+        };
+        // ideal_rows = 10 * 0.5 * 29 / 100 = 1.45 -> distortion(2)=1.379 < distortion(1)=1.45, so pick 2 rows.
+        assert_eq!(
+            fit_image_to_cells_with_aspect(100, 29, 10, 20, 0.5),
+            (10, 2)
+        );
+        // 101px across 3 rows: last row [2..3) must reach 101 without dropping bottom 1-2px.
+        let (src_y, src_h) = crop_source_y_range(101, 3, 2, 1);
+        assert_eq!(src_y, 67);
+        assert_eq!(src_y + src_h, 101);
+    }
 
     // 2. Pure-Rust MerrowEngine renders valid PNG bytes and Markdown renders merrow Unicode art + clean fallback.
     #[cfg(feature = "mermaid")]
@@ -4538,6 +4610,238 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
             assert!(
                 esc.contains("a=p,i=100,p=1,"),
                 "expected decoupled a=p placement, got {esc:?}"
+            );
+
+            // Width-independent PNG cache: narrowing/widening keeps the exact same cache_key
+            // so terminal resize only re-emits ~60-byte `a=p` without re-rasterizing or re-uploading.
+            let wide_area = Rect::new(2, 0, 140, 40);
+            let mut wide_buf = Buffer::empty(Rect::new(0, 0, 142, 40));
+            let wide_frame =
+                ScrollbackPane::new().render(wide_area, &mut wide_buf, &mut state, &mut scratch);
+            let wide_placement = wide_frame
+                .output
+                .inline_media
+                .iter()
+                .find(|p| p.info.inline_png.is_some())
+                .expect("wide frame should reuse the same cached Mermaid PNG");
+            assert_eq!(
+                png_placement.info.cache_key, wide_placement.info.cache_key,
+                "Mermaid PNG cache key must be independent of terminal width"
+            );
+
+            // Alt-screen ScrollbackMediaState: dirty-row repaint (WezTerm/Orca cell-overwrite defense),
+            // resize placement-only reset (keeps uploaded PNGs), full-clear invalidation, and 3D VRAM budget.
+            use jimu_tui::app::screen::ScrollbackMediaState;
+            use jimu_tui::ui::scrollback::media::InlineMediaInfo;
+            use jimu_tui::ui::scrollback::render::InlineMediaPlacement;
+            use std::path::PathBuf;
+            use std::sync::Arc;
+
+            let mut media_mgr = ScrollbackMediaState::default();
+            let png_bytes = Arc::clone(png_placement.info.inline_png.as_ref().unwrap());
+            let make_placement = |cache_id: u64, y: u16, w: u32, h: u32| InlineMediaPlacement {
+                info: InlineMediaInfo {
+                    path: PathBuf::new(),
+                    width: w,
+                    height: h,
+                    is_video: false,
+                    alt_text: "mermaid".to_string(),
+                    inline_png: Some(Arc::clone(&png_bytes)),
+                    cache_key: Some(cache_id),
+                    max_cols: Some(40),
+                },
+                screen_rect: Rect::new(2, y, 40, 6),
+                full_rows: 6,
+                top_crop_rows: 0,
+                filepath_screen_rect: None,
+                open_button_screen_rect: None,
+                has_button_row: false,
+            };
+
+            let p1 = make_placement(1001, 4, 400, 200);
+            let first = media_mgr
+                .reconcile(std::slice::from_ref(&p1), &[])
+                .expect("initial paint should upload + place");
+            assert!(first.contains("a=t,") && first.contains("a=p,"));
+            // Unchanged frame with no intersecting dirty rows emits nothing.
+            assert!(
+                media_mgr
+                    .reconcile(std::slice::from_ref(&p1), &[0, 1, 15])
+                    .is_none()
+            );
+            // Dirty row intersecting [4..10) repaints ~60-byte `a=p` without re-uploading `a=t`.
+            let repainted = media_mgr
+                .reconcile(std::slice::from_ref(&p1), &[6])
+                .expect("dirty row intersecting image must re-emit placement");
+            assert!(!repainted.contains("a=t,") && repainted.contains("a=p,"));
+            // In-screen resize drops placements (`a=d,d=a`) while keeping uploaded image in RAM.
+            let resize_clear = media_mgr
+                .clear_placements_for_resize()
+                .expect("resize should clear active placements");
+            assert!(resize_clear.contains("a=d,d=a"));
+            let after_resize = media_mgr
+                .reconcile(std::slice::from_ref(&p1), &[])
+                .expect("post-resize paint should reuse uploaded image");
+            assert!(!after_resize.contains("a=t,") && after_resize.contains("a=p,"));
+            // Full screen clear invalidates transmitted cache so next frame re-transmits (`a=t`).
+            media_mgr.invalidate_transmitted();
+            let after_clear = media_mgr
+                .reconcile(std::slice::from_ref(&p1), &[])
+                .expect("post-clear paint must re-transmit");
+            assert!(after_clear.contains("a=t,") && after_clear.contains("a=p,"));
+            // Decoded RGBA budget (> 64 MiB off-screen) immediately evicts oldest off-screen image with `d=I`.
+            let huge_a = make_placement(2001, 2, 4096, 4096); // 64 MiB RGBA
+            let huge_b = make_placement(2002, 2, 4096, 4096); // +64 MiB RGBA = 128 MiB off-screen
+            let _ = media_mgr.reconcile(std::slice::from_ref(&huge_a), &[]);
+            let _ = media_mgr.reconcile(std::slice::from_ref(&huge_b), &[]);
+            let evict_esc = media_mgr
+                .reconcile(&[], &[])
+                .expect("exceeding 64 MiB decoded off-screen budget must evict with d=I");
+            assert!(
+                evict_esc.contains("a=d,d=I,"),
+                "expected d=I VRAM eviction, got {evict_esc:?}"
+            );
+            assert!(media_mgr.transmitted_count() <= 2);
+
+            // Main-screen (Inline) commit emits InlineMediaRow and `emit_image_to_scrollback` pre-clears rows.
+            use jimu_tui::engine::inline::{TerminalLike, emit_image_to_scrollback};
+            use jimu_tui::engine::terminal::image::{
+                GraphicsProtocol as GP, render_native_scrollback_image,
+            };
+            let mut commit_state = ScrollbackState::new();
+            commit_state.push(ScrollbackEntry::new(RenderBlock::AgentMessage(
+                AgentMessageBlock::new("```mermaid\ngraph LR\n  A[Start] --> B[End]\n```\n"),
+            )));
+            let mut committed_media_rows = 0usize;
+            commit_state
+                .commit_inline(
+                    80,
+                    0,
+                    false,
+                    true,
+                    |_| ratatui::text::Line::default(),
+                    |_, rows| {
+                        committed_media_rows += rows.iter().filter(|r| r.media.is_some()).count();
+                        Ok::<(), std::io::Error>(())
+                    },
+                )
+                .expect("commit_inline should succeed");
+            assert!(
+                committed_media_rows >= 1,
+                "main-screen commit_inline should attach InlineMediaRow for Mermaid diagrams"
+            );
+
+            struct SinkTerm {
+                out: Vec<u8>,
+                viewport: Rect,
+                size: ratatui::layout::Size,
+            }
+            impl TerminalLike for SinkTerm {
+                type Writer = Vec<u8>;
+                fn size(&self) -> std::io::Result<ratatui::layout::Size> {
+                    Ok(self.size)
+                }
+                fn viewport_area(&self) -> Rect {
+                    self.viewport
+                }
+                fn set_viewport_area(&mut self, area: Rect) {
+                    self.viewport = area;
+                }
+                fn clear(&mut self) -> std::io::Result<()> {
+                    Ok(())
+                }
+                fn reset_back_buffer(&mut self) {}
+                fn writer_mut(&mut self) -> &mut Self::Writer {
+                    &mut self.out
+                }
+            }
+            let kitty_inline = render_native_scrollback_image(GP::Kitty, &png_bytes, 30, 4)
+                .expect("Kitty native scrollback escape");
+            assert!(kitty_inline.contains("a=T,f=100,t=d,q=2,C=1,c=30,r=4"));
+            let iterm_inline = render_native_scrollback_image(GP::ITerm2, &png_bytes, 30, 4)
+                .expect("iTerm2 native scrollback escape");
+            assert!(iterm_inline.contains("\x1b]1337;File=inline=1;width=30cells;height=4cells"));
+            let mut sink = SinkTerm {
+                out: Vec::new(),
+                viewport: Rect::new(0, 7, 80, 3),
+                size: ratatui::layout::Size::new(80, 10),
+            };
+            emit_image_to_scrollback(&mut sink, &kitty_inline, 4).expect("emit image");
+            let emitted = String::from_utf8_lossy(&sink.out);
+            assert!(emitted.contains("\x1b[3A\r") && emitted.contains("\x1b[3B"));
+            assert!(emitted.contains(&kitty_inline));
+        }
+
+        // Single-flight deduplication + last_image fallback on transient raster failures.
+        {
+            use jimu_tui::engine::mermaid::{MermaidError, RenderedDiagram};
+            use jimu_tui::ui::scrollback::blocks::mermaid_content::render_inline_mermaid_png_with_for_test;
+            use std::sync::{
+                Arc,
+                atomic::{AtomicUsize, Ordering},
+                mpsc,
+            };
+
+            let dedup_src = "graph LR\n  DedupA --> DedupB\n";
+            let calls = Arc::new(AtomicUsize::new(0));
+            let (started_tx, started_rx) = mpsc::channel();
+            let (release_tx, release_rx) = mpsc::channel();
+
+            let calls_t1 = Arc::clone(&calls);
+            let t1 = std::thread::spawn(move || {
+                render_inline_mermaid_png_with_for_test(dedup_src, true, |_, _| {
+                    calls_t1.fetch_add(1, Ordering::SeqCst);
+                    let _ = started_tx.send(());
+                    let _ = release_rx.recv();
+                    Ok(RenderedDiagram {
+                        png: vec![0x89, b'P', b'N', b'G'],
+                        width_px: 320,
+                        height_px: 160,
+                        columns: 32,
+                        rows: 8,
+                    })
+                })
+            });
+
+            // Wait until t1 is actively inside the single-flight rasterization.
+            started_rx.recv().expect("t1 should start rendering");
+
+            let (t2_ready_tx, t2_ready_rx) = mpsc::channel();
+            let calls_t2 = Arc::clone(&calls);
+            let t2 = std::thread::spawn(move || {
+                let _ = t2_ready_tx.send(());
+                render_inline_mermaid_png_with_for_test(dedup_src, true, |_, _| {
+                    calls_t2.fetch_add(1, Ordering::SeqCst);
+                    Ok(RenderedDiagram {
+                        png: vec![0x89, b'P', b'N', b'G'],
+                        width_px: 320,
+                        height_px: 160,
+                        columns: 32,
+                        rows: 8,
+                    })
+                })
+            });
+            t2_ready_rx.recv().expect("t2 launched");
+            std::thread::yield_now();
+            let _ = release_tx.send(());
+
+            let res_1 = t1.join().expect("t1 join");
+            let res_2 = t2.join().expect("t2 join");
+            assert!(res_1.is_some());
+            assert_eq!(res_1, res_2);
+            assert_eq!(
+                calls.load(Ordering::SeqCst),
+                1,
+                "same key must only rasterize once"
+            );
+
+            // Transient failure on the other theme must fall back to last_image instead of returning None.
+            let fallback = render_inline_mermaid_png_with_for_test(dedup_src, false, |_, _| {
+                Err(MermaidError::Rasterize("transient fault".to_string()))
+            });
+            assert!(
+                fallback.is_some(),
+                "transient failure must preserve last_image fallback instead of flashing ASCII art"
             );
         }
 

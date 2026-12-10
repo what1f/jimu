@@ -108,9 +108,20 @@ pub struct BlockContext {
     pub is_selected: bool,
     /// Session/worktree cwd (`AgentSession.cwd`); with `None`, paths are never made relative.
     pub cwd: Option<PathBuf>,
+    /// True when rendering finalized blocks for one-shot emission into native main-screen scrollback
+    /// (enables Kitty + iTerm2 inline images without alt-screen interactive affordance rows).
+    pub native_scrollback_media: bool,
 }
 
 impl BlockContext {
+    /// Whether inline media (images / Mermaid PNGs) is active for this render surface.
+    pub fn inline_media_active(&self) -> bool {
+        if self.native_scrollback_media {
+            crate::ui::scrollback::media::native_scrollback_media_active()
+        } else {
+            crate::ui::scrollback::media::scrollback_inline_overlay_active()
+        }
+    }
     /// Width of the bullet prefix (the char plus its trailing space), or 0 if disabled.
     pub fn bullet_indent(&self) -> usize {
         self.appearance

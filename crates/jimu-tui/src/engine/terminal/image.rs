@@ -21,7 +21,7 @@
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use super::{TerminalName, terminal_context};
+use super::{MultiplexerKind, TerminalContext, TerminalName, terminal_context};
 
 // -------------------------------------------------------------------------
 // Graphics protocol detection
@@ -168,14 +168,20 @@ pub struct GraphicsCapabilities {
     pub protocol: GraphicsProtocol,
     /// Whether fixed static overlays (Welcome logo, prompt image preview) can emit pixels.
     ///
-    /// True for Kitty/Ghostty/WezTerm/Warp/Rex/probed-Kitty, and for iTerm2 when
+    /// True for Kitty/Ghostty/WezTerm/Warp/Rex/Herdr/Orca(kitty)/probed-Kitty, and for iTerm2 when
     /// `TERM_FEATURES` advertises `F` or over SSH (where `TERM_FEATURES` does not propagate).
     pub static_overlay: bool,
-    /// Whether scrollback inline media (cropped, z-layered Kitty placements) is active.
+    /// Whether alt-screen scrollback inline media (cropped, z-layered Kitty placements) is active.
     ///
     /// True when `!scrollback_inline_overlay_forced_off()` and the protocol is `Kitty` on
-    /// `Kitty | Ghostty | WezTerm | Rex`, a probed Kitty terminal, or an explicit Kitty override.
+    /// `Kitty | Ghostty | WezTerm | Rex | Herdr | Orca(kitty)`, a probed Kitty terminal, or an explicit Kitty override.
     pub scrollback_inline: bool,
+    /// Whether main-screen (Inline) native scrollback commits can emit inline images.
+    ///
+    /// Unlike alt-screen scrollback, native scrollback commits are one-shot and do not need
+    /// placement/crop primitives, so both Kitty-capable terminals and iTerm2 (when `static_overlay`
+    /// is allowed) support them unless forced off.
+    pub main_screen_inline: bool,
 }
 
 impl GraphicsCapabilities {
@@ -187,25 +193,97 @@ impl GraphicsCapabilities {
             GraphicsProtocol::None
         }
     }
+
+    /// Effective protocol for main-screen native scrollback commits (`None` when disabled).
+    pub fn native_scrollback_protocol(self) -> GraphicsProtocol {
+        if self.main_screen_inline {
+            self.protocol
+        } else {
+            GraphicsProtocol::None
+        }
+    }
 }
 
 /// Detect unified terminal graphics capabilities from environment overrides, terminal identity,
 /// startup probes, and the scrollback inline force-off flag.
 pub fn graphics_capabilities() -> GraphicsCapabilities {
     let ctx = terminal_context();
-    graphics_capabilities_for(
+    graphics_capabilities_for_context(
+        ctx,
         graphics_protocol_env_override(),
-        ctx.brand,
         cfg!(target_os = "windows"),
-        ctx.graphics_protocol_skip_reason().is_some(),
-        ctx.term_features.as_deref(),
-        ctx.is_ssh,
         probed_kitty_graphics(),
         scrollback_inline_overlay_forced_off(),
     )
 }
 
-/// Pure helper backing [`graphics_capabilities()`] for deterministic capability resolution.
+/// Pure helper backing [`graphics_capabilities()`] that resolves the full [`TerminalContext`]
+/// (including Herdr precedence and Orca's `ORCA_IMAGE_PROTOCOL=kitty` double check).
+pub fn graphics_capabilities_for_context(
+    ctx: &TerminalContext,
+    env_override: Option<GraphicsProtocol>,
+    is_windows: bool,
+    probed_kitty: bool,
+    inline_overlay_forced_off: bool,
+) -> GraphicsCapabilities {
+    if let Some(overridden) = env_override {
+        return graphics_capabilities_for(
+            Some(overridden),
+            ctx.brand,
+            is_windows,
+            ctx.graphics_protocol_skip_reason().is_some(),
+            ctx.term_features.as_deref(),
+            ctx.is_ssh,
+            probed_kitty,
+            inline_overlay_forced_off,
+        );
+    }
+
+    if is_windows || ctx.graphics_protocol_skip_reason().is_some() {
+        return GraphicsCapabilities::default();
+    }
+
+    // Herdr supports Kitty graphics and must be checked before outer-terminal markers that leak into panes.
+    if ctx.brand == TerminalName::Herdr || ctx.multiplexer == MultiplexerKind::Herdr {
+        return GraphicsCapabilities {
+            protocol: GraphicsProtocol::Kitty,
+            static_overlay: true,
+            scrollback_inline: !inline_overlay_forced_off,
+            main_screen_inline: !inline_overlay_forced_off,
+        };
+    }
+
+    // Orca supports Kitty graphics only when explicitly advertised via ORCA_IMAGE_PROTOCOL=kitty;
+    // older Orca releases keep the text fallback instead of reserving empty image rows.
+    if ctx.brand == TerminalName::Orca {
+        if ctx
+            .orca_image_protocol
+            .as_deref()
+            .is_some_and(|v| v.eq_ignore_ascii_case("kitty"))
+        {
+            return GraphicsCapabilities {
+                protocol: GraphicsProtocol::Kitty,
+                static_overlay: true,
+                scrollback_inline: !inline_overlay_forced_off,
+                main_screen_inline: !inline_overlay_forced_off,
+            };
+        }
+        return GraphicsCapabilities::default();
+    }
+
+    graphics_capabilities_for(
+        None,
+        ctx.brand,
+        is_windows,
+        false,
+        ctx.term_features.as_deref(),
+        ctx.is_ssh,
+        probed_kitty,
+        inline_overlay_forced_off,
+    )
+}
+
+/// Pure helper backing [`graphics_capabilities()`] for deterministic brand-level resolution.
 #[allow(clippy::too_many_arguments)]
 pub fn graphics_capabilities_for(
     env_override: Option<GraphicsProtocol>,
@@ -223,11 +301,13 @@ pub fn graphics_capabilities_for(
                 protocol: GraphicsProtocol::Kitty,
                 static_overlay: true,
                 scrollback_inline: !inline_overlay_forced_off,
+                main_screen_inline: !inline_overlay_forced_off,
             },
             GraphicsProtocol::ITerm2 => GraphicsCapabilities {
                 protocol: GraphicsProtocol::ITerm2,
                 static_overlay: true,
                 scrollback_inline: false,
+                main_screen_inline: !inline_overlay_forced_off,
             },
             GraphicsProtocol::None => GraphicsCapabilities::default(),
         };
@@ -241,7 +321,7 @@ pub fn graphics_capabilities_for(
         GraphicsProtocol::Kitty => GraphicsCapabilities {
             protocol: GraphicsProtocol::Kitty,
             static_overlay: true,
-            // Warp accepts static overlays but not the scrollback placement/crop model.
+            // Warp accepts static overlays but not the alt-screen placement/crop model.
             scrollback_inline: !inline_overlay_forced_off
                 && matches!(
                     brand,
@@ -249,7 +329,9 @@ pub fn graphics_capabilities_for(
                         | TerminalName::Ghostty
                         | TerminalName::WezTerm
                         | TerminalName::Rex
+                        | TerminalName::Herdr
                 ),
+            main_screen_inline: !inline_overlay_forced_off,
         },
         GraphicsProtocol::ITerm2 => {
             // iTerm2 needs `TERM_FEATURES` `F` or OSC 1337 leaks base64. That var does not
@@ -261,8 +343,10 @@ pub fn graphics_capabilities_for(
             GraphicsCapabilities {
                 protocol: GraphicsProtocol::ITerm2,
                 static_overlay: display_allowed,
-                // OSC 1337 lacks placement/clear/crop primitives for scrollback tracking.
+                // OSC 1337 lacks placement/clear/crop primitives for alt-screen scrollback tracking,
+                // but works cleanly for one-shot main-screen native scrollback commits.
                 scrollback_inline: false,
+                main_screen_inline: display_allowed && !inline_overlay_forced_off,
             }
         }
         GraphicsProtocol::None => {
@@ -271,6 +355,7 @@ pub fn graphics_capabilities_for(
                     protocol: GraphicsProtocol::Kitty,
                     static_overlay: true,
                     scrollback_inline: !inline_overlay_forced_off,
+                    main_screen_inline: !inline_overlay_forced_off,
                 }
             } else {
                 GraphicsCapabilities::default()
@@ -288,6 +373,11 @@ pub fn scrollback_inline_overlay_active() -> bool {
     graphics_capabilities().scrollback_inline
 }
 
+/// Whether main-screen (Inline) native scrollback commits may emit inline images.
+pub fn main_screen_inline_media_active() -> bool {
+    graphics_capabilities().main_screen_inline
+}
+
 /// Returns `None` on Windows because ConPTY strips the Kitty/iTerm2 APC escape sequences before they reach the host terminal.
 ///
 /// Parameterised by `is_windows` so tests can exercise both paths on any OS.
@@ -300,7 +390,8 @@ pub fn protocol_for_brand(brand: TerminalName, is_windows: bool) -> GraphicsProt
         | TerminalName::Ghostty
         | TerminalName::WezTerm
         | TerminalName::WarpTerminal
-        | TerminalName::Rex => GraphicsProtocol::Kitty,
+        | TerminalName::Rex
+        | TerminalName::Herdr => GraphicsProtocol::Kitty,
         TerminalName::Iterm2 => GraphicsProtocol::ITerm2,
         _ => GraphicsProtocol::None,
     }
@@ -575,6 +666,51 @@ pub fn clear_kitty_placement(image_id: u32, placement_id: u32) -> String {
     format!("\x1b_Ga=d,d=i,i={image_id},p={placement_id},q=2\x1b\\")
 }
 
+/// One-shot Kitty transmit+display for native main-screen scrollback commits.
+///
+/// Omits fixed `i=`/`p=` IDs so committed scrollback images never overwrite earlier diagrams,
+/// and sets `C=1` so cursor movement stays under caller control.
+pub fn render_kitty_inline_scrollback_image(
+    image_data: &[u8],
+    format: KittyImageFormat,
+    cols: u16,
+    rows: u16,
+) -> String {
+    let header = format!(
+        "a=T,f={},t=d,q=2,C=1,c={},r={}",
+        format.code(),
+        cols.max(1),
+        rows.max(1),
+    );
+    kitty_chunked_escape(image_data, &header)
+}
+
+/// Encode an image for one-shot emission into native main-screen scrollback under `protocol`.
+pub fn render_native_scrollback_image(
+    protocol: GraphicsProtocol,
+    image_data: &[u8],
+    cols: u16,
+    rows: u16,
+) -> Option<String> {
+    let cols = cols.max(1);
+    let rows = rows.max(1);
+    match protocol {
+        GraphicsProtocol::Kitty => {
+            let format = kitty_format_from_bytes(image_data)?;
+            Some(render_kitty_inline_scrollback_image(
+                image_data, format, cols, rows,
+            ))
+        }
+        GraphicsProtocol::ITerm2 => Some(render_iterm2_image(image_data, cols, rows)),
+        GraphicsProtocol::None => None,
+    }
+}
+
+/// Delete all visible Kitty placements (`d=a`) while preserving uploaded image data in terminal RAM.
+pub fn delete_all_kitty_placements() -> &'static str {
+    "\x1b_Ga=d,d=a,q=2\x1b\\"
+}
+
 /// Delete all placements AND free the stored Kitty image data in terminal RAM (`d=I`).
 pub fn free_kitty_image(image_id: u32) -> String {
     format!("\x1b_Ga=d,d=I,i={image_id},q=2\x1b\\")
@@ -653,6 +789,27 @@ pub fn transmit_inline_image(image_data: &[u8], image_id: u32) -> Option<String>
     }
 }
 
+/// Compute vertical source crop `(src_y, src_h)` in pixels using `floor(start)` and `ceil(end)`
+/// so bottom edges never clip by 1–2 px when `img_h` is not divisible by `fit_rows`.
+pub fn crop_source_y_range(
+    img_h: u32,
+    fit_rows: u16,
+    top_crop_rows: u16,
+    visible_rows: u16,
+) -> (u32, u32) {
+    if img_h == 0 || fit_rows == 0 || visible_rows == 0 {
+        return (0, img_h.max(1));
+    }
+    let h = u64::from(img_h);
+    let rows = u64::from(fit_rows);
+    let start_row = u64::from(top_crop_rows).min(rows.saturating_sub(1));
+    let end_row = start_row.saturating_add(u64::from(visible_rows)).min(rows);
+    let src_y = ((h * start_row) / rows).min(h.saturating_sub(1)) as u32;
+    let src_end = ((h * end_row).div_ceil(rows)).min(h) as u32;
+    let src_h = src_end.saturating_sub(src_y).max(1);
+    (src_y, src_h)
+}
+
 /// For Kitty: ~60 bytes (no image data, just placement with optional crop).
 /// Left-aligned with `area.x` so diagrams sit cleanly beneath left-aligned Markdown content.
 /// For iTerm2: sends full image data only when `emit_iterm_data` is true (no crop support).
@@ -694,19 +851,8 @@ pub fn place_inline_image(
                 return None;
             }
             if top_crop_rows > 0 || visible_rows < fit_rows {
-                let src_y = if fit_rows > 0 {
-                    ((u64::from(top_crop_rows) * u64::from(img_h)) / u64::from(fit_rows))
-                        .min(u64::from(img_h.saturating_sub(1))) as u32
-                } else {
-                    0
-                };
-                let max_h = img_h.saturating_sub(src_y).max(1);
-                let src_h = if fit_rows > 0 {
-                    ((u64::from(visible_rows) * u64::from(img_h)) / u64::from(fit_rows))
-                        .clamp(1, u64::from(max_h)) as u32
-                } else {
-                    max_h
-                };
+                let (src_y, src_h) =
+                    crop_source_y_range(img_h, fit_rows, top_crop_rows, visible_rows);
                 esc.push_str(&place_kitty_image_cropped_with_placement(
                     image_id,
                     placement_id,
@@ -774,32 +920,68 @@ fn cell_aspect_from(ws: &crossterm::terminal::WindowSize) -> f64 {
     }
 }
 
-/// Uses measured [`cell_aspect`] so a 1:1 image stays visually square; cells are not square.
-pub fn fit_image_to_cells(img_w: u32, img_h: u32, max_cols: u16, max_rows: u16) -> (u16, u16) {
+/// Choose between `upper` (`ceil`) and `upper - 1` (`floor`) by minimizing multiplicative
+/// aspect-ratio distortion `max(count / ideal, ideal / count)`.
+fn choose_less_distorted_cell_count(upper: u16, ideal: f64) -> u16 {
+    if upper <= 1 || !ideal.is_finite() || ideal <= 0.0 {
+        return upper.max(1);
+    }
+    let lower = upper - 1;
+    let upper_f = f64::from(upper);
+    let lower_f = f64::from(lower);
+    let upper_distortion = (upper_f / ideal).max(ideal / upper_f);
+    let lower_distortion = (lower_f / ideal).max(ideal / lower_f);
+    if lower_distortion < upper_distortion {
+        lower
+    } else {
+        upper
+    }
+}
+
+/// Pure helper backing [`fit_image_to_cells`] with an explicit `cell_aspect` (`cell_width_px / cell_height_px`).
+///
+/// Kitty stretches images to fill the full `cols × rows` cell rectangle, so picking between `floor`
+/// and `ceil` by minimal aspect distortion avoids subtle squishing on small diagrams.
+pub fn fit_image_to_cells_with_aspect(
+    img_w: u32,
+    img_h: u32,
+    max_cols: u16,
+    max_rows: u16,
+    cell_aspect: f64,
+) -> (u16, u16) {
     if img_w == 0 || img_h == 0 || max_cols == 0 || max_rows == 0 {
         return (max_cols.max(1), max_rows.max(1));
     }
 
-    let cell_aspect = cell_aspect();
-
-    let img_aspect = img_w as f64 / img_h as f64;
-
-    // Convert image aspect to cell-space: how many columns per row the image needs to look correct
-    // A cell is `cell_aspect` times as wide as it is tall, so we divide by cell_aspect
-    let cols_per_row = img_aspect / cell_aspect;
-
-    // Try fitting by width first.
-    let cols_by_width = max_cols;
-    let rows_by_width = (cols_by_width as f64 / cols_per_row).round() as u16;
-
-    // Try fitting by height.
-    let rows_by_height = max_rows;
-    let cols_by_height = (rows_by_height as f64 * cols_per_row).round() as u16;
-
-    // Pick whichever fit stays within bounds.
-    if rows_by_width <= max_rows {
-        (cols_by_width, rows_by_width.max(1))
+    let cell_aspect = if cell_aspect.is_finite() && cell_aspect > 0.0 {
+        cell_aspect
     } else {
-        (cols_by_height.min(max_cols).max(1), rows_by_height)
+        DEFAULT_CELL_ASPECT
+    };
+
+    let image_w = f64::from(img_w);
+    let image_h = f64::from(img_h);
+    let width_scale = (f64::from(max_cols) * cell_aspect) / image_w;
+    let height_scale = f64::from(max_rows) / image_h;
+    let scale = width_scale.min(height_scale);
+
+    let scaled_cols = (image_w * scale) / cell_aspect;
+    let scaled_rows = image_h * scale;
+    let mut cols = (scaled_cols.ceil() as u16).clamp(1, max_cols);
+    let mut rows = (scaled_rows.ceil() as u16).clamp(1, max_rows);
+
+    if width_scale <= height_scale {
+        let ideal_rows = (f64::from(cols) * cell_aspect * image_h) / image_w;
+        rows = choose_less_distorted_cell_count(rows, ideal_rows).min(max_rows);
+    } else {
+        let ideal_cols = (f64::from(rows) * image_w) / (image_h * cell_aspect);
+        cols = choose_less_distorted_cell_count(cols, ideal_cols).min(max_cols);
     }
+
+    (cols.max(1), rows.max(1))
+}
+
+/// Uses measured [`cell_aspect`] so a 1:1 image stays visually square; cells are not square.
+pub fn fit_image_to_cells(img_w: u32, img_h: u32, max_cols: u16, max_rows: u16) -> (u16, u16) {
+    fit_image_to_cells_with_aspect(img_w, img_h, max_cols, max_rows, cell_aspect())
 }

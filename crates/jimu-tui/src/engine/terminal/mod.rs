@@ -99,6 +99,12 @@ pub enum TerminalName {
     /// Rex terminal multiplexer/emulator (supports KKP, Kitty graphics, OSC 7501).
     #[strum(to_string = "Rex")]
     Rex,
+    /// Herdr terminal multiplexer (forwards OSC 8 and supports Kitty graphics).
+    #[strum(to_string = "Herdr")]
+    Herdr,
+    /// Orca terminal (supports Kitty graphics when `ORCA_IMAGE_PROTOCOL=kitty` is advertised).
+    #[strum(to_string = "Orca")]
+    Orca,
     #[default]
     Unknown,
 }
@@ -170,8 +176,9 @@ impl TerminalName {
             | Self::Vte
             | Self::Terminator
             | Self::WindowsTerminal
-            | Self::Rex => WidthShrink::Rewraps,
-            Self::WarpTerminal | Self::JetBrains | Self::Otty | Self::Unknown => {
+            | Self::Rex
+            | Self::Orca => WidthShrink::Rewraps,
+            Self::WarpTerminal | Self::JetBrains | Self::Otty | Self::Herdr | Self::Unknown => {
                 WidthShrink::Truncates
             }
         }
@@ -278,6 +285,8 @@ pub struct TerminalContext {
     /// The `TERM_FEATURES` capability string (iTerm2 feature reporting, <https://iterm2.com/feature-reporting/>).
     /// It is not an `LC_*` variable, so it never crosses SSH.
     pub term_features: Option<String>,
+    /// The `ORCA_IMAGE_PROTOCOL` capability advertisement exported by Orca releases with Kitty graphics support.
+    pub orca_image_protocol: Option<String>,
     /// The brand-corroborated counterpart to `term_program_version` (see [`term_version`]).
     /// It is resolved once in [`build_terminal_context_from_env`], so it does not re-derive if `brand` or `vte_version` change afterwards.
     pub env_term_version: Option<TermVersion>,
@@ -606,6 +615,18 @@ fn is_official_vscode_remote_askpass(path: &str) -> bool {
 pub fn detect_terminal_brand_from_env(env: &HashMap<String, String>) -> TerminalName {
     // Explicit non-VSCode TERM_PROGRAM wins over inherited IDE env markers (e.g. launching Rex from an IDE shell).
     let term_program_brand = env_get(env, "TERM_PROGRAM").and_then(terminal_name_from_term_program);
+    // Herdr checks must precede outer-terminal detection because outer markers like
+    // KITTY_WINDOW_ID / ITERM_SESSION_ID leak into its panes.
+    if term_program_brand == Some(TerminalName::Herdr)
+        || (env_get(env, "HERDR_ENV").is_some()
+            && env_get(env, "TMUX").is_none()
+            && env_get(env, "STY").is_none()
+            && env_get(env, "ZELLIJ").is_none()
+            && env_get(env, "ZELLIJ_SESSION_NAME").is_none())
+    {
+        return TerminalName::Herdr;
+    }
+
     if let Some(name) = term_program_brand
         && name != TerminalName::VsCode
     {
@@ -792,9 +813,11 @@ pub fn detect_multiplexer_from_env(env: &HashMap<String, String>) -> Multiplexer
     if env_get(env, "STY").is_some() {
         return MultiplexerKind::Screen;
     }
-    // herdr sets HERDR_ENV=1 in every pane, overrides TERM to xterm-256color and never sets TERM_PROGRAM
-    // This marker is its only documented, stable signal
-    if env_get(env, "HERDR_ENV").is_some() {
+    // herdr sets HERDR_ENV=1 in every pane (and newer versions may set TERM_PROGRAM=herdr).
+    if env_get(env, "HERDR_ENV").is_some()
+        || env_get(env, "TERM_PROGRAM").and_then(terminal_name_from_term_program)
+            == Some(TerminalName::Herdr)
+    {
         return MultiplexerKind::Herdr;
     }
     // cmux sets non-empty CMUX_SOCKET_PATH / CMUX_PANEL_ID / CMUX_BUNDLE_ID; CMUX_SOCKET may be present but empty (env_get filters empties)
@@ -843,6 +866,7 @@ pub fn build_terminal_context_from_env(env: &HashMap<String, String>) -> Termina
     // Resolved here: the brand each version var must corroborate is in hand.
     let env_term_version = term_version::detect_env_term_version(env, brand);
     let term_features = env_get(env, "TERM_FEATURES").map(|s| s.to_owned());
+    let orca_image_protocol = env_get(env, "ORCA_IMAGE_PROTOCOL").map(|s| s.to_owned());
 
     TerminalContext {
         brand,
@@ -859,6 +883,7 @@ pub fn build_terminal_context_from_env(env: &HashMap<String, String>) -> Termina
         tmux_extended_keys: None,
         term_program_version,
         term_features,
+        orca_image_protocol,
         env_term_version,
     }
 }
@@ -887,6 +912,8 @@ fn terminal_name_from_term_program(value: &str) -> Option<TerminalName> {
         "windowsterminal" => Some(TerminalName::WindowsTerminal),
         "otty" => Some(TerminalName::Otty),
         "rex" => Some(TerminalName::Rex),
+        "herdr" => Some(TerminalName::Herdr),
+        "orca" => Some(TerminalName::Orca),
         _ => None,
     }
 }

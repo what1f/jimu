@@ -400,6 +400,7 @@ impl TuiApp {
                     );
                     guard.resume(was_alt)?;
                     let _ = status.sync_resume(&self, true);
+                    self.invalidate_graphics_state();
                     let _ = term.clear();
                     out
                 };

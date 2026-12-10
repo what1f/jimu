@@ -15,6 +15,7 @@ struct RenderedCacheKey {
     theme: ThemeKind,
     render_mermaid: RenderMermaid,
     inline_active: bool,
+    native_scrollback_media: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -197,14 +198,17 @@ impl AgentMessageBlock {
     /// Keyed on `(width, generation, theme, render_mermaid, inline_active)` so `output()`,
     /// `inline_media_placements()`, and `diagram_affordances()` never rebuild 3 times per frame.
     fn with_rendered_cache<R>(&self, ctx: &BlockContext, f: impl FnOnce(&RenderedCache) -> R) -> R {
-        let inline_active =
-            mermaid_content::scrollback_inline_mermaid_active(ctx.appearance.render_mermaid);
+        let inline_active = mermaid_content::inline_mermaid_active_for(
+            ctx.appearance.render_mermaid,
+            ctx.inline_media_active(),
+        );
         let key = RenderedCacheKey {
             width: ctx.width,
             generation: self.content.generation(),
             theme: Theme::current_kind(),
             render_mermaid: ctx.appearance.render_mermaid,
             inline_active,
+            native_scrollback_media: ctx.native_scrollback_media,
         };
 
         let needs_rebuild = self
@@ -222,7 +226,8 @@ impl AgentMessageBlock {
             };
             let mermaid = live_mermaid.as_ref().unwrap_or(&self.mermaid);
             let ranges = self.content.mermaid_block_ranges();
-            let with_affordances = !self.mermaid.is_empty()
+            let with_affordances = !ctx.native_scrollback_media
+                && !self.mermaid.is_empty()
                 && self.mermaid_display_mode(&ctx.appearance)
                     == mermaid_content::MermaidDisplay::Affordances;
 
@@ -283,7 +288,10 @@ impl BlockContent for AgentMessageBlock {
         ctx: &BlockContext,
     ) -> Vec<crate::ui::scrollback::block::AnchoredMedia> {
         if ctx.raw
-            || !mermaid_content::scrollback_inline_mermaid_active(ctx.appearance.render_mermaid)
+            || !mermaid_content::inline_mermaid_active_for(
+                ctx.appearance.render_mermaid,
+                ctx.inline_media_active(),
+            )
             || !self.has_active_mermaid()
         {
             return Vec::new();

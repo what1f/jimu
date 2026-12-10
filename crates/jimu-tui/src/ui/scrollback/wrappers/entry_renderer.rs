@@ -57,6 +57,8 @@ pub struct EntryRenderer<'a> {
     dim_accent: bool,
     /// Session/worktree cwd (`AgentSession.cwd`) for Expanded tool paths.
     cwd: Option<&'a Path>,
+    /// True when rendering finalized blocks for one-shot emission into native main-screen scrollback.
+    native_scrollback_media: bool,
 }
 
 impl<'a> EntryRenderer<'a> {
@@ -77,7 +79,13 @@ impl<'a> EntryRenderer<'a> {
             hide_accent: false,
             dim_accent: false,
             cwd: None,
+            native_scrollback_media: false,
         }
+    }
+
+    pub fn with_native_scrollback_media(mut self, enabled: bool) -> Self {
+        self.native_scrollback_media = enabled;
+        self
     }
 
     pub fn with_cwd(mut self, cwd: Option<&'a Path>) -> Self {
@@ -333,9 +341,12 @@ impl<'a> EntryRenderer<'a> {
     /// Extra rows to reserve for inline media preview (images/video poster).
     /// Returns 0 on non-graphics terminals or when the block has no media.
     fn inline_media_rows(&self, content_width: u16) -> u16 {
-        use crate::ui::scrollback::media::scrollback_inline_overlay_active;
-
-        if !scrollback_inline_overlay_active() {
+        let active = if self.native_scrollback_media {
+            crate::ui::scrollback::media::native_scrollback_media_active()
+        } else {
+            crate::ui::scrollback::media::scrollback_inline_overlay_active()
+        };
+        if !active {
             return 0;
         }
         let Some(media) = self.entry.block.inline_media() else {
@@ -410,8 +421,13 @@ impl<'a> EntryRenderer<'a> {
         } else {
             0
         };
-        self.entry
-            .ensure_cached(content_width, self.appearance(), false, self.cwd);
+        self.entry.ensure_cached_for_surface(
+            content_width,
+            self.appearance(),
+            false,
+            self.cwd,
+            self.native_scrollback_media,
+        );
         let output = self.entry.cached_output_ref();
         let starts = output
             .lines
@@ -530,8 +546,13 @@ impl Renderable for EntryRenderer<'_> {
         // Use cached output for height calculation
         // The is_selected flag only affects styling (e.g., UserPrompt prefix color), not line count
         // The non-selected cached output therefore gives the correct height
-        self.entry
-            .ensure_cached(content_width, self.appearance(), false, self.cwd);
+        self.entry.ensure_cached_for_surface(
+            content_width,
+            self.appearance(),
+            false,
+            self.cwd,
+            self.native_scrollback_media,
+        );
         // Clamp the line count: a pathologically large block could exceed u16.
         let content_lines = self.entry.cached_output_ref().len().min(u16::MAX as usize) as u16;
         self.assemble_height(content_width, content_lines)
@@ -738,8 +759,13 @@ impl Renderable for EntryRenderer<'_> {
         let timestamp = Timestamp::for_entry(self.entry, self.appearance(), content_area.width);
         let ts_reserved = timestamp.gutter();
         let text_width = content_area.width.saturating_sub(ts_reserved);
-        self.entry
-            .ensure_cached(text_width, self.appearance(), self.is_selected, self.cwd);
+        self.entry.ensure_cached_for_surface(
+            text_width,
+            self.appearance(),
+            self.is_selected,
+            self.cwd,
+            self.native_scrollback_media,
+        );
         let cached_ref = self.entry.cached_output_ref();
         let output: &BlockOutput = &cached_ref;
         let has_vpad = self.entry.block.has_vpad(&ctx);

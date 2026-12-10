@@ -272,6 +272,11 @@ pub fn clear_kitty() -> Escapes {
     }
 }
 
+/// Drop cached static-overlay placement state without emitting escapes (e.g. after full screen clear or suspend/resume).
+pub fn invalidate_committed() {
+    commit(Ownership::Clear, None);
+}
+
 fn centered_placement(img_w: u32, img_h: u32, overlay_rect: Rect) -> Option<(u16, u16, u16, u16)> {
     let max_cols = overlay_rect.width.saturating_sub(2);
     let max_rows = overlay_rect.height.saturating_sub(2);

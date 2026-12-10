@@ -242,6 +242,7 @@ fn terminal_supports_truecolor_brand(terminal: TerminalName) -> bool {
             | TerminalName::WindowsTerminal
             | TerminalName::Foot
             | TerminalName::Rex
+            | TerminalName::Orca
     ) {
         return true;
     }

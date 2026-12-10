@@ -274,6 +274,11 @@ pub(crate) fn scrollback_inline_overlay_active() -> bool {
         && crate::engine::terminal::image::graphics_capabilities().scrollback_inline
 }
 
+pub(crate) fn native_scrollback_media_active() -> bool {
+    cfg!(feature = "inline-image")
+        && crate::engine::terminal::image::main_screen_inline_media_active()
+}
+
 pub fn ffmpeg_available() -> bool {
     if !cfg!(feature = "inline-image") {
         return false;

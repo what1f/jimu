@@ -178,6 +178,11 @@ where
     /// Per-frame hyperlink table; a `link_ids` value of `n` refers to entry
     /// `n - 1` of the matching table.
     link_tables: [Vec<LinkRef>; 2],
+    /// Sorted, deduplicated screen row indices written (or cleared) during the most recent flush.
+    last_dirty_rows: Vec<u16>,
+    /// Set by [`Terminal::clear`] so the next flush treats every row in the viewport as dirty
+    /// (even blank image-placeholder rows that produce no cell diff).
+    cleared_since_flush: bool,
 }
 
 impl<B> Drop for Terminal<B>
@@ -299,6 +304,8 @@ where
             frame_count: 0,
             link_ids: [vec![0; link_len], vec![0; link_len]],
             link_tables: [Vec::new(), Vec::new()],
+            last_dirty_rows: Vec::new(),
+            cleared_since_flush: false,
         })
     }
 
@@ -329,6 +336,35 @@ where
         &mut self.backend
     }
 
+    /// Sorted screen row indices touched by the most recent [`flush`](Self::flush) or
+    /// [`flush_with_links`](Self::flush_with_links) call (including rows cleared by [`clear`](Self::clear)).
+    pub fn last_dirty_rows(&self) -> &[u16] {
+        &self.last_dirty_rows
+    }
+
+    fn record_dirty_rows_into(
+        dirty_rows: &mut Vec<u16>,
+        cleared_since_flush: &mut bool,
+        viewport_area: Rect,
+        updates: &[(u16, u16, &Cell)],
+    ) {
+        dirty_rows.clear();
+        if *cleared_since_flush {
+            *cleared_since_flush = false;
+            dirty_rows.extend(viewport_area.top()..viewport_area.bottom());
+            return;
+        }
+        let mut last_row: Option<u16> = None;
+        for &(_, row, _) in updates {
+            if last_row != Some(row) {
+                dirty_rows.push(row);
+                last_row = Some(row);
+            }
+        }
+        dirty_rows.sort_unstable();
+        dirty_rows.dedup();
+    }
+
     /// Uses [`diff_large`] instead of ratatui's [`Buffer::diff`] to avoid a `u16` truncation bug: upstream `pos_of()` casts
     /// the flat cell index to `u16` before computing `(x, y)`, which silently wraps around when `width * height > 65 535`. On
     /// extra-large terminals (e.g. 420×160 = 67 200 cells) this causes the entire UI to be rendered into a tiny corner.
@@ -339,7 +375,13 @@ where
         if let Some((col, row, _)) = updates.last() {
             self.last_known_cursor_pos = Position { x: *col, y: *row };
         }
-        self.backend.draw(updates.into_iter())?;
+        self.backend.draw(updates.iter().copied())?;
+        Self::record_dirty_rows_into(
+            &mut self.last_dirty_rows,
+            &mut self.cleared_since_flush,
+            self.viewport_area,
+            &updates,
+        );
         Ok(has_changes)
     }
 
@@ -422,6 +464,12 @@ where
         }
         let area = cur_buf.area;
         emit_frame_with_links(&mut self.backend, &updates, cur_ids, cur_tables, area)?;
+        Self::record_dirty_rows_into(
+            &mut self.last_dirty_rows,
+            &mut self.cleared_since_flush,
+            self.viewport_area,
+            &updates,
+        );
         Ok(has_changes)
     }
 
@@ -584,16 +632,19 @@ where
                 self.backend.clear_region(ClearType::AfterCursor)?;
             }
             Viewport::Fixed(_) => {
+                // Clear each row with EL 2 (`\x1b[2K`) instead of ED 2 (`\x1b[2J`) / ED 0 (`\x1b[0J`)
+                // so Kitty preserves uploaded off-screen images that have no active placement.
                 let area = self.viewport_area;
                 for y in area.top()..area.bottom() {
                     self.backend.set_cursor_position(Position { x: 0, y })?;
-                    self.backend.clear_region(ClearType::AfterCursor)?;
+                    self.backend.clear_region(ClearType::CurrentLine)?;
                 }
             }
         }
         // Reset the back buffer to make sure the next update will redraw everything.
         front_back_mut(&mut self.buffers, self.current).1.reset();
         self.reset_back_links();
+        self.cleared_since_flush = true;
         Ok(())
     }
 

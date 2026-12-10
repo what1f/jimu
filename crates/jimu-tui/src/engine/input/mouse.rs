@@ -268,6 +268,8 @@ impl ScrollConfig {
                 | TerminalName::WindowsTerminal
                 | TerminalName::JetBrains
                 | TerminalName::Otty
+                | TerminalName::Herdr
+                | TerminalName::Orca
                 | TerminalName::Unknown => DEFAULT_EVENTS_PER_TICK,
             }
         };

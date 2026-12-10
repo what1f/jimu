@@ -102,7 +102,7 @@ pub fn hyperlink_capabilities(brand: TerminalName) -> HyperlinkCapabilities {
             native_link_hover: false,
             native_plain_url_open: false,
         },
-        TerminalName::WezTerm => HyperlinkCapabilities {
+        TerminalName::WezTerm | TerminalName::Herdr | TerminalName::Orca => HyperlinkCapabilities {
             osc8: Native,
             id_param: true,
             scheme_filter: SchemeFilter::Standard,
