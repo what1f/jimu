@@ -13,7 +13,7 @@ use crate::harness::{PixelArtLogo, WelcomeBrandLogo};
 use crate::ui::views::prompt_widget::PromptPostFlush;
 
 #[cfg(feature = "inline-image")]
-use crate::engine::render::image_overlay::{image as inline_image, overlay as inline_overlay};
+use crate::engine::terminal::{image as inline_image, overlay as inline_overlay};
 
 fn legacy_console() -> bool {
     crate::engine::render::glyphs::is_legacy_windows_console()
@@ -38,7 +38,7 @@ fn inline_logo_cells(
     max_width: u16,
 ) -> Option<(u16, u16)> {
     let _png = brand.inline_png.as_deref()?;
-    if inline_image::detect_graphics_protocol() == inline_image::GraphicsProtocol::None {
+    if !inline_image::graphics_capabilities().static_overlay {
         return None;
     }
     if avail_height < 5 || max_width < 12 {

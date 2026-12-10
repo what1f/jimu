@@ -1,10 +1,8 @@
 //! Size-limited diagram rendering with a host-selected engine.
 mod engine;
-mod mmdc;
-mod subprocess;
+mod merrow_engine;
 pub use engine::{MermaidEngine, MermaidError, RenderLimits, render_checked};
-pub use mmdc::{MmdcEngine, detect_mmdc};
-pub use subprocess::{SubprocessError, run_with_timeout};
+pub use merrow_engine::MerrowEngine;
 pub const MAX_OUTPUT_MEGAPIXELS: u32 = 32;
 
 /// Which color scheme a diagram should be rendered for.

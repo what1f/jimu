@@ -33,8 +33,8 @@ history-search = []
 clipboard-image = ["dep:image"]
 # Inline terminal image rendering (Kitty / iTerm2 graphics protocols).
 inline-image = ["dep:image"]
-# Pluggable Mermaid diagram rendering trait and subprocess timeout isolation.
-mermaid = []
+# Pure-Rust Mermaid diagram rendering (Unicode text art + PNG via `merrow`).
+mermaid = ["dep:merrow"]
 
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 # Optional Jimu native adapter dependencies (never compiled unless `jimu` feature is enabled).
@@ -83,6 +83,7 @@ syntect = { workspace = true, optional = true }
 anstyle-syntect = { workspace = true, optional = true }
 dark-light = { workspace = true, optional = true }
 image = { workspace = true, optional = true, features = ["png", "jpeg", "gif", "webp"] }
+merrow = { workspace = true, optional = true }
 
 [target.'cfg(all(unix, not(target_os = "ios")))'.dependencies]
 libc = "0.2"

@@ -6,13 +6,14 @@
 //!
 //! # Supported protocols
 //!
-//! - **Kitty graphics protocol**: used by Kitty, Ghostty, WezTerm, Warp
-//! - **iTerm2 inline images**: helpers exist but are currently gated off in [`protocol_for_brand()`] (see there for why).
-//!   The text fallback is used for iTerm2 instead.
+//! - **Kitty graphics protocol**: used by Kitty, Ghostty, WezTerm, Warp, Rex, and probed Kitty terminals
+//! - **iTerm2 inline images**: static overlays (Welcome logo, prompt preview) when `TERM_FEATURES`
+//!   advertises `F` or over SSH; scrollback inline media remains off because OSC 1337 lacks
+//!   placement/crop/clear primitives.
 //!
 //! # Usage
 //!
-//! 1. Call [`detect_graphics_protocol()`] once (cached).
+//! 1. Call [`graphics_capabilities()`] to inspect protocol, static-overlay, and scrollback-inline support.
 //! 2. During draw, if an image preview is active, call [`render_kitty_image()`] or [`render_iterm2_image()`] to build the escape sequence.
 //! 3. Write the escape sequence to stderr **after** the ratatui cell flush but inside the synchronized-output block.
 //! 4. Coordinate shared ID-1 ownership through [`super::overlay`].
@@ -160,109 +161,149 @@ pub fn scrollback_inline_overlay_forced_off() -> bool {
     INLINE_OVERLAY_FORCE_OFF.load(Ordering::Relaxed)
 }
 
-pub fn detect_graphics_protocol() -> GraphicsProtocol {
-    if let Some(overridden) = graphics_protocol_env_override() {
-        return overridden;
+/// Unified terminal inline-graphics capability assessment.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct GraphicsCapabilities {
+    /// Honest terminal graphics protocol (`Kitty`, `ITerm2`, or `None`).
+    pub protocol: GraphicsProtocol,
+    /// Whether fixed static overlays (Welcome logo, prompt image preview) can emit pixels.
+    ///
+    /// True for Kitty/Ghostty/WezTerm/Warp/Rex/probed-Kitty, and for iTerm2 when
+    /// `TERM_FEATURES` advertises `F` or over SSH (where `TERM_FEATURES` does not propagate).
+    pub static_overlay: bool,
+    /// Whether scrollback inline media (cropped, z-layered Kitty placements) is active.
+    ///
+    /// True when `!scrollback_inline_overlay_forced_off()` and the protocol is `Kitty` on
+    /// `Kitty | Ghostty | WezTerm | Rex`, a probed Kitty terminal, or an explicit Kitty override.
+    pub scrollback_inline: bool,
+}
+
+impl GraphicsCapabilities {
+    /// Effective protocol for static overlays (`None` when `static_overlay` is false).
+    pub fn static_overlay_protocol(self) -> GraphicsProtocol {
+        if self.static_overlay {
+            self.protocol
+        } else {
+            GraphicsProtocol::None
+        }
     }
+}
+
+/// Detect unified terminal graphics capabilities from environment overrides, terminal identity,
+/// startup probes, and the scrollback inline force-off flag.
+pub fn graphics_capabilities() -> GraphicsCapabilities {
     let ctx = terminal_context();
-    if ctx.graphics_protocol_skip_reason().is_some() {
-        return GraphicsProtocol::None;
+    graphics_capabilities_for(
+        graphics_protocol_env_override(),
+        ctx.brand,
+        cfg!(target_os = "windows"),
+        ctx.graphics_protocol_skip_reason().is_some(),
+        ctx.term_features.as_deref(),
+        ctx.is_ssh,
+        probed_kitty_graphics(),
+        scrollback_inline_overlay_forced_off(),
+    )
+}
+
+/// Pure helper backing [`graphics_capabilities()`] for deterministic capability resolution.
+#[allow(clippy::too_many_arguments)]
+pub fn graphics_capabilities_for(
+    env_override: Option<GraphicsProtocol>,
+    brand: TerminalName,
+    is_windows: bool,
+    skip_protocol: bool,
+    term_features: Option<&str>,
+    is_ssh: bool,
+    probed_kitty: bool,
+    inline_overlay_forced_off: bool,
+) -> GraphicsCapabilities {
+    if let Some(overridden) = env_override {
+        return match overridden {
+            GraphicsProtocol::Kitty => GraphicsCapabilities {
+                protocol: GraphicsProtocol::Kitty,
+                static_overlay: true,
+                scrollback_inline: !inline_overlay_forced_off,
+            },
+            GraphicsProtocol::ITerm2 => GraphicsCapabilities {
+                protocol: GraphicsProtocol::ITerm2,
+                static_overlay: true,
+                scrollback_inline: false,
+            },
+            GraphicsProtocol::None => GraphicsCapabilities::default(),
+        };
     }
-    let known = protocol_for_brand(ctx.brand, cfg!(target_os = "windows"));
-    if known != GraphicsProtocol::None {
-        return known;
+
+    if is_windows || skip_protocol {
+        return GraphicsCapabilities::default();
     }
-    if !cfg!(target_os = "windows") && probed_kitty_graphics() {
-        return GraphicsProtocol::Kitty;
+
+    match protocol_for_brand(brand, is_windows) {
+        GraphicsProtocol::Kitty => GraphicsCapabilities {
+            protocol: GraphicsProtocol::Kitty,
+            static_overlay: true,
+            // Warp accepts static overlays but not the scrollback placement/crop model.
+            scrollback_inline: !inline_overlay_forced_off
+                && matches!(
+                    brand,
+                    TerminalName::Kitty
+                        | TerminalName::Ghostty
+                        | TerminalName::WezTerm
+                        | TerminalName::Rex
+                ),
+        },
+        GraphicsProtocol::ITerm2 => {
+            // iTerm2 needs `TERM_FEATURES` `F` or OSC 1337 leaks base64. That var does not
+            // cross SSH, so absence there is not a denial.
+            let display_allowed = match term_features {
+                Some(features) => features.contains('F'),
+                None => is_ssh,
+            };
+            GraphicsCapabilities {
+                protocol: GraphicsProtocol::ITerm2,
+                static_overlay: display_allowed,
+                // OSC 1337 lacks placement/clear/crop primitives for scrollback tracking.
+                scrollback_inline: false,
+            }
+        }
+        GraphicsProtocol::None => {
+            if probed_kitty {
+                GraphicsCapabilities {
+                    protocol: GraphicsProtocol::Kitty,
+                    static_overlay: true,
+                    scrollback_inline: !inline_overlay_forced_off,
+                }
+            } else {
+                GraphicsCapabilities::default()
+            }
+        }
     }
-    GraphicsProtocol::None
+}
+
+pub fn detect_graphics_protocol() -> GraphicsProtocol {
+    graphics_capabilities().protocol
 }
 
 /// Narrower than Kitty graphics support. Warp accepts some escapes but not the placement/scrollback model, leaving stale pixels.
 pub fn scrollback_inline_overlay_active() -> bool {
-    // Minimal mode forces this off process-wide: it never paints inline images, so media must always use the text affordance
-    if INLINE_OVERLAY_FORCE_OFF.load(Ordering::Relaxed) {
-        return false;
-    }
-    let protocol = detect_graphics_protocol();
-    scrollback_inline_overlay_active_for_brand(protocol, terminal_context().brand)
-}
-
-/// Pure capability helper for scrollback inline-media overlays.
-fn scrollback_inline_overlay_active_for_brand(
-    protocol: GraphicsProtocol,
-    brand: TerminalName,
-) -> bool {
-    matches!(
-        (protocol, brand),
-        (
-            GraphicsProtocol::Kitty,
-            TerminalName::Kitty | TerminalName::Ghostty | TerminalName::WezTerm
-        )
-    )
+    graphics_capabilities().scrollback_inline
 }
 
 /// Returns `None` on Windows because ConPTY strips the Kitty/iTerm2 APC escape sequences before they reach the host terminal.
 ///
-/// Parameterised by `is_windows` so unit tests can exercise both paths on any OS.
+/// Parameterised by `is_windows` so tests can exercise both paths on any OS.
 pub fn protocol_for_brand(brand: TerminalName, is_windows: bool) -> GraphicsProtocol {
     if is_windows {
         return GraphicsProtocol::None;
     }
     match brand {
-        TerminalName::Kitty => GraphicsProtocol::Kitty,
-        TerminalName::Ghostty => GraphicsProtocol::Kitty,
-        TerminalName::WezTerm => GraphicsProtocol::Kitty,
-        TerminalName::WarpTerminal => GraphicsProtocol::Kitty,
-        TerminalName::Rex => GraphicsProtocol::Kitty,
-        // OSC 1337 lacks placement/clear primitives, so scrollback images do not track the grid. Preview opts in separately.
-        TerminalName::Iterm2 => GraphicsProtocol::None,
+        TerminalName::Kitty
+        | TerminalName::Ghostty
+        | TerminalName::WezTerm
+        | TerminalName::WarpTerminal
+        | TerminalName::Rex => GraphicsProtocol::Kitty,
+        TerminalName::Iterm2 => GraphicsProtocol::ITerm2,
         _ => GraphicsProtocol::None,
     }
-}
-
-static PROMPT_PREVIEW_PROTOCOL: OnceLock<GraphicsProtocol> = OnceLock::new();
-
-/// iTerm2 is allowed only here: the box never sits on the bottom row, and closing it repaints every occupied cell so no clear escape is needed.
-pub fn prompt_preview_graphics_protocol() -> GraphicsProtocol {
-    if let Some(overridden) = graphics_protocol_env_override() {
-        return overridden;
-    }
-    let base = detect_graphics_protocol();
-    if base != GraphicsProtocol::None {
-        return base;
-    }
-    *PROMPT_PREVIEW_PROTOCOL.get_or_init(|| {
-        let ctx = terminal_context();
-        if ctx.graphics_protocol_skip_reason().is_some() {
-            return GraphicsProtocol::None;
-        }
-        prompt_preview_protocol_for_brand(
-            ctx.brand,
-            cfg!(target_os = "windows"),
-            ctx.term_features.as_deref(),
-            ctx.is_ssh,
-        )
-    })
-}
-
-/// iTerm2 needs `TERM_FEATURES` `F` or OSC 1337 leaks base64. That var does not cross SSH, so absence there is not a denial.
-pub fn prompt_preview_protocol_for_brand(
-    brand: TerminalName,
-    is_windows: bool,
-    term_features: Option<&str>,
-    is_ssh: bool,
-) -> GraphicsProtocol {
-    if !is_windows && brand == TerminalName::Iterm2 {
-        let display_allowed = match term_features {
-            Some(features) => features.contains('F'),
-            None => is_ssh,
-        };
-        if display_allowed {
-            return GraphicsProtocol::ITerm2;
-        }
-    }
-    protocol_for_brand(brand, is_windows)
 }
 
 // -------------------------------------------------------------------------
@@ -392,7 +433,7 @@ fn convert_via_sips(image_data: &[u8]) -> Option<Vec<u8>> {
 }
 
 pub fn prepare_overlay_image_bytes(image_data: &[u8]) -> Option<Vec<u8>> {
-    match detect_graphics_protocol() {
+    match graphics_capabilities().static_overlay_protocol() {
         GraphicsProtocol::Kitty => prepare_kitty_overlay_image_bytes(image_data),
         GraphicsProtocol::ITerm2 => Some(image_data.to_vec()),
         GraphicsProtocol::None => None,
@@ -554,7 +595,13 @@ pub(super) fn build_overlay_image_escapes_for_protocol(
 /// Kitty: uploads with the given `image_id`.
 /// iTerm2: no-op; the data is sent with each placement instead.
 pub fn transmit_inline_image(image_data: &[u8], image_id: u32) -> Option<String> {
-    match detect_graphics_protocol() {
+    let caps = graphics_capabilities();
+    let protocol = if caps.scrollback_inline {
+        GraphicsProtocol::Kitty
+    } else {
+        caps.static_overlay_protocol()
+    };
+    match protocol {
         GraphicsProtocol::Kitty => {
             let format = kitty_format_from_bytes(image_data)?;
             Some(transmit_kitty_image(image_data, format, image_id))
@@ -578,7 +625,12 @@ pub fn place_inline_image(
     image_id: u32,
     emit_iterm_data: bool,
 ) -> Option<String> {
-    let protocol = detect_graphics_protocol();
+    let caps = graphics_capabilities();
+    let protocol = if caps.scrollback_inline {
+        GraphicsProtocol::Kitty
+    } else {
+        caps.static_overlay_protocol()
+    };
     if protocol == GraphicsProtocol::None {
         return None;
     }
@@ -689,7 +741,3 @@ pub fn fit_image_to_cells(img_w: u32, img_h: u32, max_cols: u16, max_rows: u16) 
         (cols_by_height.min(max_cols).max(1), rows_by_height)
     }
 }
-
-// =========================================================================
-// Tests
-// =========================================================================

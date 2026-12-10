@@ -505,28 +505,4 @@ fn render_and_present(
     let _ = terminal.backend_mut().flush();
 }
 
-#[cfg(feature = "inline-image")]
-pub use super::image_overlay::overlay::PostFlush;
-#[cfg(not(feature = "inline-image"))]
-#[derive(Debug, Default)]
-pub struct PostFlush {
-    bytes: String,
-}
-#[cfg(not(feature = "inline-image"))]
-impl PostFlush {
-    pub fn plain(bytes: String) -> Self {
-        Self { bytes }
-    }
-    pub fn append(&mut self, other: Self) {
-        self.append_plain(other.as_str());
-    }
-    pub fn append_plain(&mut self, bytes: &str) {
-        self.bytes.push_str(bytes);
-    }
-    pub fn as_str(&self) -> &str {
-        &self.bytes
-    }
-    pub fn write_to(self, writer: &mut impl Write) -> std::io::Result<()> {
-        writer.write_all(self.bytes.as_bytes())
-    }
-}
+pub use crate::engine::terminal::overlay::PostFlush;

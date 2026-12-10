@@ -232,6 +232,8 @@ pub struct TuiApp {
     /// Counter for generating unique local bash tool call IDs.
     bash_serial: u64,
     welcome_logo_owner: u64,
+    #[cfg(feature = "inline-image")]
+    scrollback_media: screen::ScrollbackMediaState,
     generation: u64,
 }
 #[derive(Debug, Default)]
@@ -351,9 +353,11 @@ impl TuiApp {
             pending_external_editor: None,
             bash_serial: 0,
             #[cfg(feature = "inline-image")]
-            welcome_logo_owner: crate::engine::render::image_overlay::overlay::next_owner_id(),
+            welcome_logo_owner: crate::engine::terminal::overlay::next_owner_id(),
             #[cfg(not(feature = "inline-image"))]
             welcome_logo_owner: 0,
+            #[cfg(feature = "inline-image")]
+            scrollback_media: screen::ScrollbackMediaState::default(),
             generation: 0,
         };
         app.composer

@@ -400,6 +400,7 @@ impl TuiApp {
             break res;
         };
         self.teardown().await;
+        let graphics_clear = self.clear_graphics_on_exit(term.backend_mut());
         let resume_clear = if self.quit && !self.terminated && result.is_ok() {
             status.clear_resume()
         } else {
@@ -411,7 +412,11 @@ impl TuiApp {
         } else {
             term.clear()
         };
-        result.and(resume_clear).and(clear).and(screen_clear)
+        result
+            .and(graphics_clear)
+            .and(resume_clear)
+            .and(clear)
+            .and(screen_clear)
     }
 
     /// Drive a supplied backend without touching the process terminal. The returned

@@ -5,8 +5,7 @@ use ratatui::layout::Rect;
 
 use super::image::{
     GraphicsProtocol, KITTY_PLACEMENT_ID, build_overlay_image_escapes_for_protocol,
-    clear_kitty_image, detect_graphics_protocol, fit_image_to_cells,
-    prompt_preview_graphics_protocol,
+    clear_kitty_image, fit_image_to_cells, graphics_capabilities,
 };
 
 static NEXT_OWNER_ID: AtomicU64 = AtomicU64::new(1);
@@ -101,6 +100,11 @@ impl PostFlush {
         &self.bytes
     }
 
+    /// True when this post-flush payload owns the static overlay (ID 1) rather than clearing it.
+    pub fn is_static(&self) -> bool {
+        matches!(self.ownership, Some(Ownership::Static(_)))
+    }
+
     pub fn write_to(self, writer: &mut impl Write) -> io::Result<()> {
         writer.write_all(self.bytes.as_bytes())?;
         if let Some(ownership) = self.ownership {
@@ -193,7 +197,7 @@ pub fn static_image(
     owner_id: u64,
 ) -> Option<Escapes> {
     static_image_for_protocol(
-        detect_graphics_protocol(),
+        graphics_capabilities().static_overlay_protocol(),
         image_data,
         cols,
         rows,
@@ -211,7 +215,7 @@ pub fn volatile_image(
     cell_y: u16,
 ) -> Option<Escapes> {
     let bytes = build_overlay_image_escapes_for_protocol(
-        detect_graphics_protocol(),
+        graphics_capabilities().static_overlay_protocol(),
         image_data,
         cols,
         rows,
@@ -249,7 +253,7 @@ pub fn volatile_centered(
 /// Kitty deletes by id; iTerm2 has no delete, but ownership must still reset.
 /// Pixels are known-alive only while repainted every frame, so a later identical placement must re-emit or the keep path leaves a blank box.
 pub fn clear() -> Option<Escapes> {
-    match prompt_preview_graphics_protocol() {
+    match graphics_capabilities().static_overlay_protocol() {
         GraphicsProtocol::Kitty => Some(clear_kitty()),
         GraphicsProtocol::ITerm2 => Some(Escapes {
             bytes: String::new(),

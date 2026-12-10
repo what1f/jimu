@@ -52,6 +52,7 @@ jimu-kit = { path = "crates/jimu-kit", default-features = false }
 jimu-host = { path = "crates/jimu-host" }
 jimu-testkit = { path = "crates/jimu-testkit" }
 jimu-tui = { path = "crates/jimu-tui", default-features = false }
+merrow = { path = "../merrow/crates/merrow" }
 ratatui = { version = "0.29", default-features = false, features = ["crossterm", "unstable-widget-ref", "unstable-backend-writer", "scrolling-regions"] }
 ratatui-core = "0.1"
 crossterm = { version = "0.28", features = ["event-stream", "bracketed-paste"] }

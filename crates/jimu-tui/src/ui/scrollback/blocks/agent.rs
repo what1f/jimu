@@ -138,27 +138,43 @@ impl AgentMessageBlock {
         )
     }
 
-    /// It is deterministic for a given `ctx`, so the two calls produce matching rows and offsets without a shared cache
+    /// It is deterministic for a given `ctx`, so calls produce matching rows and offsets without a shared cache
     /// that could drift. Only callers that have already confirmed there are diagrams and we are not in raw mode should
     /// reach here. The common diagram-free path never pays this build.
     fn rendered_output(
         &self,
         ctx: &BlockContext,
-    ) -> (BlockOutput, Vec<mermaid_content::DiagramAffordance>) {
+    ) -> (
+        BlockOutput,
+        Vec<crate::ui::scrollback::block::AnchoredMedia>,
+        Vec<mermaid_content::DiagramAffordance>,
+    ) {
         let mut out = self.content.output(ctx.width as usize);
         // Diagram pre-wrap ranges in document order
         // The fence count and order are width-invariant, so range index `idx` pairs with the diagram's source (`self.mermaid.source(idx)`)
         let ranges = self.content.mermaid_block_ranges();
+        let with_affordances = self.mermaid_display_mode(&ctx.appearance)
+            == mermaid_content::MermaidDisplay::Affordances;
 
-        match self.mermaid_display_mode(&ctx.appearance) {
-            mermaid_content::MermaidDisplay::SourceOnly => (out, Vec::new()),
-            mermaid_content::MermaidDisplay::Affordances => {
-                let affordances =
-                    mermaid_content::apply_affordance_rows(&mut out, &ranges, |idx| {
-                        self.mermaid.source(idx).unwrap_or_default().to_string()
-                    });
-                (out, affordances)
-            }
+        #[cfg(all(feature = "mermaid", feature = "inline-image"))]
+        if mermaid_content::scrollback_inline_mermaid_active(ctx.appearance.render_mermaid) {
+            let (media, affordances) = mermaid_content::apply_inline_mermaid_diagrams(
+                &mut out,
+                &ranges,
+                ctx.width,
+                with_affordances,
+                |idx| self.mermaid.source(idx).unwrap_or_default().to_string(),
+            );
+            return (out, media, affordances);
+        }
+
+        if with_affordances {
+            let affordances = mermaid_content::apply_affordance_rows(&mut out, &ranges, |idx| {
+                self.mermaid.source(idx).unwrap_or_default().to_string()
+            });
+            (out, Vec::new(), affordances)
+        } else {
+            (out, Vec::new(), Vec::new())
         }
     }
 }
@@ -172,6 +188,19 @@ impl BlockContent for AgentMessageBlock {
         self.rendered_output(ctx).0
     }
 
+    fn inline_media_placements(
+        &self,
+        ctx: &BlockContext,
+    ) -> Vec<crate::ui::scrollback::block::AnchoredMedia> {
+        if ctx.raw
+            || self.mermaid.is_empty()
+            || !mermaid_content::scrollback_inline_mermaid_active(ctx.appearance.render_mermaid)
+        {
+            return Vec::new();
+        }
+        self.rendered_output(ctx).1
+    }
+
     fn diagram_affordances(&self, ctx: &BlockContext) -> Vec<mermaid_content::DiagramAffordance> {
         // Affordance rows exist only under the affordance display with diagrams
         // For every other (much more common) case, return without building output()
@@ -182,7 +211,7 @@ impl BlockContent for AgentMessageBlock {
         {
             return Vec::new();
         }
-        self.rendered_output(ctx).1
+        self.rendered_output(ctx).2
     }
 
     fn estimate_extra_rows(&self, appearance: &AppearanceConfig) -> u16 {

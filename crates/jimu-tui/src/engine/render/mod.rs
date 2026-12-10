@@ -8,11 +8,6 @@ pub mod highlight;
 pub mod image_overlay;
 pub mod line_utils;
 pub mod link_opener;
-#[cfg(any(
-    feature = "mermaid",
-    all(feature = "inline-image", target_os = "macos")
-))]
-pub(crate) mod media_directory;
 pub mod osc8;
 pub mod renderable;
 pub mod safe_buf;

@@ -16,8 +16,7 @@ use ratatui::style::{Color, Style};
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, BorderType, Borders, Paragraph, Widget, Wrap};
 
-pub mod image;
-pub mod overlay;
+pub use crate::engine::terminal::{image, overlay};
 use content::{
     build_meta_line, format_bytes, format_mime, paint_path_line, truncate_path_for_overlay,
 };
@@ -97,7 +96,7 @@ pub fn render_image_overlay(
     }
 
     let theme = crate::engine::theme::Theme::current();
-    let protocol = terminal_image::prompt_preview_graphics_protocol();
+    let protocol = terminal_image::graphics_capabilities().static_overlay_protocol();
     let plan = plan_image_preview(image, protocol);
     let min_height = if plan.show_pixels {
         MIN_PIXEL_BOX_HEIGHT

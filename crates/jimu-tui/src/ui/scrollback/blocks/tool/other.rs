@@ -424,6 +424,8 @@ impl BlockContent for OtherToolCallBlock {
                 height: h,
                 is_video: false,
                 alt_text: img.alt_text.clone(),
+                inline_png: None,
+                cache_key: None,
             });
         }
         if let Some(vid) = self.video_refs.first() {
@@ -433,6 +435,8 @@ impl BlockContent for OtherToolCallBlock {
                 height: 720,
                 is_video: true,
                 alt_text: vid.alt_text.clone(),
+                inline_png: None,
+                cache_key: None,
             });
         }
         None

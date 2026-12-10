@@ -23,7 +23,7 @@ pub(super) mod syntax {
     #[cfg(feature = "syntax")]
     pub type Highlighter = Option<crate::engine::render::syntax::OwnedHighlighter>;
     #[cfg(not(feature = "syntax"))]
-    pub type Highlighter = ();
+    pub struct Highlighter;
 
     pub fn by_path(path: &Path) -> Highlighter {
         #[cfg(feature = "syntax")]
@@ -33,6 +33,7 @@ pub(super) mod syntax {
         #[cfg(not(feature = "syntax"))]
         {
             let _ = path;
+            Highlighter
         }
     }
     pub fn by_token(token: &str) -> Highlighter {
@@ -43,6 +44,7 @@ pub(super) mod syntax {
         #[cfg(not(feature = "syntax"))]
         {
             let _ = token;
+            Highlighter
         }
     }
     pub fn paint(text: &str, highlighter: &mut Highlighter, fallback: Style) -> Vec<Span<'static>> {

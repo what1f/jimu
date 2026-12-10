@@ -682,9 +682,12 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
                 let screen_y = viewport.y + (visible_start - viewport_start) as u16;
 
                 if visible_h >= 1 {
-                    // Tool media exposes its second output line as the click-to-copy filepath and reserves a button row
+                    let has_file = !placement.info.path.as_os_str().is_empty();
+                    // Tool media exposes its second output line as the click-to-copy filepath and reserves a button row.
+                    // In-memory Mermaid PNGs carry no filepath line and use diagram affordances instead.
                     let filepath_virtual_y = content_y_start + 1;
-                    let filepath_screen_rect = if filepath_virtual_y >= viewport_start
+                    let filepath_screen_rect = if has_file
+                        && filepath_virtual_y >= viewport_start
                         && filepath_virtual_y < viewport_bottom
                     {
                         Some(ratatui::layout::Rect {
@@ -709,7 +712,7 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
                         top_crop_rows: top_crop,
                         filepath_screen_rect,
                         open_button_screen_rect: None,
-                        has_button_row: true,
+                        has_button_row: has_file,
                     });
                 }
             }
@@ -788,6 +791,8 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
                         height: 0,
                         is_video,
                         alt_text: String::new(),
+                        inline_png: None,
+                        cache_key: None,
                     },
                     screen_rect: ratatui::layout::Rect {
                         x: entry_content_area.x,

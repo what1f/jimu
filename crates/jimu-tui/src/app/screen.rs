@@ -75,6 +75,227 @@ struct Drawing {
     links: Vec<LinkSpan>,
 }
 
+/// Manages Kitty graphics placements for visible scrollback inline media (`frame.inline_media`),
+/// keeping image IDs scoped above `KITTY_PLACEMENT_ID` (`>= 100`) and clearing cleanly on scroll,
+/// modal/dropdown open, prompt preview ownership, resize, or exit.
+#[cfg(feature = "inline-image")]
+pub(super) struct ScrollbackMediaState {
+    next_id: u32,
+    active: Vec<ActiveScrollbackPlacement>,
+    file_png_cache: std::collections::HashMap<std::path::PathBuf, Option<Arc<[u8]>>>,
+    file_cache_order: std::collections::VecDeque<std::path::PathBuf>,
+}
+
+#[cfg(feature = "inline-image")]
+const SCROLLBACK_KITTY_ID_BASE: u32 = 100;
+#[cfg(feature = "inline-image")]
+const MAX_CACHED_FILE_PNGS: usize = 32;
+
+#[cfg(feature = "inline-image")]
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+enum ScrollbackMediaKey {
+    Memory(u64),
+    File(std::path::PathBuf),
+}
+
+#[cfg(feature = "inline-image")]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ActiveScrollbackPlacement {
+    key: ScrollbackMediaKey,
+    occurrence: usize,
+    image_id: u32,
+    screen_rect: Rect,
+    full_rows: u16,
+    top_crop_rows: u16,
+    img_w: u32,
+    img_h: u32,
+}
+
+#[cfg(feature = "inline-image")]
+impl Default for ScrollbackMediaState {
+    fn default() -> Self {
+        Self {
+            next_id: SCROLLBACK_KITTY_ID_BASE,
+            active: Vec::new(),
+            file_png_cache: std::collections::HashMap::new(),
+            file_cache_order: std::collections::VecDeque::new(),
+        }
+    }
+}
+
+#[cfg(feature = "inline-image")]
+impl ScrollbackMediaState {
+    fn alloc_id(&mut self) -> u32 {
+        let id = self.next_id;
+        self.next_id = if id == u32::MAX {
+            SCROLLBACK_KITTY_ID_BASE
+        } else {
+            id + 1
+        };
+        id
+    }
+
+    fn resolve_png_bytes(
+        &mut self,
+        info: &crate::ui::scrollback::media::InlineMediaInfo,
+    ) -> Option<Arc<[u8]>> {
+        if let Some(bytes) = &info.inline_png {
+            return Some(Arc::clone(bytes));
+        }
+        if info.path.as_os_str().is_empty() {
+            return None;
+        }
+        if let Some(cached) = self.file_png_cache.get(&info.path) {
+            return cached.clone();
+        }
+        let prepared = std::fs::read(&info.path)
+            .ok()
+            .and_then(|raw| crate::engine::terminal::image::prepare_kitty_overlay_image_bytes(&raw))
+            .map(Arc::<[u8]>::from);
+        if !self.file_png_cache.contains_key(&info.path) {
+            while self.file_cache_order.len() >= MAX_CACHED_FILE_PNGS {
+                if let Some(evicted) = self.file_cache_order.pop_front() {
+                    self.file_png_cache.remove(&evicted);
+                }
+            }
+            self.file_cache_order.push_back(info.path.clone());
+        }
+        self.file_png_cache
+            .insert(info.path.clone(), prepared.clone());
+        prepared
+    }
+
+    pub(super) fn reconcile(
+        &mut self,
+        placements: &[crate::ui::scrollback::render::InlineMediaPlacement],
+    ) -> Option<String> {
+        use crate::engine::terminal::image::{
+            KittyImageFormat, clear_kitty_image, place_inline_image, transmit_kitty_image,
+        };
+
+        let mut seen_counts: std::collections::HashMap<ScrollbackMediaKey, usize> =
+            std::collections::HashMap::new();
+        let mut desired: Vec<(
+            ScrollbackMediaKey,
+            usize,
+            &crate::ui::scrollback::render::InlineMediaPlacement,
+        )> = Vec::new();
+        for p in placements {
+            if p.full_rows == 0
+                || p.screen_rect.width < 4
+                || p.screen_rect.height == 0
+                || p.info.is_video
+                || p.info.width == 0
+                || p.info.height == 0
+            {
+                continue;
+            }
+            let key = if let Some(cache_id) = p.info.cache_key {
+                ScrollbackMediaKey::Memory(cache_id)
+            } else if !p.info.path.as_os_str().is_empty() {
+                ScrollbackMediaKey::File(p.info.path.clone())
+            } else {
+                continue;
+            };
+            let occ = {
+                let entry = seen_counts.entry(key.clone()).or_insert(0);
+                let cur = *entry;
+                *entry += 1;
+                cur
+            };
+            desired.push((key, occ, p));
+        }
+
+        let prev = std::mem::take(&mut self.active);
+        let mut kept: Vec<ActiveScrollbackPlacement> = Vec::with_capacity(desired.len());
+        let mut to_clear: Vec<u32> = Vec::new();
+
+        for old in prev {
+            let still_exact = desired.iter().any(|(key, occ, p)| {
+                *key == old.key
+                    && *occ == old.occurrence
+                    && p.screen_rect == old.screen_rect
+                    && p.full_rows == old.full_rows
+                    && p.top_crop_rows == old.top_crop_rows
+                    && p.info.width == old.img_w
+                    && p.info.height == old.img_h
+            });
+            if still_exact {
+                kept.push(old);
+            } else {
+                to_clear.push(old.image_id);
+            }
+        }
+
+        let mut esc = String::new();
+        for id in to_clear {
+            esc.push_str(&clear_kitty_image(id));
+        }
+
+        let mut painted_any = false;
+        let mut paint_buf = String::new();
+        for (key, occ, p) in desired {
+            if kept
+                .iter()
+                .any(|existing| existing.key == key && existing.occurrence == occ)
+            {
+                continue;
+            }
+            let Some(png) = self.resolve_png_bytes(&p.info) else {
+                continue;
+            };
+            let image_id = self.alloc_id();
+            let Some(place_esc) = place_inline_image(
+                &png,
+                p.info.width,
+                p.info.height,
+                p.screen_rect,
+                p.full_rows,
+                p.top_crop_rows,
+                image_id,
+                false,
+            ) else {
+                continue;
+            };
+            paint_buf.push_str(&transmit_kitty_image(&png, KittyImageFormat::Png, image_id));
+            paint_buf.push_str(&place_esc);
+            painted_any = true;
+            kept.push(ActiveScrollbackPlacement {
+                key,
+                occurrence: occ,
+                image_id,
+                screen_rect: p.screen_rect,
+                full_rows: p.full_rows,
+                top_crop_rows: p.top_crop_rows,
+                img_w: p.info.width,
+                img_h: p.info.height,
+            });
+        }
+
+        if painted_any {
+            esc.push_str("\x1b7");
+            esc.push_str(&paint_buf);
+            esc.push_str("\x1b8");
+        }
+
+        self.active = kept;
+        (!esc.is_empty()).then_some(esc)
+    }
+
+    pub(super) fn clear_all(&mut self) -> Option<String> {
+        if self.active.is_empty() {
+            return None;
+        }
+        let mut esc = String::new();
+        for old in self.active.drain(..) {
+            esc.push_str(&crate::engine::terminal::image::clear_kitty_image(
+                old.image_id,
+            ));
+        }
+        Some(esc)
+    }
+}
+
 impl TuiApp {
     pub(super) fn welcome_actions(&self) -> Vec<(&'static str, &'static str, &'static str)> {
         let caps = self.harness.capabilities();
@@ -579,11 +800,36 @@ impl TuiApp {
             drawing.post_flush = None;
         }
         #[cfg(feature = "inline-image")]
-        if drawing.post_flush.is_none()
-            && crate::engine::render::image_overlay::overlay::has_committed_owner()
         {
-            drawing.post_flush =
-                crate::engine::render::image_overlay::overlay::clear().map(Into::into);
+            let static_overlay_active = drawing
+                .post_flush
+                .as_ref()
+                .is_some_and(PromptPostFlush::is_static);
+            if !static_overlay_active && crate::engine::terminal::overlay::has_committed_owner() {
+                drawing.post_flush = crate::engine::terminal::overlay::clear().map(Into::into);
+            }
+            let allow_scrollback = crate::engine::terminal::image::graphics_capabilities()
+                .scrollback_inline
+                && self.mode == ScreenMode::Fullscreen
+                && !on_welcome
+                && self.modals.is_empty()
+                && self.hits.dropdown.is_none()
+                && !static_overlay_active;
+            let placements = if allow_scrollback {
+                self.hits
+                    .transcript
+                    .as_deref()
+                    .map(|frame| frame.output.inline_media.as_slice())
+                    .unwrap_or(&[])
+            } else {
+                &[]
+            };
+            if let Some(scrollback_esc) = self.scrollback_media.reconcile(placements) {
+                match &mut drawing.post_flush {
+                    Some(existing) => existing.append_plain(&scrollback_esc),
+                    None => drawing.post_flush = Some(PromptPostFlush::plain(scrollback_esc)),
+                }
+            }
         }
         if let Some((text, _)) = &self.toast {
             paint_welcome_toast(
@@ -594,6 +840,24 @@ impl TuiApp {
             );
         }
         drawing
+    }
+
+    pub(super) fn clear_graphics_on_exit(&mut self, writer: &mut impl Write) -> io::Result<()> {
+        #[cfg(feature = "inline-image")]
+        {
+            if let Some(esc) = self.scrollback_media.clear_all() {
+                writer.write_all(esc.as_bytes())?;
+            }
+            if crate::engine::terminal::overlay::has_committed_owner()
+                && let Some(clear) = crate::engine::terminal::overlay::clear()
+            {
+                let post: PromptPostFlush = clear.into();
+                post.write_to(writer)?;
+            }
+        }
+        #[cfg(not(feature = "inline-image"))]
+        let _ = writer;
+        Ok(())
     }
 
     fn prompt_style(&self, area: Rect) -> PromptStyle {
@@ -853,10 +1117,14 @@ impl Screen {
             if full {
                 let area = Rect::new(0, 0, size.width, size.height);
                 if switched || term.viewport_area() != area {
+                    app.clear_graphics_on_exit(term.backend_mut())?;
                     term.set_viewport(Viewport::Fixed(area))?;
                     term.clear()?;
                 }
             } else {
+                if switched {
+                    app.clear_graphics_on_exit(term.backend_mut())?;
+                }
                 let mut area = self.main_area;
                 area.width = size.width;
                 area.height = area.height.clamp(1, size.height);

@@ -31,7 +31,6 @@ pub enum MermaidError {
 }
 
 /// Caps [`render_checked`] applies before the engine runs, so untrusted source can't trivially exhaust memory via an oversized payload.
-/// A synchronous render cannot time itself out, so the pager enforces the wall-clock budget out of process via [`super::run_with_timeout`].
 /// Output area and height are capped by the rendering engine using [`super::MAX_OUTPUT_MEGAPIXELS`] and [`RenderParams::max_height_px`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct RenderLimits {

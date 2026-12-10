@@ -55,7 +55,8 @@ impl PastedImage {
         Some(PromptImagePreviewPreparation {
             preview: self.preview.clone(),
             source: self.encoded_bytes.as_ref()?.clone(),
-            protocol: crate::engine::terminal::image::prompt_preview_graphics_protocol(),
+            protocol: crate::engine::terminal::image::graphics_capabilities()
+                .static_overlay_protocol(),
             dimensions: self.dimensions,
         })
     }

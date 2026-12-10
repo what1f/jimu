@@ -392,3 +392,217 @@ pub(crate) fn apply_affordance_rows(
     }
     affordances
 }
+
+/// Whether scrollback Mermaid diagrams should render inline PNGs via `merrow`.
+pub(crate) fn scrollback_inline_mermaid_active(setting: RenderMermaid) -> bool {
+    cfg!(all(feature = "mermaid", feature = "inline-image"))
+        && setting != RenderMermaid::Off
+        && crate::ui::scrollback::media::scrollback_inline_overlay_active()
+}
+
+#[cfg(all(feature = "mermaid", feature = "inline-image"))]
+mod inline_png {
+    use std::collections::{HashMap, VecDeque};
+    use std::ops::Range;
+    use std::path::PathBuf;
+    use std::sync::{Arc, Mutex, OnceLock};
+
+    use ratatui::text::Line;
+
+    use super::{DiagramAffordance, continuation_row, hash_source, theme_is_dark, width_bucket};
+    use crate::engine::mermaid::{MermaidTheme, MerrowEngine};
+    use crate::engine::theme::Theme;
+    use crate::ui::scrollback::block::AnchoredMedia;
+    use crate::ui::scrollback::media::InlineMediaInfo;
+    use crate::ui::scrollback::types::{BlockLine, BlockOutput, prewrap_index_per_row};
+
+    const MAX_CACHED_DIAGRAMS: usize = 64;
+
+    #[derive(Debug, Clone, PartialEq, Eq, Hash)]
+    struct InlineMermaidKey {
+        source_hash: [u8; 32],
+        is_dark: bool,
+        width_bucket: u16,
+    }
+
+    #[derive(Debug, Clone)]
+    struct CachedMermaidPng {
+        png: Arc<[u8]>,
+        width_px: u32,
+        height_px: u32,
+        cache_id: u64,
+    }
+
+    #[derive(Default)]
+    struct InlineMermaidCache {
+        entries: HashMap<InlineMermaidKey, Option<CachedMermaidPng>>,
+        order: VecDeque<InlineMermaidKey>,
+    }
+
+    impl InlineMermaidCache {
+        fn get(&self, key: &InlineMermaidKey) -> Option<Option<CachedMermaidPng>> {
+            self.entries.get(key).cloned()
+        }
+
+        fn insert(&mut self, key: InlineMermaidKey, value: Option<CachedMermaidPng>) {
+            if !self.entries.contains_key(&key) {
+                while self.order.len() >= MAX_CACHED_DIAGRAMS {
+                    if let Some(evicted) = self.order.pop_front() {
+                        self.entries.remove(&evicted);
+                    }
+                }
+                self.order.push_back(key.clone());
+            }
+            self.entries.insert(key, value);
+        }
+    }
+
+    fn cache() -> &'static Mutex<InlineMermaidCache> {
+        static CACHE: OnceLock<Mutex<InlineMermaidCache>> = OnceLock::new();
+        CACHE.get_or_init(|| Mutex::new(InlineMermaidCache::default()))
+    }
+
+    fn derive_cache_id(key: &InlineMermaidKey) -> u64 {
+        let base = u64::from_le_bytes([
+            key.source_hash[0],
+            key.source_hash[1],
+            key.source_hash[2],
+            key.source_hash[3],
+            key.source_hash[4],
+            key.source_hash[5],
+            key.source_hash[6],
+            key.source_hash[7],
+        ]);
+        let mix = (u64::from(key.width_bucket) << 1) | u64::from(key.is_dark);
+        base ^ mix.wrapping_mul(0x9E37_79B9_7F4A_7C15)
+    }
+
+    fn render_cached_png(source: &str, content_width: u16) -> Option<CachedMermaidPng> {
+        let is_dark = theme_is_dark(Theme::current_kind());
+        let bucket = width_bucket(content_width);
+        let key = InlineMermaidKey {
+            source_hash: hash_source(source),
+            is_dark,
+            width_bucket: bucket,
+        };
+        if let Ok(guard) = cache().lock()
+            && let Some(hit) = guard.get(&key)
+        {
+            return hit;
+        }
+        let mermaid_theme = if is_dark {
+            MermaidTheme::Dark
+        } else {
+            MermaidTheme::Light
+        };
+        let target_cols = content_width.saturating_sub(2).max(16);
+        let rendered = MerrowEngine::new()
+            .render_for_columns(source, mermaid_theme, target_cols, None)
+            .ok()
+            .map(|diagram| CachedMermaidPng {
+                png: Arc::from(diagram.png),
+                width_px: diagram.width_px,
+                height_px: diagram.height_px,
+                cache_id: derive_cache_id(&key),
+            });
+        if let Ok(mut guard) = cache().lock() {
+            guard.insert(key, rendered.clone());
+        }
+        rendered
+    }
+
+    fn mermaid_inline_rows(width_px: u32, height_px: u32, content_width: u16) -> u16 {
+        let max_cols = content_width.max(4);
+        let max_rows = (content_width / 2).clamp(6, 24);
+        let (_cols, rows) = crate::engine::terminal::image::fit_image_to_cells(
+            width_px, height_px, max_cols, max_rows,
+        );
+        rows.max(1)
+    }
+
+    /// Replace Mermaid Unicode-art ranges with blank image placeholder rows when `merrow` PNG
+    /// rendering succeeds (cached by content hash + theme + width bucket), falling back seamlessly
+    /// to the existing Unicode text art on failure. Also inserts affordance rows when requested.
+    pub(crate) fn apply_inline_mermaid_diagrams(
+        output: &mut BlockOutput,
+        prewrap_ranges: &[Range<usize>],
+        content_width: u16,
+        with_affordances: bool,
+        mut source_for: impl FnMut(usize) -> String,
+    ) -> (Vec<AnchoredMedia>, Vec<DiagramAffordance>) {
+        let prewrap = prewrap_index_per_row(&output.lines);
+        let mut spans: Vec<(usize, Range<usize>, usize, usize)> = Vec::new();
+        for (idx, range) in prewrap_ranges.iter().enumerate() {
+            if range.is_empty() {
+                continue;
+            }
+            let Some(start_row) = prewrap.iter().position(|&p| p >= range.start) else {
+                continue;
+            };
+            let Some(end_rel) = prewrap[start_row..].iter().rposition(|&p| p < range.end) else {
+                continue;
+            };
+            let end_row = start_row + end_rel + 1;
+            spans.push((idx, range.clone(), start_row, end_row));
+        }
+
+        let mut media = Vec::new();
+        let mut affordances = Vec::new();
+        let mut delta: isize = 0;
+
+        for (idx, prewrap_range, orig_start, orig_end) in spans {
+            let source = source_for(idx);
+            let adj_start = (orig_start as isize + delta) as usize;
+            let adj_end = (orig_end as isize + delta) as usize;
+
+            let after_end = if let Some(cached) = render_cached_png(&source, content_width) {
+                let rows = mermaid_inline_rows(cached.width_px, cached.height_px, content_width);
+                let old_prewrap_count = prewrap_range.end - prewrap_range.start;
+                let logical_rows = usize::from(rows).min(old_prewrap_count);
+                let mut replacement = Vec::with_capacity(usize::from(rows));
+                for i in 0..usize::from(rows) {
+                    if i < logical_rows {
+                        replacement.push(BlockLine::separator(Line::from(String::new())));
+                    } else {
+                        replacement.push(continuation_row(Line::from(String::new())));
+                    }
+                }
+                output.lines.splice(adj_start..adj_end, replacement);
+                media.push(AnchoredMedia {
+                    info: InlineMediaInfo {
+                        path: PathBuf::new(),
+                        width: cached.width_px,
+                        height: cached.height_px,
+                        is_video: false,
+                        alt_text: "mermaid".to_string(),
+                        inline_png: Some(cached.png),
+                        cache_key: Some(cached.cache_id),
+                    },
+                    row_offset: adj_start as u16,
+                    rows,
+                });
+                let new_len = usize::from(rows);
+                delta += new_len as isize - (orig_end - orig_start) as isize;
+                adj_start + new_len
+            } else {
+                adj_end
+            };
+
+            if with_affordances {
+                output
+                    .lines
+                    .insert(after_end, continuation_row(Line::from(String::new())));
+                affordances.push(DiagramAffordance {
+                    row_offset: after_end as u16,
+                    source,
+                });
+                delta += 1;
+            }
+        }
+
+        (media, affordances)
+    }
+}
+
+#[cfg(all(feature = "mermaid", feature = "inline-image"))]
+pub(crate) use inline_png::apply_inline_mermaid_diagrams;

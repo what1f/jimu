@@ -2773,7 +2773,7 @@ fn rex_and_unknown_terminal_capabilities_e2e() {
     #[cfg(feature = "inline-image")]
     assert_eq!(
         jimu_tui::engine::render::image_overlay::image::protocol_for_brand(
-            jimu_tui::engine::input::terminal::TerminalName::Rex,
+            TerminalName::Rex,
             false
         ),
         jimu_tui::engine::render::image_overlay::image::GraphicsProtocol::Kitty
@@ -4243,4 +4243,282 @@ fn byte_parser_handles_double_esc_mouse_utf8_x10_kitty_and_bracketed_paste() {
             KeyModifiers::ALT
         ))))
     );
+}
+
+#[test]
+fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
+    use jimu_tui::engine::terminal::{
+        TerminalName,
+        image::{
+            GraphicsCapabilities, GraphicsProtocol, graphics_capabilities_for, protocol_for_brand,
+        },
+    };
+
+    let _terminal = UI_TEST
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    // 1. Unified GraphicsCapabilities is the single source of truth for protocol, static overlays, and scrollback inline media.
+    assert_eq!(
+        protocol_for_brand(TerminalName::Iterm2, false),
+        GraphicsProtocol::ITerm2
+    );
+    // iTerm2 honestly reports ITerm2; static_overlay requires TERM_FEATURES `F` or SSH, scrollback_inline stays false.
+    assert_eq!(
+        graphics_capabilities_for(
+            None,
+            TerminalName::Iterm2,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false
+        ),
+        GraphicsCapabilities {
+            protocol: GraphicsProtocol::ITerm2,
+            static_overlay: false,
+            scrollback_inline: false,
+        }
+    );
+    assert_eq!(
+        graphics_capabilities_for(
+            None,
+            TerminalName::Iterm2,
+            false,
+            false,
+            Some("T3F"),
+            false,
+            false,
+            false,
+        ),
+        GraphicsCapabilities {
+            protocol: GraphicsProtocol::ITerm2,
+            static_overlay: true,
+            scrollback_inline: false,
+        }
+    );
+    assert_eq!(
+        graphics_capabilities_for(
+            None,
+            TerminalName::Iterm2,
+            false,
+            false,
+            None,
+            true,
+            false,
+            false
+        ),
+        GraphicsCapabilities {
+            protocol: GraphicsProtocol::ITerm2,
+            static_overlay: true,
+            scrollback_inline: false,
+        }
+    );
+    // Warp supports static overlays but not scrollback inline placement.
+    assert_eq!(
+        graphics_capabilities_for(
+            None,
+            TerminalName::WarpTerminal,
+            false,
+            false,
+            None,
+            false,
+            false,
+            false,
+        ),
+        GraphicsCapabilities {
+            protocol: GraphicsProtocol::Kitty,
+            static_overlay: true,
+            scrollback_inline: false,
+        }
+    );
+    // Kitty / Ghostty / WezTerm / Rex / probed-Kitty enable scrollback_inline unless forced off or skipped.
+    for brand in [
+        TerminalName::Kitty,
+        TerminalName::Ghostty,
+        TerminalName::WezTerm,
+        TerminalName::Rex,
+    ] {
+        assert_eq!(
+            graphics_capabilities_for(None, brand, false, false, None, false, false, false),
+            GraphicsCapabilities {
+                protocol: GraphicsProtocol::Kitty,
+                static_overlay: true,
+                scrollback_inline: true,
+            }
+        );
+        assert!(
+            !graphics_capabilities_for(None, brand, false, false, None, false, false, true)
+                .scrollback_inline
+        );
+        assert_eq!(
+            graphics_capabilities_for(None, brand, false, true, None, false, false, false),
+            GraphicsCapabilities::default()
+        );
+    }
+    assert_eq!(
+        graphics_capabilities_for(
+            None,
+            TerminalName::Unknown,
+            false,
+            false,
+            None,
+            false,
+            true,
+            false
+        ),
+        GraphicsCapabilities {
+            protocol: GraphicsProtocol::Kitty,
+            static_overlay: true,
+            scrollback_inline: true,
+        }
+    );
+    assert_eq!(
+        graphics_capabilities_for(
+            Some(GraphicsProtocol::Kitty),
+            TerminalName::AppleTerminal,
+            false,
+            true,
+            None,
+            false,
+            false,
+            false,
+        ),
+        GraphicsCapabilities {
+            protocol: GraphicsProtocol::Kitty,
+            static_overlay: true,
+            scrollback_inline: true,
+        }
+    );
+
+    // 2. Pure-Rust MerrowEngine renders valid PNG bytes and Markdown renders merrow Unicode art + clean fallback.
+    #[cfg(feature = "mermaid")]
+    {
+        use jimu_tui::engine::markdown::{MarkdownStyle, StreamingMarkdownRenderer};
+        use jimu_tui::engine::mermaid::{
+            MermaidTheme, MerrowEngine, RenderLimits, RenderParams, render_checked,
+        };
+
+        let src = "graph LR\n  A[Client] --> B[Server]\n";
+        let engine = MerrowEngine::new();
+        let rendered = render_checked(
+            &engine,
+            src,
+            &RenderParams {
+                theme: MermaidTheme::Dark,
+                ..RenderParams::default()
+            },
+            &RenderLimits::default(),
+        )
+        .expect("MerrowEngine should render flowchart PNG");
+        assert!(rendered.png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert!(rendered.width_px > 0 && rendered.height_px > 0);
+
+        let mut md = StreamingMarkdownRenderer::new(MarkdownStyle::default(), true);
+        md.push_and_render(
+            "```mermaid\ngraph LR\n  A[Client] --> B[Server]\n```\n",
+            None,
+        );
+        let view = md.view();
+        let plain: String = view
+            .lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(plain.contains("Client") && plain.contains("Server"));
+        assert!(
+            plain.contains('┌') || plain.contains('╭') || plain.contains('─'),
+            "expected merrow Unicode box drawing, got:\n{plain}"
+        );
+
+        let mut fallback_md = StreamingMarkdownRenderer::new(MarkdownStyle::default(), true);
+        fallback_md.push_and_render("```mermaid\nunknownDiagramType\n  foo -> bar\n```\n", None);
+        let fallback_view = fallback_md.view();
+        let fallback_plain: String = fallback_view
+            .lines
+            .iter()
+            .map(|l| {
+                l.spans
+                    .iter()
+                    .map(|s| s.content.as_ref())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(
+            fallback_plain.contains("mermaid: unknownDiagramType"),
+            "unsupported diagrams must fall back to framed source box, got:\n{fallback_plain}"
+        );
+    }
+
+    // 3. ScrollbackPane emits inline_media PNG placement for Mermaid when scrollback_inline is active,
+    //    and falls back to Unicode art when inline overlay is forced off.
+    #[cfg(all(feature = "mermaid", feature = "inline-image"))]
+    {
+        use jimu_tui::engine::terminal::image::{
+            set_inline_overlay_force_off, set_probed_kitty_graphics,
+        };
+        use jimu_tui::ui::scrollback::{
+            AgentMessageBlock, RenderBlock, ScratchBuffer, ScrollbackEntry, ScrollbackPane,
+            ScrollbackState,
+        };
+        use ratatui::buffer::Buffer;
+        use ratatui::layout::Rect;
+
+        set_probed_kitty_graphics(true);
+        set_inline_overlay_force_off(false);
+
+        let area = Rect::new(0, 0, 80, 30);
+        let mut buf = Buffer::empty(area);
+        let mut scratch = ScratchBuffer::default();
+        let mut state = ScrollbackState::new();
+        state.push(ScrollbackEntry::new(RenderBlock::AgentMessage(
+            AgentMessageBlock::new("```mermaid\ngraph LR\n  A[Alpha] --> B[Beta]\n```\n"),
+        )));
+
+        let frame = ScrollbackPane::new().render(area, &mut buf, &mut state, &mut scratch);
+        if jimu_tui::engine::terminal::image::graphics_capabilities().scrollback_inline {
+            let png_placement = frame
+                .output
+                .inline_media
+                .iter()
+                .find(|p| p.info.inline_png.is_some())
+                .expect("scrollback Mermaid block should emit an inline PNG placement");
+            assert!(
+                png_placement
+                    .info
+                    .inline_png
+                    .as_deref()
+                    .is_some_and(|b| b.starts_with(b"\x89PNG\r\n\x1a\n"))
+            );
+            assert!(png_placement.full_rows > 0 && png_placement.screen_rect.height > 0);
+        }
+
+        // Forcing scrollback inline overlay off must suppress inline PNG placements cleanly.
+        set_inline_overlay_force_off(true);
+        let mut fallback_state = ScrollbackState::new();
+        fallback_state.push(ScrollbackEntry::new(RenderBlock::AgentMessage(
+            AgentMessageBlock::new("```mermaid\ngraph LR\n  A[Alpha] --> B[Beta]\n```\n"),
+        )));
+        let fallback_frame =
+            ScrollbackPane::new().render(area, &mut buf, &mut fallback_state, &mut scratch);
+        assert!(
+            fallback_frame
+                .output
+                .inline_media
+                .iter()
+                .all(|p| p.info.inline_png.is_none()),
+            "inline PNG placements must be suppressed when inline overlay is forced off"
+        );
+
+        set_inline_overlay_force_off(false);
+        set_probed_kitty_graphics(false);
+    }
 }

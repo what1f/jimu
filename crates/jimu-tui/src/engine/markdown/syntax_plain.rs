@@ -64,11 +64,13 @@ impl OpenCodeHighlighter {
         _fence_info: &str,
         _start_in_tail: usize,
         _text: &str,
-    ) -> Option<(
-        usize,
-        HighlightedLines,
-        Option<Arc<[(SyntectStyle, String)]>>,
-    )> {
+    ) -> Option<OpenHighlightDelta> {
         None
     }
 }
+
+pub(crate) type OpenHighlightDelta = (
+    usize,
+    HighlightedLines,
+    Option<Arc<[(SyntectStyle, String)]>>,
+);

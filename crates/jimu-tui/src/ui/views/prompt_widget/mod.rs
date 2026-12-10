@@ -3314,11 +3314,6 @@ impl Default for ImagePreviewLabels {
     }
 }
 
-#[cfg(feature = "inline-image")]
-pub use crate::engine::render::image_overlay::overlay::{
-    Escapes as PromptOverlayEscapes, PostFlush as PromptPostFlush,
-};
-#[cfg(not(feature = "inline-image"))]
 pub use crate::engine::terminal::overlay::{
     Escapes as PromptOverlayEscapes, PostFlush as PromptPostFlush,
 };
@@ -3410,7 +3405,7 @@ impl PromptWidget {
             }
         }
         self.overlay_image = None;
-        image_overlay::overlay::clear()
+        crate::engine::terminal::overlay::clear()
     }
 }
 

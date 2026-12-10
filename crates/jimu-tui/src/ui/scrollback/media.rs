@@ -6,7 +6,7 @@ use std::path::PathBuf;
 /// Returned by blocks that want to display media inline.
 #[derive(Debug, Clone)]
 pub struct InlineMediaInfo {
-    /// Path to the media file.
+    /// Path to the media file (empty for in-memory rendered diagrams).
     pub path: PathBuf,
     /// Pixel dimensions of the media.
     pub width: u32,
@@ -15,6 +15,10 @@ pub struct InlineMediaInfo {
     pub is_video: bool,
     /// Alt text / description from the markdown `![alt](path)` syntax.
     pub alt_text: String,
+    /// Optional pre-rendered PNG bytes (used by inline Mermaid diagrams).
+    pub inline_png: Option<std::sync::Arc<[u8]>>,
+    /// Optional stable cache identity (e.g. content+theme+width hash for in-memory PNGs).
+    pub cache_key: Option<u64>,
 }
 
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "tif"];
@@ -265,7 +269,7 @@ pub fn extract_video_refs(text: &str) -> Vec<ScrollbackVideoRef> {
 
 pub(crate) fn scrollback_inline_overlay_active() -> bool {
     cfg!(feature = "inline-image")
-        && crate::engine::terminal::image::scrollback_inline_overlay_active()
+        && crate::engine::terminal::image::graphics_capabilities().scrollback_inline
 }
 
 pub fn ffmpeg_available() -> bool {
