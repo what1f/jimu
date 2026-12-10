@@ -1767,3 +1767,183 @@ async fn acp_pre_tool_use_permission_override_and_unified_tool_classification() 
         reqs[3]
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn acp_full_reload_and_background_wakeup_e2e() {
+    let home = tempfile::tempdir().unwrap();
+    let workspace = tempfile::tempdir().unwrap();
+    let cwd = workspace.path().to_path_buf();
+    let fifo_path = cwd.join("bg_trigger.fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    // Start with empty settings; `/reload` will later hot-load a command_tool, hook, and skill.
+    std::fs::write(home.path().join("settings.json"), "{}").unwrap();
+
+    let model = ModelFixture::start(vec![
+        // Turn 1 (after /reload): invoke newly reloaded command_tool `greet_tool` via `call_tool`.
+        tool(
+            "ct-1",
+            "call_tool",
+            json!({ "name": "greet_tool", "arguments": { "who": "acp" } }),
+        ),
+        text("Reload verified."),
+        // Turn 2: launch a background monitor blocked on our FIFO until the session is idle.
+        tool(
+            "mon-1",
+            "monitor",
+            json!({
+                "action": "start",
+                "name": "bg_ping",
+                "command": format!("cat '{}'", fifo_path.display())
+            }),
+        ),
+        text("Monitor started."),
+        // Turn 3 (automatic background wakeup when idle): acknowledge the monitor event.
+        text("ACP_BG_WAKEUP_ACKNOWLEDGED"),
+    ])
+    .await;
+
+    let (updates_tx, mut updates_rx) = tokio::sync::mpsc::unbounded_channel::<SessionUpdate>();
+    Client
+        .v1()
+        .on_receive_request(
+            async move |_req: RequestPermissionRequest, reply, _| reply.respond(approved()),
+            agent_client_protocol::on_receive_request!(),
+        )
+        .on_receive_notification(
+            {
+                let updates_tx = updates_tx.clone();
+                async move |note: SessionNotification, _| {
+                    let _ = updates_tx.send(note.update);
+                    Ok(())
+                }
+            },
+            agent_client_protocol::on_receive_notification!(),
+        )
+        .connect_with(
+            model.agent(home.path(), true),
+            async |cx: ConnectionTo<Agent>| {
+                let _ = cx
+                    .send_request(InitializeRequest::new(ProtocolVersion::V1))
+                    .block_task()
+                    .await?;
+                let created = cx
+                    .send_request(NewSessionRequest::new(cwd.clone()))
+                    .block_task()
+                    .await?;
+
+                // Hot-add a command_tool, a UserPromptSubmit hook, and a skill after session open.
+                let skill_dir = cwd.join(".agents/skills/reloaded-skill");
+                std::fs::create_dir_all(&skill_dir).unwrap();
+                std::fs::write(
+                    skill_dir.join("SKILL.md"),
+                    "---\nname: reloaded-skill\ndescription: Hot reloaded skill\n---\nBody\n",
+                )
+                .unwrap();
+                std::fs::write(
+                    home.path().join("settings.json"),
+                    json!({
+                        "command_tools": {
+                            "greet_tool": {
+                                "description": "Greet a target",
+                                "command": "printf 'HELLO_FROM_RELOADED_TOOL'",
+                                "parameters": { "type": "object", "properties": { "who": { "type": "string" } } }
+                            }
+                        },
+                        "hooks": {
+                            "UserPromptSubmit": [{
+                                "hooks": [{
+                                    "type": "command",
+                                    "command": "printf 'RELOADED_HOOK_CONTEXT'"
+                                }]
+                            }]
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap();
+
+                let reload_reply = ask(&cx, &created.session_id, "/reload").await?;
+                assert_eq!(reload_reply.stop_reason, StopReason::EndTurn);
+
+                // Verify AvailableCommandsUpdate announced both `reload` and `reloaded-skill`.
+                let mut saw_reload_cmd = false;
+                let mut saw_skill_cmd = false;
+                while let Ok(update) = updates_rx.try_recv() {
+                    if let SessionUpdate::AvailableCommandsUpdate(cmds) = update {
+                        for c in cmds.available_commands {
+                            if c.name == "reload" {
+                                saw_reload_cmd = true;
+                            }
+                            if c.name == "reloaded-skill" {
+                                saw_skill_cmd = true;
+                            }
+                        }
+                    }
+                }
+                assert!(saw_reload_cmd, "expected `/reload` in available commands");
+                assert!(saw_skill_cmd, "expected `reloaded-skill` after `/reload`");
+
+                // Turn 1: verify reloaded hook + reloaded command_tool execute.
+                let t1 = ask(&cx, &created.session_id, "use reloaded tool").await?;
+                assert_eq!(t1.stop_reason, StopReason::EndTurn);
+
+                // Turn 2: spawn background monitor; once settled (idle), push an event into the FIFO.
+                let t2 = ask(&cx, &created.session_id, "start background monitor").await?;
+                assert_eq!(t2.stop_reason, StopReason::EndTurn);
+
+                let fifo_writer = fifo_path.clone();
+                tokio::task::spawn_blocking(move || {
+                    std::fs::write(&fifo_writer, "ACP_BG_EVENT_OK\n").unwrap();
+                })
+                .await
+                .unwrap();
+
+                let saw_wakeup = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                    let mut text_buf = String::new();
+                    while let Some(update) = updates_rx.recv().await {
+                        if let SessionUpdate::AgentMessageChunk(chunk) = update
+                            && let ContentBlock::Text(t) = chunk.content
+                        {
+                            text_buf.push_str(&t.text);
+                            if text_buf.contains("ACP_BG_WAKEUP_ACKNOWLEDGED") {
+                                return true;
+                            }
+                        }
+                    }
+                    false
+                })
+                .await
+                .expect("timed out waiting for ACP background wakeup turn");
+                assert!(saw_wakeup);
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+
+    let reqs = model.finish().await;
+    assert_eq!(reqs.len(), 5);
+    assert!(
+        reqs[0].to_string().contains("RELOADED_HOOK_CONTEXT"),
+        "expected reloaded UserPromptSubmit hook context in req 0: {}",
+        reqs[0]
+    );
+    assert!(
+        reqs[1].to_string().contains("HELLO_FROM_RELOADED_TOOL"),
+        "expected reloaded command_tool output in req 1: {}",
+        reqs[1]
+    );
+    assert!(
+        reqs[4].to_string().contains("ACP_BG_EVENT_OK"),
+        "expected monitor event payload in background wakeup turn req 4: {}",
+        reqs[4]
+    );
+}

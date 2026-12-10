@@ -5,25 +5,25 @@ use super::protocol::{
 };
 use crate::args::{CliArgs, CliMode};
 use futures_util::StreamExt;
-use jimu::hooks::{HookPermissionOverride, HookRuntime, PermissionRequestDecision};
+use jimu::approval::{
+    ApprovalBroker, ApprovalDecision, ToolApprovalRequest, UnifiedApprovalMiddleware,
+};
+use jimu::hooks::HookRuntime;
 use jimu::mcp::{McpHub, McpServerEntry, has_cwd_dependent_stdio};
 use jimu::providers::{CatalogRefresh, ProviderStore, clamp_thinking_level_for_model};
 use jimu::session::{
     BuiltWorkspaceTools, HostConfig, SessionOpenOverrides, apply_model_endpoint_overrides,
     apply_session_model_on_open, build_auth_provider, build_http_transport, canonical_jsonl_path,
-    has_existing_session_content, paths_same_dir, reload_session_extensions,
+    has_existing_session_content, paths_same_dir, reload_session_extensions, rename_session,
     resolve_existing_session_cwd, resolve_model_metadata, set_model_atomic, validate_base_url,
 };
-use jimu::tools::{PermissionMode, tool_requires_approval};
-use jimu_agent::{
-    AgentEvent, AgentMessage, AgentMiddleware, BeforeToolCallCtx, BeforeToolCallResult, QueueMode,
-    QueuedInputKind,
-};
+use jimu::tools::PermissionMode;
+use jimu_agent::{AgentEvent, AgentMessage, QueueMode, QueuedInputKind};
 use jimu_ai::{
     ApiKind, AssistantMessageEvent, BoxFuture, CancelToken, ContentPart, HttpTransport,
-    ImageContent, Message, Model, StopReason, StreamProvider, TextContent,
+    ImageContent, Message, Model, ServerToolApproval, StopReason, StreamProvider, TextContent,
 };
-use jimu_kit::{KitError, KitEvent, KitSession};
+use jimu_kit::{KitError, KitEvent, KitEventStream, KitSession};
 use jimu_session::{
     CompactionConfig, JsonlSessionStore, MemorySessionStore, SessionEvent, SessionStore,
 };
@@ -32,7 +32,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
-use tokio::sync::{Mutex as AsyncMutex, oneshot};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
@@ -82,7 +82,7 @@ struct PendingApprovalResolution {
 
 struct RpcApprovalController {
     enabled: AtomicBool,
-    permission_mode: Mutex<PermissionMode>,
+    permission_mode: Arc<Mutex<PermissionMode>>,
     pending: Mutex<HashMap<String, oneshot::Sender<PendingApprovalResolution>>>,
     writer: JsonlWriter,
 }
@@ -92,7 +92,7 @@ impl RpcApprovalController {
         let mode = PermissionMode::parse(initial_mode).unwrap_or(PermissionMode::Default);
         Self {
             enabled: AtomicBool::new(false),
-            permission_mode: Mutex::new(mode),
+            permission_mode: Arc::new(Mutex::new(mode)),
             pending: Mutex::new(HashMap::new()),
             writer,
         }
@@ -106,6 +106,10 @@ impl RpcApprovalController {
         self.enabled.store(enabled, Ordering::Release);
     }
 
+    fn shared_permission_mode(&self) -> Arc<Mutex<PermissionMode>> {
+        Arc::clone(&self.permission_mode)
+    }
+
     fn permission_mode_enum(&self) -> PermissionMode {
         *self
             .permission_mode
@@ -117,13 +121,13 @@ impl RpcApprovalController {
         self.permission_mode_enum().as_str().to_owned()
     }
 
-    fn set_permission_mode(&self, mode: &str) -> Result<(), String> {
+    fn set_permission_mode(&self, mode: &str) -> Result<PermissionMode, String> {
         let parsed = PermissionMode::parse(mode)?;
         *self
             .permission_mode
             .lock()
             .unwrap_or_else(|e| e.into_inner()) = parsed;
-        Ok(())
+        Ok(parsed)
     }
 
     fn resolve(
@@ -178,153 +182,72 @@ impl RpcApprovalController {
     }
 }
 
-struct RpcApprovalMiddleware {
+/// Thin RPC [`ApprovalBroker`] forwarding interactive approval requests over JSONL stdout/stdin.
+struct RpcApprovalBroker {
     controller: Arc<RpcApprovalController>,
-    hook_runtime: Arc<HookRuntime>,
 }
 
-impl AgentMiddleware for RpcApprovalMiddleware {
+impl ApprovalBroker for RpcApprovalBroker {
+    fn is_enabled(&self) -> bool {
+        self.controller.is_enabled()
+    }
+
+    fn server_tool_fallback(&self) -> Option<bool> {
+        Some(false)
+    }
+
+    fn approve_tool<'a>(
+        &'a self,
+        req: ToolApprovalRequest<'a>,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, ApprovalDecision> {
+        Box::pin(async move {
+            let request_id = format!("apr_{}", Uuid::now_v7());
+            let event = ApprovalRequestEvent::tool(
+                request_id,
+                req.tool_name.to_owned(),
+                req.tool_call_id.to_owned(),
+                req.args.clone(),
+            );
+            match self.controller.request(event, cancel).await {
+                Ok(res) => match res.decision {
+                    ApprovalDecisionKind::Allow => match res.updated_input {
+                        Some(args) => ApprovalDecision::AllowWithUpdatedInput(args),
+                        None => ApprovalDecision::Allow,
+                    },
+                    ApprovalDecisionKind::Deny => ApprovalDecision::Deny {
+                        reason: Some(
+                            res.reason
+                                .unwrap_or_else(|| "Denied by RPC host approval".to_owned()),
+                        ),
+                        interrupt: false,
+                    },
+                },
+                Err(reason) => ApprovalDecision::Deny {
+                    reason: Some(reason),
+                    interrupt: false,
+                },
+            }
+        })
+    }
+
     fn approve_server_tool<'a>(
         &'a self,
-        request: &'a jimu_ai::ServerToolApproval,
+        request: &'a ServerToolApproval,
+        parsed_args: &'a Value,
         cancel: CancelToken,
-    ) -> BoxFuture<'a, Option<bool>> {
+    ) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            if !self.controller.is_enabled() {
-                return Some(false);
-            }
-            let input = serde_json::from_str::<Value>(&request.arguments)
-                .unwrap_or_else(|_| Value::String(request.arguments.clone()));
-            match self
-                .hook_runtime
-                .run_permission_request(&request.name, &request.id, &input, cancel.clone())
-                .await
-            {
-                PermissionRequestDecision::Allow { .. } => return Some(true),
-                PermissionRequestDecision::Deny { .. } => return Some(false),
-                PermissionRequestDecision::Ask => {}
-            }
-            self.hook_runtime
-                .run_notification(
-                    "permission_prompt",
-                    &format!(
-                        "Approval required for remote tool `{} / {}`",
-                        request.server_label, request.name
-                    ),
-                    Some("Permission Required"),
-                    cancel.clone(),
-                )
-                .await;
             let request_id = format!("apr_{}", Uuid::now_v7());
             let event = ApprovalRequestEvent::server_tool(
                 request_id,
                 request.name.clone(),
                 request.server_label.clone(),
-                input,
+                parsed_args.clone(),
             );
             match self.controller.request(event, cancel).await {
-                Ok(res) => Some(res.decision == ApprovalDecisionKind::Allow),
-                Err(_) => Some(false),
-            }
-        })
-    }
-
-    fn before_tool_call<'a>(
-        &'a self,
-        ctx: BeforeToolCallCtx<'a>,
-        cancel: CancelToken,
-    ) -> BoxFuture<'a, Option<BeforeToolCallResult>> {
-        Box::pin(async move {
-            let hook_override = self
-                .hook_runtime
-                .permission_overrides()
-                .take(&ctx.tool_call.id);
-            if !self.controller.is_enabled() {
-                return None;
-            }
-            let needs_approval = match hook_override {
-                Some(HookPermissionOverride::Allow) => false,
-                Some(HookPermissionOverride::Ask) => true,
-                None => tool_requires_approval(
-                    &ctx.tool_call.name,
-                    self.controller.permission_mode_enum(),
-                ),
-            };
-            if !needs_approval {
-                return None;
-            }
-
-            match self
-                .hook_runtime
-                .run_permission_request(
-                    &ctx.tool_call.name,
-                    &ctx.tool_call.id,
-                    ctx.args,
-                    cancel.clone(),
-                )
-                .await
-            {
-                PermissionRequestDecision::Allow { updated_input } => {
-                    return updated_input.map(|args| BeforeToolCallResult {
-                        block: false,
-                        reason: None,
-                        terminate: false,
-                        args_override: Some(args),
-                    });
-                }
-                PermissionRequestDecision::Deny { message, interrupt } => {
-                    return Some(BeforeToolCallResult {
-                        block: true,
-                        reason: Some(message),
-                        terminate: interrupt,
-                        args_override: None,
-                    });
-                }
-                PermissionRequestDecision::Ask => {}
-            }
-
-            self.hook_runtime
-                .run_notification(
-                    "permission_prompt",
-                    &format!("Approval required for tool `{}`", ctx.tool_call.name),
-                    Some("Permission Required"),
-                    cancel.clone(),
-                )
-                .await;
-
-            let request_id = format!("apr_{}", Uuid::now_v7());
-            let event = ApprovalRequestEvent::tool(
-                request_id,
-                ctx.tool_call.name.clone(),
-                ctx.tool_call.id.clone(),
-                ctx.args.clone(),
-            );
-            match self.controller.request(event, cancel).await {
-                Ok(res) => match res.decision {
-                    ApprovalDecisionKind::Allow => {
-                        res.updated_input.map(|args| BeforeToolCallResult {
-                            block: false,
-                            reason: None,
-                            terminate: false,
-                            args_override: Some(args),
-                        })
-                    }
-                    ApprovalDecisionKind::Deny => Some(BeforeToolCallResult {
-                        block: true,
-                        reason: Some(
-                            res.reason
-                                .unwrap_or_else(|| "Denied by RPC host approval".to_owned()),
-                        ),
-                        terminate: false,
-                        args_override: None,
-                    }),
-                },
-                Err(reason) => Some(BeforeToolCallResult {
-                    block: true,
-                    reason: Some(reason),
-                    terminate: false,
-                    args_override: None,
-                }),
+                Ok(res) => res.decision == ApprovalDecisionKind::Allow,
+                Err(_) => false,
             }
         })
     }
@@ -435,6 +358,8 @@ pub struct RpcRuntime {
     no_session: bool,
     compaction_config: Mutex<CompactionConfig>,
     state: Mutex<SessionRuntimeState>,
+    wake_rx: futures_channel::mpsc::UnboundedReceiver<()>,
+    turn_done: Arc<Notify>,
     active_run: AsyncMutex<Option<ActiveRunTask>>,
     active_compaction: AsyncMutex<Option<ActiveCompactionTask>>,
     writer: JsonlWriter,
@@ -565,6 +490,7 @@ impl RpcRuntime {
             flush_hook_errors(&workspace.hook_runtime, &writer);
         }
 
+        let wake_rx = session.subscribe_background_wakeups();
         Ok(Self {
             command_tool_names: Mutex::new(command_tool_names),
             approval,
@@ -579,6 +505,8 @@ impl RpcRuntime {
                 session_file,
                 cwd: session_cwd,
             }),
+            wake_rx,
+            turn_done: Arc::new(Notify::new()),
             active_run: AsyncMutex::new(None),
             active_compaction: AsyncMutex::new(None),
             writer,
@@ -775,15 +703,8 @@ impl RpcRuntime {
                     let guard = self.state.lock().unwrap_or_else(|e| e.into_inner());
                     (Arc::clone(&guard.session), guard.session_file.clone())
                 };
-                match session.set_session_name(&name) {
+                match rename_session(&session, session_file.as_deref(), &name) {
                     Ok(normalized) => {
-                        if let Some(path) = session_file {
-                            let _ = jimu::session::update_session_title(
-                                &path,
-                                &session.session_id(),
-                                &normalized,
-                            );
-                        }
                         self.writer.send_json(&RpcResponse::ok(
                             id,
                             command_name,
@@ -791,11 +712,8 @@ impl RpcRuntime {
                         ));
                     }
                     Err(err) => {
-                        self.writer.send_json(&RpcResponse::error(
-                            id,
-                            command_name,
-                            err.to_string(),
-                        ));
+                        self.writer
+                            .send_json(&RpcResponse::error(id, command_name, err));
                     }
                 }
             }
@@ -942,9 +860,11 @@ impl RpcRuntime {
                 ));
             }
             RpcCommand::SetPermissionMode { mode } => {
-                let res = self.approval.set_permission_mode(&mode).map(|()| {
-                    self.workspace.hook_runtime.set_permission_mode(&mode);
-                    json!({ "permission_mode": mode })
+                let res = self.approval.set_permission_mode(&mode).map(|parsed| {
+                    self.workspace
+                        .hook_runtime
+                        .set_permission_mode(parsed.as_str());
+                    json!({ "permission_mode": parsed.as_str() })
                 });
                 self.send_result(id, command_name, res);
             }
@@ -1072,7 +992,7 @@ impl RpcRuntime {
         }
 
         let content = build_content_parts(message, images);
-        let mut stream = match session.prompt_parts_stream_owned(content, is_meta) {
+        let stream = match session.prompt_parts_stream_owned(content, is_meta) {
             Ok(stream) => stream,
             Err(err) => {
                 self.writer
@@ -1088,12 +1008,21 @@ impl RpcRuntime {
             Some(json!({ "disposition": "started" })),
         ));
 
+        self.spawn_stream_task(stream, &mut active_guard);
+    }
+
+    fn spawn_stream_task(
+        &self,
+        mut stream: KitEventStream<'static>,
+        active_guard: &mut Option<ActiveRunTask>,
+    ) {
         let running = Arc::new(AtomicBool::new(true));
         let aborted = Arc::new(AtomicBool::new(false));
         let task_hooks = Arc::clone(&self.workspace.hook_runtime);
         let task_running = Arc::clone(&running);
         let task_aborted = Arc::clone(&aborted);
         let task_writer = self.writer.clone();
+        let task_turn_done = Arc::clone(&self.turn_done);
 
         let handle = tokio::spawn(async move {
             let mut saw_abort = false;
@@ -1145,6 +1074,7 @@ impl RpcRuntime {
             flush_hook_errors(&task_hooks, &task_writer);
             task_running.store(false, Ordering::Release);
             task_writer.send_json(&AgentSettledEvent::with_error(final_aborted, stream_error));
+            task_turn_done.notify_waiters();
         });
 
         *active_guard = Some(ActiveRunTask {
@@ -1152,6 +1082,49 @@ impl RpcRuntime {
             aborted,
             handle,
         });
+    }
+
+    /// Wait until the session is idle and the background wakeup inbox signals ready work.
+    /// Cancel-safe so foreground stdin commands always take priority in `tokio::select!`.
+    pub async fn next_background_wakeup(&mut self) -> Option<()> {
+        loop {
+            let notified = self.turn_done.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            if !self.is_busy().await {
+                return self.wake_rx.next().await;
+            }
+            notified.await;
+        }
+    }
+
+    /// Start a background turn on the current session when idle and background notifications exist.
+    pub async fn handle_background_wakeup(&mut self) {
+        let mut active_guard = self.active_run.lock().await;
+        self.reap_finished_run_locked(&mut active_guard).await;
+        if active_guard.is_some() {
+            return;
+        }
+        {
+            let mut comp_guard = self.active_compaction.lock().await;
+            self.reap_finished_compaction_locked(&mut comp_guard).await;
+            if comp_guard.is_some() || self.current_session().is_compacting() {
+                return;
+            }
+        }
+
+        let session = self.current_session();
+        if self
+            .workspace
+            .resolve_missing_model(&session, CancelToken::new())
+            .await
+            .is_err()
+        {
+            return;
+        }
+        if let Ok(Some(stream)) = session.run_background_turn_owned() {
+            self.spawn_stream_task(stream, &mut active_guard);
+        }
     }
 
     pub async fn shutdown_tools(&self) {
@@ -1424,6 +1397,7 @@ impl RpcRuntime {
         let running = Arc::new(AtomicBool::new(true));
         let task_writer = self.writer.clone();
         let task_running = Arc::clone(&running);
+        let task_turn_done = Arc::clone(&self.turn_done);
 
         let handle = tokio::spawn(async move {
             let outcome = match compact_fut.await {
@@ -1436,6 +1410,7 @@ impl RpcRuntime {
             };
 
             task_running.store(false, Ordering::Release);
+            task_turn_done.notify_waiters();
 
             match outcome {
                 Ok(data) => task_writer.send_json(&RpcResponse::ok(id, "compact", Some(data))),
@@ -1628,6 +1603,7 @@ impl RpcRuntime {
             let prev_tools = std::mem::replace(&mut guard.built_tools, Arc::new(next_tools));
             (prev_tools, prev_hub)
         };
+        self.wake_rx = next_session.subscribe_background_wakeups();
         prev_tools.shutdown().await;
         if let Some(prev_hub) = prev_hub {
             prev_hub.shutdown().await;
@@ -1886,10 +1862,16 @@ async fn build_kit_session(
     cfg.compaction = compaction;
     cfg.steering_mode = steering_mode;
     cfg.follow_up_mode = follow_up_mode;
-    cfg.middlewares.push(Arc::new(RpcApprovalMiddleware {
-        controller: Arc::clone(approval),
-        hook_runtime: Arc::clone(hook_runtime),
-    }));
+    cfg.middlewares.push(Arc::new(
+        UnifiedApprovalMiddleware::new(
+            approval.shared_permission_mode(),
+            Arc::new(RpcApprovalBroker {
+                controller: Arc::clone(approval),
+            }),
+            Some(Arc::clone(hook_runtime)),
+        )
+        .with_builtin_names(Arc::new(host.tools.enabled_names())),
+    ));
     let opened = host.open_session(
         provider,
         cfg,

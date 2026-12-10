@@ -1,0 +1,41 @@
+[package]
+name = "jimu-host"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+rust-version.workspace = true
+description = "Optional brand-neutral standard host layer for Jimu (unified approval + hooks, providers, MCP hub, command tools, session helpers)."
+
+[lib]
+test = false
+
+[features]
+default = ["stdio"]
+stdio = ["jimu-kit/stdio"]
+watch = ["jimu-kit/watch"]
+
+[dependencies]
+jimu-schema.workspace = true
+jimu-ai.workspace = true
+jimu-agent.workspace = true
+jimu-session.workspace = true
+jimu-tools.workspace = true
+jimu-kit = { workspace = true, default-features = false }
+base64.workspace = true
+bytes.workspace = true
+futures-util.workspace = true
+regex.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+jimu-testkit.workspace = true

@@ -1137,3 +1137,200 @@ async fn stop_failure_hook_e2e() {
         "Stop hook must not fire on API error"
     );
 }
+
+#[cfg(unix)]
+#[tokio::test]
+async fn rpc_plan_mode_and_background_wakeup_e2e() {
+    let tmp = tempfile::tempdir().unwrap();
+    let home = tmp.path().join("home");
+    let ws = tmp.path().join("ws");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("info.txt"), "RPC_PLAN_READ_OK").unwrap();
+    let fifo_path = ws.join("rpc_bg.fifo");
+    assert!(
+        std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .unwrap()
+            .success()
+    );
+
+    let captured_bodies = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    {
+        let captured = std::sync::Arc::clone(&captured_bodies);
+        let mon_args = json!({
+            "action": "start",
+            "name": "rpc_bg_mon",
+            "command": format!("cat '{}'", fifo_path.display())
+        })
+        .to_string();
+        tokio::spawn(async move {
+            let mut req_idx = 0usize;
+            while let Ok((mut sock, _)) = listener.accept().await {
+                let body = read_http_body(&mut sock).await;
+                captured.lock().unwrap().push(body);
+                req_idx += 1;
+                match req_idx {
+                    1 => {
+                        let c1 = sse_chunk(
+                            json!({
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "tc_read",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "read",
+                                        "arguments": r#"{"path":"info.txt"}"#
+                                    }
+                                }]
+                            }),
+                            None,
+                        );
+                        let c2 = sse_chunk(
+                            json!({
+                                "tool_calls": [{
+                                    "index": 1,
+                                    "id": "tc_write",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "write",
+                                        "arguments": r#"{"path":"forbidden.txt","content":"nope"}"#
+                                    }
+                                }]
+                            }),
+                            Some("tool_calls"),
+                        );
+                        send_sse(&mut sock, &[c1, c2]).await;
+                    }
+                    2 => {
+                        let c = sse_chunk(json!({"content": "plan-turn-complete"}), Some("stop"));
+                        send_sse(&mut sock, &[c]).await;
+                    }
+                    3 => {
+                        let c = sse_chunk(
+                            json!({
+                                "tool_calls": [{
+                                    "index": 0,
+                                    "id": "tc_mon",
+                                    "type": "function",
+                                    "function": {
+                                        "name": "monitor",
+                                        "arguments": mon_args
+                                    }
+                                }]
+                            }),
+                            Some("tool_calls"),
+                        );
+                        send_sse(&mut sock, &[c]).await;
+                    }
+                    4 => {
+                        let c = sse_chunk(json!({"content": "monitor-started"}), Some("stop"));
+                        send_sse(&mut sock, &[c]).await;
+                    }
+                    _ => {
+                        let c = sse_chunk(json!({"content": "RPC_BG_WAKEUP_DONE"}), Some("stop"));
+                        send_sse(&mut sock, &[c]).await;
+                    }
+                }
+            }
+        });
+    }
+
+    let base_url = format!("http://{addr}/v1");
+    let mut proc = RpcProc::spawn(
+        &[
+            "rpc",
+            "--cwd",
+            ws.to_str().unwrap(),
+            "--jimu-home",
+            home.to_str().unwrap(),
+            "--provider",
+            "openai",
+            "--model",
+            "mock-1",
+            "--api",
+            "openai-completions",
+            "--base-url",
+            &base_url,
+            "--no-session",
+        ],
+        &home,
+    );
+
+    // 1. Switch to `plan` mode (verifying alias `read_only` normalizes to `plan`).
+    proc.send(&json!({ "id": "m1", "type": "set_permission_mode", "mode": "read_only" }))
+        .await;
+    let (resp, _) = proc.read_response("m1").await;
+    assert_eq!(resp["success"], true);
+    assert_eq!(resp["data"]["permission_mode"], "plan");
+
+    proc.send(&json!({ "id": "p1", "type": "prompt", "message": "read and try write" }))
+        .await;
+    assert_eq!(proc.read_response("p1").await.0["success"], true);
+
+    let mut saw_plan_denial = false;
+    loop {
+        let ev = proc.next_event().await;
+        if ev["type"] == "tool_execution_end"
+            && ev["tool_call_id"] == "tc_write"
+            && ev["is_error"] == true
+            && ev["result"]
+                .to_string()
+                .contains("Plan mode allows inspection only")
+        {
+            saw_plan_denial = true;
+        } else if ev["type"] == "agent_settled" {
+            break;
+        }
+    }
+    assert!(saw_plan_denial, "expected Plan mode to deny write in RPC");
+    assert!(!ws.join("forbidden.txt").exists());
+
+    // 2. Switch to bypassPermissions and trigger background monitor wakeup while idle via FIFO.
+    proc.send(&json!({ "id": "m2", "type": "set_permission_mode", "mode": "bypassPermissions" }))
+        .await;
+    assert_eq!(proc.read_response("m2").await.0["success"], true);
+
+    proc.send(&json!({ "id": "p2", "type": "prompt", "message": "start monitor" }))
+        .await;
+    assert_eq!(proc.read_response("p2").await.0["success"], true);
+    let _ = proc.wait_settled().await;
+
+    let fifo_writer = fifo_path.clone();
+    tokio::task::spawn_blocking(move || {
+        std::fs::write(&fifo_writer, "RPC_BG_EVENT_OK\n").unwrap();
+    })
+    .await
+    .unwrap();
+
+    // Wait directly on stdout event stream for the automatic background wakeup turn (no sleep).
+    let mut saw_bg_reply = false;
+    loop {
+        let ev = proc.next_event().await;
+        if ev["type"] == "message_end" && ev.to_string().contains("RPC_BG_WAKEUP_DONE") {
+            saw_bg_reply = true;
+        } else if ev["type"] == "agent_settled" {
+            break;
+        }
+    }
+    assert!(
+        saw_bg_reply,
+        "expected automatic RPC background wakeup turn"
+    );
+
+    proc.close_and_wait().await;
+    let requests = captured_bodies.lock().unwrap().clone();
+    assert!(
+        requests.len() >= 5,
+        "expected at least 5 model requests (got {})",
+        requests.len()
+    );
+    assert!(
+        requests[4].contains("RPC_BG_EVENT_OK"),
+        "expected monitor event payload in background wakeup request: {}",
+        requests[4]
+    );
+}

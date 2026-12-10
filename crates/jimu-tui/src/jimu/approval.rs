@@ -127,6 +127,37 @@ impl JimuApprovalMiddleware {
         self.denied_reason = reason.into();
         self
     }
+
+    /// Prompt the TUI directly for a local/external tool call (respecting session grants).
+    pub async fn ask_tool(
+        &self,
+        name: &str,
+        args: &serde_json::Value,
+        cancel: CancelToken,
+    ) -> bool {
+        self.ask(format!("local:{name}"), name.to_owned(), args, cancel)
+            .await
+    }
+
+    /// Prompt the TUI directly for a remote server tool call (respecting session grants).
+    pub async fn ask_server_tool(
+        &self,
+        request: &jimu_ai::ServerToolApproval,
+        parsed_args: &serde_json::Value,
+        cancel: CancelToken,
+    ) -> bool {
+        let key = format!(
+            "remote:{}",
+            serde_json::json!([request.endpoint, request.server_label, request.name])
+        );
+        self.ask(
+            key,
+            format!("{} / {}", request.server_label, request.name),
+            parsed_args,
+            cancel,
+        )
+        .await
+    }
 }
 
 impl AgentMiddleware for JimuApprovalMiddleware {

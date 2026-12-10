@@ -30,6 +30,7 @@ jimu-session.workspace = true
 jimu-codemode.workspace = true
 jimu-tools.workspace = true
 jimu-kit = { workspace = true, features = ["stdio", "watch"] }
+jimu-host = { workspace = true, features = ["stdio", "watch"] }
 jimu-tui = { workspace = true, features = [
     "jimu",
     "syntax",
@@ -46,6 +47,7 @@ vte = { workspace = true, optional = true }
 base64.workspace = true
 bytes.workspace = true
 chrono.workspace = true
+futures-channel.workspace = true
 futures-util.workspace = true
 regex.workspace = true
 serde.workspace = true

@@ -35,7 +35,7 @@ pub struct CatalogRefresh {
 }
 
 impl CatalogRefresh {
-    pub(crate) fn is_finished(&self) -> bool {
+    pub fn is_finished(&self) -> bool {
         self.task.is_finished()
     }
 }
@@ -89,7 +89,7 @@ impl ProviderStore {
         let Some(sub) = self.subscription(routes) else {
             return;
         };
-        let Ok(Some(cache)) = read_optional::<Snapshot>(&sub.cache_path(&self.config.jimu_home))
+        let Ok(Some(cache)) = read_optional::<Snapshot>(&sub.cache_path(&self.config.store_dir))
         else {
             return;
         };
@@ -159,7 +159,7 @@ impl ProviderStore {
             .and_then(|route| route.model_cache_ttl_secs)
             .unwrap_or(DEFAULT_CACHE_TTL_SECS)
             .saturating_mul(1000);
-        let path = sub.cache_path(&self.config.jimu_home);
+        let path = sub.cache_path(&self.config.store_dir);
         if read_optional::<Snapshot>(&path)
             .ok()
             .flatten()
@@ -197,7 +197,7 @@ impl ProviderStore {
             return;
         };
         models.sort_by_key(|model| model.priority.unwrap_or(i64::MAX));
-        let home = self.config.jimu_home.clone();
+        let home = self.config.store_dir.clone();
         let Ok(Ok(_lock)) = tokio::task::spawn_blocking(move || lock_credentials(&home)).await
         else {
             return;

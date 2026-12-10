@@ -8,16 +8,19 @@ use crate::{
         tools_bridge::Bridge,
         turn::{Compaction, ModelStream, TurnSlot},
     },
+    approval::UnifiedApprovalMiddleware,
     hooks::HookRuntime,
     mcp::{McpConnectError, McpHub, McpServerConfig, sanitize_mcp_prefix},
     providers::clamp_thinking_level_for_model,
     session::{
-        BuiltWorkspaceTools, SessionOpenOverrides, active_branch_from_entries,
-        apply_model_endpoint_overrides, apply_session_model_on_open, restore_record_preferences,
-        scan_session_records, set_model_atomic,
+        BuiltWorkspaceTools, ReloadExtensionsResult, SessionOpenOverrides,
+        active_branch_from_entries, apply_model_endpoint_overrides, apply_session_model_on_open,
+        reload_session_extensions, restore_record_preferences, scan_session_records,
+        set_model_atomic,
     },
+    tools::PermissionMode,
 };
-use jimu_agent::AgentMiddleware;
+use futures_util::StreamExt;
 use jimu_ai::{ApiKind, CancelToken, Model, ThinkingLevel};
 #[cfg(not(target_os = "ios"))]
 use jimu_kit::SkillWatcher;
@@ -37,55 +40,14 @@ use std::{
 };
 use uuid::Uuid;
 
-#[derive(Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub(crate) enum Mode {
-    Default,
-    AcceptEdits,
-    Plan,
-    #[serde(rename = "bypassPermissions")]
-    Bypass,
-}
-impl Mode {
-    const ALL: [Self; 4] = [Self::Default, Self::AcceptEdits, Self::Plan, Self::Bypass];
-
-    pub(crate) fn parse(value: &str) -> Option<Self> {
-        match value {
-            "default" | "ask" => Some(Self::Default),
-            "acceptEdits" | "auto_edit" => Some(Self::AcceptEdits),
-            "plan" | "read_only" => Some(Self::Plan),
-            "bypassPermissions" | "yolo" => Some(Self::Bypass),
-            _ => None,
-        }
-    }
-
-    pub(crate) fn id(self) -> &'static str {
-        match self {
-            Self::Default => "default",
-            Self::AcceptEdits => "acceptEdits",
-            Self::Plan => "plan",
-            Self::Bypass => "bypassPermissions",
-        }
-    }
-
-    fn name(self) -> &'static str {
-        match self {
-            Self::Default => "Ask before changes",
-            Self::AcceptEdits => "Accept workspace edits",
-            Self::Plan => "Plan",
-            Self::Bypass => "Allow all tools",
-        }
-    }
-
-    pub(crate) fn state(self) -> acp::SessionModeState {
-        acp::SessionModeState::new(
-            self.id(),
-            Self::ALL
-                .into_iter()
-                .map(|mode| acp::SessionMode::new(mode.id(), mode.name()))
-                .collect(),
-        )
-    }
+pub(crate) fn mode_state(mode: PermissionMode) -> acp::SessionModeState {
+    acp::SessionModeState::new(
+        mode.as_str(),
+        PermissionMode::ALL
+            .into_iter()
+            .map(|entry| acp::SessionMode::new(entry.as_str(), entry.display_name()))
+            .collect(),
+    )
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -97,7 +59,7 @@ pub(crate) struct Metadata {
     pub(crate) created_at: u64,
     pub(crate) updated_at: u64,
     pub(crate) archived: bool,
-    pub(crate) mode: Mode,
+    pub(crate) mode: PermissionMode,
     pub(crate) provider: String,
     pub(crate) model_id: String,
     pub(crate) api: ApiKind,
@@ -171,9 +133,9 @@ impl Metadata {
         {
             models.push(Item::new(model_id.clone(), self.model_id.clone()));
         }
-        let modes = Mode::ALL
+        let modes = PermissionMode::ALL
             .into_iter()
-            .map(|mode| Item::new(mode.id(), mode.name()))
+            .map(|mode| Item::new(mode.as_str(), mode.display_name()))
             .collect::<Vec<_>>();
         let allowed_levels = auth
             .thinking_levels(&self.provider, &self.model_id)
@@ -210,7 +172,7 @@ impl Metadata {
             )
         };
         vec![
-            Option::select("mode", "Mode", self.mode.id(), modes).category(Category::Mode),
+            Option::select("mode", "Mode", self.mode.as_str(), modes).category(Category::Mode),
             Option::select("model", "Model", model_id, models).category(Category::Model),
             Option::select(
                 "thought_level",
@@ -236,7 +198,10 @@ impl Metadata {
             .unwrap_or_default();
         match id {
             "mode" => {
-                let Some(mode) = Mode::parse(text).filter(|mode| mode.id() == text) else {
+                let Some(mode) = PermissionMode::parse(text)
+                    .ok()
+                    .filter(|mode| mode.as_str() == text)
+                else {
                     return false;
                 };
                 self.mode = mode;
@@ -411,7 +376,7 @@ impl Sessions {
     pub(crate) fn new(
         directory: Option<PathBuf>,
         auth: &Auth,
-        default_mode: Mode,
+        default_mode: PermissionMode,
         default_thinking: ThinkingLevel,
         default_fast: bool,
     ) -> std::result::Result<Self, String> {
@@ -736,18 +701,35 @@ pub(crate) struct Session {
     pub(crate) record: Arc<Record>,
     pub(crate) kit: Arc<KitSession>,
     pub(crate) bridge: Arc<Bridge>,
-    pub(crate) hook_runtime: Option<Arc<HookRuntime>>,
+    pub(crate) hook_runtime: Arc<HookRuntime>,
     pub(crate) turn: Arc<TurnSlot>,
     pub(crate) compaction: Arc<Compaction>,
     pub(crate) steering: tokio::sync::Mutex<()>,
     last_steer: Mutex<Option<tokio::sync::oneshot::Receiver<()>>>,
+    command_tool_names: Mutex<Vec<String>>,
     base_system_prompt: String,
     pub(crate) mcp_config: Vec<acp::McpServer>,
     mcp_hub: McpHub,
     built_tools: BuiltWorkspaceTools,
     #[cfg(not(target_os = "ios"))]
     _skill_watcher: Option<SkillWatcher>,
+    wake_cancel: CancelToken,
+    wake_task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     lease: Arc<Lease>,
+}
+
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.wake_cancel.cancel();
+        if let Some(task) = self
+            .wake_task
+            .get_mut()
+            .unwrap_or_else(|e| e.into_inner())
+            .take()
+        {
+            task.abort();
+        }
+    }
 }
 
 impl Session {
@@ -789,24 +771,20 @@ impl Session {
                 WebFetchConfig::default(),
             ))
         });
-        let hook_runtime = (!cfg.hooks.is_empty()).then(|| {
-            let runtime = Arc::new(HookRuntime::new(
-                cfg.hooks.clone(),
-                meta.cwd.clone(),
-                cfg.env.clone(),
-                server.transport.clone(),
-            ));
-            runtime.set_transcript_path(record.path.clone());
-            runtime.set_permission_mode(meta.mode.id());
-            runtime
-        });
+        let hook_runtime = Arc::new(HookRuntime::new(
+            cfg.hooks.clone(),
+            meta.cwd.clone(),
+            cfg.env.clone(),
+            server.transport.clone(),
+        ));
+        hook_runtime.set_transcript_path(record.path.clone());
+        hook_runtime.set_permission_mode(meta.mode.as_str());
         let bridge = Arc::new(Bridge::new(
             meta,
             cfg.env.clone(),
             capabilities,
             connection.peer.clone(),
             web_fetch.clone(),
-            hook_runtime.clone(),
         ));
         let turn = Arc::new(TurnSlot::default());
         let compaction = Arc::new(Compaction::new(bridge.clone(), turn.clone()));
@@ -823,8 +801,14 @@ impl Session {
         opts.thinking_level = meta.thinking_level;
         opts.fast = meta.fast;
         opts.compaction_strategy = Some(compaction.clone());
-        opts.middlewares
-            .push(bridge.clone() as Arc<dyn AgentMiddleware>);
+        opts.middlewares.push(Arc::new(
+            UnifiedApprovalMiddleware::new(
+                Arc::clone(&bridge.mode),
+                bridge.clone(),
+                Some(Arc::clone(&hook_runtime)),
+            )
+            .with_builtin_names(Arc::new(cfg.tools.enabled_names())),
+        ));
         let model_stream = Arc::new(ModelStream::new(
             server,
             &bridge,
@@ -842,14 +826,14 @@ impl Session {
                     additional_directories: &meta.additional_directories,
                     wrap_tool: Some(&|tool| bridge.wrap(tool)),
                     web_fetch,
-                    hook_runtime,
+                    hook_runtime: Some(Arc::clone(&hook_runtime)),
                     has_mcp,
                 },
             )
             .map_err(|e| failed(&e))?;
         let kit = opened.session;
         let built_tools = opened.built_tools;
-        let hook_runtime = opened.hook_runtime;
+        let command_tool_names = opened.command_tool_names;
         let base_system_prompt = opened.system_prompt;
         bridge.update_skills(kit.skills());
         #[cfg(not(target_os = "ios"))]
@@ -872,12 +856,15 @@ impl Session {
             compaction,
             steering: tokio::sync::Mutex::new(()),
             last_steer: Mutex::default(),
+            command_tool_names: Mutex::new(command_tool_names),
             base_system_prompt,
             mcp_config,
             mcp_hub: McpHub::default(),
             built_tools,
             #[cfg(not(target_os = "ios"))]
             _skill_watcher: skill_watcher,
+            wake_cancel: CancelToken::new(),
+            wake_task: Mutex::default(),
             lease,
         };
 
@@ -940,16 +927,15 @@ impl Session {
         }
         {
             let active_model = session.kit.model();
-            if let Some(hooks) = &session.hook_runtime {
-                hooks
-                    .run_session_start(
-                        start_source,
-                        (!active_model.id.is_empty()).then_some(active_model.id.as_str()),
-                        Some(&session.kit),
-                        combined_cancel.clone(),
-                    )
-                    .await;
-            }
+            session
+                .hook_runtime
+                .run_session_start(
+                    start_source,
+                    (!active_model.id.is_empty()).then_some(active_model.id.as_str()),
+                    Some(&session.kit),
+                    combined_cancel.clone(),
+                )
+                .await;
             let mut slot = session
                 .record
                 .metadata
@@ -996,15 +982,78 @@ impl Session {
         self.kit.abort_now();
     }
 
+    pub(crate) fn start_background_wakeup(self: &Arc<Self>) {
+        let mut slot = self.wake_task.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_some() {
+            return;
+        }
+        let weak = Arc::downgrade(self);
+        let mut wake_rx = self.kit.subscribe_background_wakeups();
+        let close_cancel = self.wake_cancel.clone();
+        let peer_closed = self.bridge.peer.closed.clone();
+        *slot = Some(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    biased;
+                    () = close_cancel.cancelled() => break,
+                    () = peer_closed.cancelled() => break,
+                    item = wake_rx.next() => {
+                        if item.is_none() {
+                            break;
+                        }
+                    }
+                }
+                loop {
+                    let Some(session) = weak.upgrade() else {
+                        return;
+                    };
+                    if close_cancel.is_cancelled()
+                        || peer_closed.is_cancelled()
+                        || session.turn.is_closed()
+                    {
+                        return;
+                    }
+                    let guard = {
+                        let _operation = session.steering.lock().await;
+                        session.turn.begin()
+                    };
+                    match guard {
+                        Ok(guard) => {
+                            crate::acp::turn::run_background_turn(&session, guard).await;
+                            break;
+                        }
+                        Err(_) => {
+                            tokio::select! {
+                                biased;
+                                () = close_cancel.cancelled() => return,
+                                () = peer_closed.cancelled() => return,
+                                () = session.turn.wait() => {}
+                            }
+                        }
+                    }
+                }
+            }
+        }));
+    }
+
     pub(crate) async fn shutdown(&self) {
+        self.wake_cancel.cancel();
         self.turn.close();
         self.kit.abort_now();
         self.turn.wait().await;
-        self.kit.abort().await;
-        if let Some(hooks) = &self.hook_runtime {
-            hooks.run_session_end("exit", CancelToken::new()).await;
-            hooks.shutdown().await;
+        let wake_task = self
+            .wake_task
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        if let Some(task) = wake_task {
+            let _ = task.await;
         }
+        self.kit.abort().await;
+        self.hook_runtime
+            .run_session_end("exit", CancelToken::new())
+            .await;
+        self.hook_runtime.shutdown().await;
         self.built_tools.shutdown().await;
         self.mcp_hub.shutdown().await;
     }
@@ -1043,9 +1092,7 @@ impl Session {
                     .map_err(|_| failed("Could not change the speed."))?;
             }
             *self.bridge.mode.lock().unwrap() = meta.mode;
-            if let Some(hooks) = &self.hook_runtime {
-                hooks.set_permission_mode(meta.mode.id());
-            }
+            self.hook_runtime.set_permission_mode(meta.mode.as_str());
             Ok(())
         };
         set(next)?;
@@ -1135,6 +1182,7 @@ impl Session {
                 Some("custom focus instructions"),
             ),
             command("plan", "Switch to Plan mode", Some("task to plan")),
+            command("reload", "Reload tools, hooks, and skills", None::<&str>),
             command("reload-skills", "Reload skills", None::<&str>),
         ];
         for skill in catalog.skills() {
@@ -1156,6 +1204,29 @@ impl Session {
         }
     }
 
+    pub(crate) fn reload_extensions(&self) -> std::result::Result<ReloadExtensionsResult, String> {
+        let mut next_host = self.workspace.config.clone();
+        next_host.cwd = self.bridge.cwd.clone();
+        next_host.resolve();
+        let mut tracked = self
+            .command_tool_names
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let bridge = &self.bridge;
+        let result = reload_session_extensions(
+            &self.kit,
+            &next_host,
+            &self.bridge.cwd,
+            &mut tracked,
+            Some(&self.hook_runtime),
+            Some(&|tool| bridge.wrap(tool)),
+        )?;
+        let current = self.kit.skills();
+        self.bridge.update_skills(current.clone());
+        self.bridge.update(Self::commands_for_catalog(&current));
+        Ok(result)
+    }
+
     pub(crate) fn notify_options(
         &self,
         server: &AcpServer,
@@ -1164,7 +1235,7 @@ impl Session {
         let meta = self.metadata();
         if mode_changed {
             self.bridge.update(acp::SessionUpdate::CurrentModeUpdate(
-                acp::CurrentModeUpdate::new(meta.mode.id()),
+                acp::CurrentModeUpdate::new(meta.mode.as_str()),
             ));
         }
         let options = meta.options(&server.auth, &self.bridge.capabilities);

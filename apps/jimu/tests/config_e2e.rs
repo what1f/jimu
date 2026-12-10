@@ -372,7 +372,7 @@ fn default_thinking_is_high_provider_headers_merge_and_session_rename_persists()
     let store = jimu::providers::ProviderStore::new(jimu::providers::ProviderStoreConfig {
         env: loaded.env.clone(),
         settings_model: None,
-        jimu_home: home.clone(),
+        store_dir: home.clone(),
         provider: None,
         model: None,
         api: None,

@@ -529,14 +529,10 @@ where
                 let val = take_value(flag, inline_val, &mut i, &raw)?;
                 resume_passthrough_args.push("--permission-mode".to_string());
                 resume_passthrough_args.push(val.clone());
-                if !matches!(
-                    val.as_str(),
-                    "default" | "acceptEdits" | "bypassPermissions"
-                ) {
-                    return Err("unknown permission mode".into());
-                }
-                flags["permission_mode"] = json!(val);
-                permission_mode = Some(val);
+                let parsed = jimu_tools::PermissionMode::parse(&val)
+                    .map_err(|_| "unknown permission mode".to_owned())?;
+                flags["permission_mode"] = json!(parsed.as_str());
+                permission_mode = Some(parsed.as_str().to_owned());
             }
             "--system-prompt" => {
                 let val = take_value(flag, inline_val, &mut i, &raw)?;
@@ -700,10 +696,10 @@ where
     }
     if matches!(effective_mode, CliMode::Rpc | CliMode::Text | CliMode::Json)
         && let Some(ref pm) = explicit_permission_mode
-        && pm.trim() != "bypassPermissions"
+        && !matches!(pm.trim(), "bypassPermissions" | "plan")
     {
         return Err(format!(
-            "`--permission-mode {}` requires an interactive host (TUI or ACP); in headless mode omit it, pass `bypassPermissions`, or restrict tools with `--tools`",
+            "`--permission-mode {}` requires an interactive host (TUI or ACP); in headless mode omit it, pass `bypassPermissions` or `plan`, or restrict tools with `--tools`",
             pm.trim()
         ));
     }

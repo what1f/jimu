@@ -3,18 +3,19 @@ use crate::{
         edits::{self, Change},
         rpc::{CLIENT_TIMEOUT, Peer},
         schema::v1 as acp,
-        session::{Metadata, Mode},
+        session::Metadata,
         turn::content_block,
     },
-    hooks::{HookPermissionOverride, HookRuntime, PermissionRequestDecision},
-    tools::{ToolPermissionClass, classify_tool_permission},
+    approval::{
+        ApprovalBroker, ApprovalDecision, CachedApproval, ToolApprovalRequest, ToolPrepareOutcome,
+    },
+    tools::{PermissionMode, ToolPermissionClass, classify_tool_permission},
 };
 use jimu_agent::{
-    AfterToolCallCtx, AfterToolCallResult, AgentMiddleware, AgentTool, AgentToolResult,
-    BeforeToolCallCtx, BeforeToolCallResult, FinishTurnCtx, ToolExecutionMode,
-    ToolProgressCallback, TurnDecision,
+    AfterToolCallCtx, AgentTool, AgentToolResult, FinishTurnCtx, ToolExecutionMode,
+    ToolProgressCallback,
 };
-use jimu_ai::{BoxFuture, CancelToken, ToolDefinition};
+use jimu_ai::{BoxFuture, CancelToken, ServerToolApproval, ToolDefinition};
 use jimu_kit::SkillCatalog;
 use jimu_tools::WebFetchTool;
 use serde_json::{Value, json};
@@ -29,6 +30,7 @@ use url::Origin;
 struct Call {
     fields: acp::ToolCallUpdateFields,
     changes: Vec<Change>,
+    inside: bool,
     private_origin: Option<Origin>,
     ended: bool,
 }
@@ -38,7 +40,6 @@ enum Permission {
     Files,
     Execute,
     Tool(String),
-    WebFetch(Origin),
 }
 
 pub(crate) struct Bridge {
@@ -46,17 +47,15 @@ pub(crate) struct Bridge {
     pub(crate) cwd: PathBuf,
     pub(crate) capabilities: acp::ClientCapabilities,
     pub(crate) peer: Arc<Peer>,
-    pub(crate) mode: Mutex<Mode>,
+    pub(crate) mode: Arc<Mutex<PermissionMode>>,
     web_fetch: Option<Arc<WebFetchTool>>,
     env: crate::core::env::ResolvedEnv,
     roots: Vec<PathBuf>,
     skills: Mutex<SkillCatalog>,
     permissions: Mutex<HashMap<Permission, bool>>,
-    hook_runtime: Option<Arc<HookRuntime>>,
     calls: Mutex<HashMap<String, Call>>,
     builtins: Mutex<HashSet<String>>,
     turn: Mutex<Option<CancelToken>>,
-    permission_gate: tokio::sync::Mutex<()>,
 }
 
 impl Bridge {
@@ -66,7 +65,6 @@ impl Bridge {
         capabilities: acp::ClientCapabilities,
         peer: Arc<Peer>,
         web_fetch: Option<Arc<WebFetchTool>>,
-        hook_runtime: Option<Arc<HookRuntime>>,
     ) -> Self {
         let roots = std::iter::once(&meta.cwd)
             .chain(&meta.additional_directories)
@@ -81,13 +79,11 @@ impl Bridge {
             web_fetch,
             roots,
             skills: Mutex::default(),
-            mode: Mutex::new(meta.mode),
+            mode: Arc::new(Mutex::new(meta.mode)),
             permissions: Mutex::default(),
-            hook_runtime,
             calls: Mutex::default(),
             builtins: Mutex::default(),
             turn: Mutex::default(),
-            permission_gate: tokio::sync::Mutex::new(()),
         }
     }
 
@@ -171,110 +167,62 @@ impl Bridge {
             .contains(name)
     }
 
-    fn local_permission(&self, name: &str) -> Option<Permission> {
-        match classify_tool_permission(name) {
-            ToolPermissionClass::Gateway => None, // Their delegated tools pass through this middleware.
-            ToolPermissionClass::ReadOnly if self.is_builtin(name) => None,
-            ToolPermissionClass::Edit if self.is_builtin(name) => Some(Permission::Files),
-            ToolPermissionClass::Execute if self.is_builtin(name) => Some(Permission::Execute),
-            _ => Some(Permission::Tool(name.into())),
+    fn permission_scope(&self, req: &ToolApprovalRequest<'_>) -> Result<Permission, String> {
+        if let Some(custom) = req.custom_scope {
+            return Ok(Permission::Tool(custom.to_owned()));
+        }
+        match req.permission_class {
+            ToolPermissionClass::Edit if self.is_builtin(req.tool_name) => {
+                let calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+                let Some(call) = calls.get(req.tool_call_id) else {
+                    return Err("Tool call state missing.".into());
+                };
+                if call.inside {
+                    Ok(Permission::Files)
+                } else {
+                    let mut targets: Vec<String> = call
+                        .changes
+                        .iter()
+                        .map(|change| {
+                            change
+                                .target
+                                .as_ref()
+                                .unwrap_or(&change.path)
+                                .to_string_lossy()
+                                .into_owned()
+                        })
+                        .collect();
+                    targets.sort();
+                    Ok(Permission::Tool(format!("files:{}", json!(targets))))
+                }
+            }
+            ToolPermissionClass::Execute if self.is_builtin(req.tool_name) => {
+                Ok(Permission::Execute)
+            }
+            _ => Ok(Permission::Tool(req.tool_name.to_owned())),
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
-    async fn approve(
+    fn remote_scope(request: &ServerToolApproval) -> Permission {
+        Permission::Tool(format!(
+            "remote:{}",
+            json!([request.endpoint, request.server_label, request.name])
+        ))
+    }
+
+    async fn prompt_client_permission(
         &self,
         id: &str,
-        tool_name: &str,
-        tool_input: &Value,
-        permission: &Permission,
-        mode: Mode,
-        inside: bool,
-        force_ask: bool,
+        scope: Permission,
         cancel: &CancelToken,
-    ) -> Result<Option<Value>, (String, bool)> {
-        if !force_ask && mode == Mode::Plan && !matches!(permission, Permission::WebFetch(_)) {
-            return Err((
-                "Plan mode allows inspection only. Present a plan without changing files or running commands.".into(),
-                false,
-            ));
-        }
-        if !force_ask
-            && (mode == Mode::Bypass
-                || (mode == Mode::AcceptEdits && *permission == Permission::Files && inside))
-        {
-            return Ok(None);
-        }
-        let _guard = tokio::select! {
-            biased;
-            () = cancel.cancelled() => return Err(("Operation cancelled.".into(), false)),
-            guard = self.permission_gate.lock() => guard,
-        };
-        let scope = match permission {
-            // Remember a workspace approval separately from each external target.
-            Permission::Files if !inside => {
-                let calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
-                let Some(call) = calls.get(id) else {
-                    return Err(("Tool call state missing.".into(), false));
-                };
-                let mut targets: Vec<String> = call
-                    .changes
-                    .iter()
-                    .map(|change| {
-                        change
-                            .target
-                            .as_ref()
-                            .unwrap_or(&change.path)
-                            .to_string_lossy()
-                            .into_owned()
-                    })
-                    .collect();
-                targets.sort();
-                Permission::Tool(format!("files:{}", json!(targets)))
-            }
-            _ => permission.clone(),
-        };
-        if !force_ask
-            && let Some(allowed) = self
-                .permissions
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .get(&scope)
-                .copied()
-        {
-            return if allowed {
-                Ok(None)
-            } else {
-                Err(("Permission was denied.".into(), false))
-            };
-        }
-        if let Some(hooks) = &self.hook_runtime {
-            match hooks
-                .run_permission_request(tool_name, id, tool_input, cancel.clone())
-                .await
-            {
-                PermissionRequestDecision::Allow { updated_input } => return Ok(updated_input),
-                PermissionRequestDecision::Deny { message, interrupt } => {
-                    return Err((message, interrupt));
-                }
-                PermissionRequestDecision::Ask => {}
-            }
-            hooks
-                .run_notification(
-                    "permission_prompt",
-                    &format!("Approval required for tool `{tool_name}`"),
-                    Some("Permission Required"),
-                    cancel.clone(),
-                )
-                .await;
-        }
+    ) -> Result<(), String> {
         let fields = self
             .calls
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(id)
             .map(|call| call.fields.clone())
-            .ok_or_else(|| ("Tool call state missing.".to_string(), false))?;
+            .ok_or_else(|| "Tool call state missing.".to_owned())?;
         let options = vec![
             acp::PermissionOption::new(
                 "allow_once",
@@ -312,13 +260,13 @@ impl Bridge {
             .await
             .map_err(|_| {
                 if cancel.is_cancelled() {
-                    ("Operation cancelled.".to_string(), false)
+                    "Operation cancelled.".to_owned()
                 } else {
-                    ("Permission was not granted.".to_string(), false)
+                    "Permission was not granted.".to_owned()
                 }
             })?;
         if cancel.is_cancelled() {
-            return Err(("Operation cancelled.".into(), false));
+            return Err("Operation cancelled.".into());
         }
         match response.outcome {
             acp::RequestPermissionOutcome::Cancelled => {
@@ -326,132 +274,31 @@ impl Bridge {
                     turn.cancel();
                 }
                 cancel.cancel();
-                Err(("Operation cancelled.".into(), false))
+                Err("Operation cancelled.".into())
             }
             acp::RequestPermissionOutcome::Selected(choice) => match choice.option_id.0.as_ref() {
-                "allow_once" => Ok(None),
+                "allow_once" => Ok(()),
                 "allow_always" => {
                     self.permissions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(scope, true);
-                    Ok(None)
+                    Ok(())
                 }
                 "reject_always" => {
                     self.permissions
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(scope, false);
-                    Err(("Permission was denied.".into(), false))
+                    Err("Permission was denied.".into())
                 }
-                _ => Err(("Permission was denied.".into(), false)),
+                _ => Err("Permission was denied.".into()),
             },
-            _ => Err(("Permission was not granted.".into(), false)),
+            _ => Err("Permission was not granted.".into()),
         }
     }
 
-    async fn prepare(
-        &self,
-        id: &str,
-        name: &str,
-        args: &Value,
-        cancel: &CancelToken,
-    ) -> Result<Option<Value>, (String, bool)> {
-        let hook_override = self
-            .hook_runtime
-            .as_ref()
-            .and_then(|hooks| hooks.permission_overrides().take(id));
-        if matches!(name, "call_tool" | "exec") {
-            return Ok(None);
-        }
-        let mode = *self.mode.lock().unwrap_or_else(|e| e.into_inner());
-        let permission = self.local_permission(name);
-        if mode == Mode::Plan && permission.is_some() {
-            self.begin(id, name, args, Vec::new());
-            return Err((
-                "Plan mode allows inspection only. Present a plan without changing files or running commands.".into(),
-                false,
-            ));
-        }
-        let (changes, failure) = if permission == Some(Permission::Files) {
-            match edits::preview(self, name, args, cancel).await {
-                Ok(changes) => (changes, None),
-                Err(error) => (Vec::new(), Some(error)),
-            }
-        } else {
-            (Vec::new(), None)
-        };
-        let inside = changes.iter().all(|change| {
-            change
-                .target
-                .as_ref()
-                .is_some_and(|target| self.roots.iter().any(|root| target.starts_with(root)))
-        });
-        self.begin(id, name, args, changes);
-        if let Some(failure) = failure {
-            return Err((failure, false));
-        }
-        let mut updated_args = None;
-        match hook_override {
-            Some(HookPermissionOverride::Allow) => {}
-            Some(HookPermissionOverride::Ask) => {
-                let perm = permission.unwrap_or_else(|| Permission::Tool(name.into()));
-                updated_args = self
-                    .approve(id, name, args, &perm, mode, inside, true, cancel)
-                    .await?;
-            }
-            None => {
-                if let Some(permission) = permission {
-                    updated_args = self
-                        .approve(id, name, args, &permission, mode, inside, false, cancel)
-                        .await?;
-                }
-            }
-        }
-        let effective_args = updated_args.as_ref().unwrap_or(args);
-        if let Some(web_fetch) = self.web_fetch.as_ref().filter(|_| name == "web_fetch") {
-            let url = effective_args["url"]
-                .as_str()
-                .ok_or_else(|| ("Enter an HTTP or HTTPS URL".to_owned(), false))?;
-            if let Some(origin) = web_fetch
-                .private_origin(url, cancel)
-                .await
-                .map_err(|error| (error.to_string(), false))?
-            {
-                if hook_override != Some(HookPermissionOverride::Allow)
-                    && let Some(override_args) = self
-                        .approve(
-                            id,
-                            name,
-                            effective_args,
-                            &Permission::WebFetch(origin.clone()),
-                            mode,
-                            inside,
-                            false,
-                            cancel,
-                        )
-                        .await?
-                {
-                    updated_args = Some(override_args);
-                }
-                let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
-                let call = calls
-                    .get_mut(id)
-                    .ok_or_else(|| ("Tool call state missing.".to_owned(), false))?;
-                call.private_origin = Some(origin);
-            }
-        }
-        if cancel.is_cancelled() {
-            return Err(("Operation cancelled.".into(), false));
-        }
-        self.tool_update(
-            id,
-            acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::InProgress),
-        );
-        Ok(updated_args)
-    }
-
-    fn begin(&self, id: &str, name: &str, args: &Value, changes: Vec<Change>) {
+    fn begin(&self, id: &str, name: &str, args: &Value, changes: Vec<Change>, inside: bool) {
         let (name, args) = delegated(name, args, &Value::Null);
         let (kind, title) = presentation(name);
         let content: Vec<_> = changes.iter().map(Change::diff).collect();
@@ -481,6 +328,7 @@ impl Bridge {
             Call {
                 fields,
                 changes,
+                inside,
                 private_origin: None,
                 ended: false,
             },
@@ -931,129 +779,218 @@ impl AgentTool for IdeTool {
     }
 }
 
-impl AgentMiddleware for Bridge {
-    fn approve_server_tool<'a>(
+impl ApprovalBroker for Bridge {
+    fn prepare_tool<'a>(
         &'a self,
-        request: &'a jimu_ai::ServerToolApproval,
+        tool_call_id: &'a str,
+        tool_name: &'a str,
+        args: &'a Value,
+        mode: PermissionMode,
         cancel: CancelToken,
-    ) -> BoxFuture<'a, Option<bool>> {
+    ) -> BoxFuture<'a, ToolPrepareOutcome> {
         Box::pin(async move {
-            let name = format!("{} / {}", request.server_label, request.name);
-            let args = serde_json::from_str(&request.arguments)
-                .unwrap_or_else(|_| Value::String(request.arguments.clone()));
-            self.begin(&request.id, &name, &args, Vec::new());
-            let mode = *self.mode.lock().unwrap_or_else(|e| e.into_inner());
-            let scope = Permission::Tool(format!(
-                "remote:{}",
-                json!([request.endpoint, request.server_label, request.name])
-            ));
-            let decision = self
-                .approve(
-                    &request.id,
-                    &request.name,
-                    &args,
-                    &scope,
-                    mode,
-                    false,
-                    false,
-                    &cancel,
-                )
-                .await;
-            self.finish(
-                &request.id,
-                &match &decision {
-                    Ok(_) => AgentToolResult::text(""),
-                    Err((error, _)) => AgentToolResult::error(error),
-                },
-            );
-            Some(decision.is_ok())
-        })
-    }
-
-    fn before_tool_call<'a>(
-        &'a self,
-        ctx: BeforeToolCallCtx<'a>,
-        cancel: CancelToken,
-    ) -> BoxFuture<'a, Option<BeforeToolCallResult>> {
-        Box::pin(async move {
-            let id = &ctx.tool_call.id;
-            match self
-                .prepare(id, &ctx.tool_call.name, ctx.args, &cancel)
-                .await
+            let is_edit = classify_tool_permission(tool_name) == ToolPermissionClass::Edit
+                && self.is_builtin(tool_name);
+            if mode == PermissionMode::Plan || !is_edit {
+                self.begin(tool_call_id, tool_name, args, Vec::new(), true);
+                return ToolPrepareOutcome::default();
+            }
+            let (changes, abort_reason) = match edits::preview(self, tool_name, args, &cancel).await
             {
-                Ok(updated) => updated.map(|args| BeforeToolCallResult {
-                    block: false,
-                    reason: None,
-                    terminate: false,
-                    args_override: Some(args),
-                }),
-                Err((error, interrupt)) => {
-                    self.finish(id, &AgentToolResult::error(&error));
-                    Some(BeforeToolCallResult {
-                        block: true,
-                        reason: Some(error),
-                        terminate: interrupt,
-                        args_override: None,
-                    })
-                }
+                Ok(changes) => (changes, None),
+                Err(error) => (Vec::new(), Some(error)),
+            };
+            let inside = changes.iter().all(|change| {
+                change
+                    .target
+                    .as_ref()
+                    .is_some_and(|target| self.roots.iter().any(|root| target.starts_with(root)))
+            });
+            self.begin(tool_call_id, tool_name, args, changes, inside);
+            ToolPrepareOutcome {
+                abort_reason,
+                allow_auto_accept_edit: Some(inside),
             }
         })
     }
 
-    fn after_tool_call<'a>(
+    fn check_cached_approval(&self, req: &ToolApprovalRequest<'_>) -> Option<CachedApproval> {
+        let scope = self.permission_scope(req).ok()?;
+        let allowed = self
+            .permissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&scope)
+            .copied()?;
+        Some(if allowed {
+            CachedApproval::Allow
+        } else {
+            CachedApproval::Deny
+        })
+    }
+
+    fn check_cached_server_approval(&self, request: &ServerToolApproval) -> Option<CachedApproval> {
+        let scope = Self::remote_scope(request);
+        let allowed = self
+            .permissions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&scope)
+            .copied()?;
+        Some(if allowed {
+            CachedApproval::Allow
+        } else {
+            CachedApproval::Deny
+        })
+    }
+
+    fn approve_tool<'a>(
         &'a self,
-        ctx: AfterToolCallCtx<'a>,
-        _cancel: CancelToken,
-    ) -> BoxFuture<'a, Option<AfterToolCallResult>> {
+        req: ToolApprovalRequest<'a>,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, ApprovalDecision> {
         Box::pin(async move {
-            let id = &ctx.tool_call.id;
+            let scope = match self.permission_scope(&req) {
+                Ok(scope) => scope,
+                Err(reason) => {
+                    return ApprovalDecision::Deny {
+                        reason: Some(reason),
+                        interrupt: false,
+                    };
+                }
+            };
+            match self
+                .prompt_client_permission(req.tool_call_id, scope, &cancel)
+                .await
+            {
+                Ok(()) => ApprovalDecision::Allow,
+                Err(reason) => ApprovalDecision::Deny {
+                    reason: Some(reason),
+                    interrupt: false,
+                },
+            }
+        })
+    }
+
+    fn approve_server_tool<'a>(
+        &'a self,
+        request: &'a ServerToolApproval,
+        _parsed_args: &'a Value,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, bool> {
+        Box::pin(async move {
+            let scope = Self::remote_scope(request);
+            self.prompt_client_permission(&request.id, scope, &cancel)
+                .await
+                .is_ok()
+        })
+    }
+
+    fn post_approval_check<'a>(
+        &'a self,
+        tool_call_id: &'a str,
+        tool_name: &'a str,
+        args: &'a Value,
+        hook_allowed: bool,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let Some(web_fetch) = self.web_fetch.as_ref().filter(|_| tool_name == "web_fetch")
+            else {
+                return Ok(None);
+            };
+            let url = args["url"]
+                .as_str()
+                .ok_or_else(|| "Enter an HTTP or HTTPS URL".to_owned())?;
+            let Some(origin) = web_fetch
+                .private_origin(url, &cancel)
+                .await
+                .map_err(|error| error.to_string())?
+            else {
+                return Ok(None);
+            };
+            {
+                let mut calls = self.calls.lock().unwrap_or_else(|e| e.into_inner());
+                let call = calls
+                    .get_mut(tool_call_id)
+                    .ok_or_else(|| "Tool call state missing.".to_owned())?;
+                call.private_origin = Some(origin.clone());
+            }
+            Ok((!hook_allowed).then(|| format!("web_fetch:{}", origin.ascii_serialization())))
+        })
+    }
+
+    fn on_tool_approved(&self, tool_call_id: &str, _tool_name: &str) {
+        self.tool_update(
+            tool_call_id,
+            acp::ToolCallUpdateFields::new().status(acp::ToolCallStatus::InProgress),
+        );
+    }
+
+    fn on_tool_denied(&self, tool_call_id: &str, _tool_name: &str, reason: &str) {
+        self.finish(tool_call_id, &AgentToolResult::error(reason));
+    }
+
+    fn on_server_tool_begin(&self, request: &ServerToolApproval, parsed_args: &Value) {
+        let name = format!("{} / {}", request.server_label, request.name);
+        self.begin(&request.id, &name, parsed_args, Vec::new(), false);
+    }
+
+    fn on_server_tool_end(
+        &self,
+        request: &ServerToolApproval,
+        allowed: bool,
+        reason: Option<&str>,
+    ) {
+        let result = if allowed {
+            AgentToolResult::text("")
+        } else {
+            AgentToolResult::error(reason.unwrap_or("Permission was denied."))
+        };
+        self.finish(&request.id, &result);
+    }
+
+    fn on_after_tool_call(&self, ctx: &AfterToolCallCtx<'_>) {
+        let id = &ctx.tool_call.id;
+        if !self
+            .calls
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(id)
+        {
+            let (name, args) = delegated(&ctx.tool_call.name, ctx.args, &ctx.result.details);
+            self.begin(id, name, args, Vec::new(), false);
+        }
+        self.finish(id, ctx.result);
+    }
+
+    fn on_finish_turn(&self, ctx: &FinishTurnCtx<'_>) {
+        // Validation failures are produced before the before-tool middleware runs.
+        for result in ctx.tool_results {
             if !self
                 .calls
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .contains_key(id)
+                .contains_key(&result.tool_call_id)
+                && let Some(call) = ctx
+                    .assistant_message
+                    .tool_calls()
+                    .into_iter()
+                    .find(|call| call.id == result.tool_call_id)
             {
-                let (name, args) = delegated(&ctx.tool_call.name, ctx.args, &ctx.result.details);
-                self.begin(id, name, args, Vec::new());
+                self.begin(
+                    &call.id,
+                    &call.name,
+                    &Value::Object(call.arguments.clone()),
+                    Vec::new(),
+                    false,
+                );
             }
-            self.finish(id, ctx.result);
-            None
-        })
-    }
-
-    fn finish_turn<'a>(
-        &'a self,
-        ctx: FinishTurnCtx<'a>,
-        _cancel: CancelToken,
-    ) -> BoxFuture<'a, Option<TurnDecision>> {
-        Box::pin(async move {
-            // Validation failures are produced before the before-tool middleware runs.
-            for result in ctx.tool_results {
-                if !self
-                    .calls
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .contains_key(&result.tool_call_id)
-                    && let Some(call) = ctx
-                        .assistant_message
-                        .tool_calls()
-                        .into_iter()
-                        .find(|call| call.id == result.tool_call_id)
-                {
-                    self.begin(
-                        &call.id,
-                        &call.name,
-                        &Value::Object(call.arguments.clone()),
-                        Vec::new(),
-                    );
-                }
-                let mut completed = AgentToolResult::text("");
-                completed.content.clone_from(&result.content);
-                completed.is_error = result.is_error;
-                self.finish(&result.tool_call_id, &completed);
-            }
-            None
-        })
+            let mut completed = AgentToolResult::text("");
+            completed.content.clone_from(&result.content);
+            completed.is_error = result.is_error;
+            self.finish(&result.tool_call_id, &completed);
+        }
     }
 }
 

@@ -1987,10 +1987,12 @@ dependencies = [
  "base64 0.22.1",
  "bytes",
  "chrono",
+ "futures-channel",
  "futures-util",
  "jimu-agent",
  "jimu-ai",
  "jimu-codemode",
+ "jimu-host",
  "jimu-http",
  "jimu-kit",
  "jimu-schema",
@@ -2108,6 +2110,31 @@ dependencies = [
  "serde",
  "serde_json",
  "tokio",
+]
+
+[[package]]
+name = "jimu-host"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "bytes",
+ "futures-util",
+ "jimu-agent",
+ "jimu-ai",
+ "jimu-kit",
+ "jimu-schema",
+ "jimu-session",
+ "jimu-testkit",
+ "jimu-tools",
+ "libc",
+ "regex",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "url",
+ "uuid",
 ]
 
 [[package]]

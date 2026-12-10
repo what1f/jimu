@@ -1,15 +1,12 @@
-pub mod command_tools;
 pub mod config;
 pub mod docs;
-pub mod env;
-pub mod hooks;
-pub mod mcp;
 pub mod prompt;
-pub mod providers;
 pub mod session;
-pub mod subprocess;
-pub mod tools;
 pub mod trust;
+
+#[cfg(not(target_os = "ios"))]
+pub use jimu_host::subprocess;
+pub use jimu_host::{approval, command_tools, env, hooks, mcp, providers, tools};
 
 /// Select CLI text using the process message locale.
 pub fn localized(english: &'static str, chinese: &'static str) -> &'static str {

@@ -3,7 +3,8 @@ use super::{
     env::ResolvedEnv,
     hooks::{HooksConfig, validate_hooks_config},
     mcp::McpServerConfig,
-    tools::ToolSelection,
+    providers::lock_file,
+    tools::{PermissionMode, ToolSelection},
     trust,
 };
 use jimu_ai::ThinkingLevel;
@@ -12,8 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
     collections::BTreeMap,
-    fs::{self, OpenOptions},
-    io,
+    fs, io,
     path::{Path, PathBuf},
 };
 
@@ -28,21 +28,6 @@ pub struct StatusLineConfig {
     /// Optional per-run execution timeout in milliseconds (defaults to 1500ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
-}
-
-pub(super) fn lock_file(jimu_home: &Path, name: &str) -> std::io::Result<fs::File> {
-    fs::create_dir_all(jimu_home)?;
-    let lock_path = jimu_home.join(name);
-    let mut opts = OpenOptions::new();
-    opts.create(true).truncate(false).read(true).write(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let file = opts.open(&lock_path)?;
-    file.lock()?;
-    Ok(file)
 }
 
 pub fn parse_walk_boundary(value: &str) -> Result<WalkBoundary, String> {
@@ -363,13 +348,9 @@ impl ResolvedConfig {
             "system_prompt" => self.system_prompt = decode(v)?,
             "permission_mode" => {
                 let mode: String = decode(v)?;
-                if !matches!(
-                    mode.as_str(),
-                    "default" | "acceptEdits" | "bypassPermissions"
-                ) {
-                    return Err("unknown permission mode".into());
-                }
-                self.initial_mode = mode;
+                let parsed = PermissionMode::parse(&mode)
+                    .map_err(|_| "unknown permission mode".to_owned())?;
+                self.initial_mode = parsed.as_str().to_owned();
             }
             "compaction.reserve_tokens" => self.compact_tokens = decode(v)?,
             "instructions.enabled" => self.instructions_disabled = !decode::<bool>(v)?,

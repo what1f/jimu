@@ -1,9 +1,12 @@
-use crate::acp::{
-    AcpServer,
-    rpc::{Result, failed, invalid},
-    schema::v1 as acp,
-    session::{Mode, Session, branch},
-    tools_bridge::{Bridge, delegated, presentation},
+use crate::{
+    acp::{
+        AcpServer,
+        rpc::{Result, failed, invalid},
+        schema::v1 as acp,
+        session::{Session, branch},
+        tools_bridge::{Bridge, delegated, presentation},
+    },
+    tools::PermissionMode,
 };
 use base64::Engine;
 use futures_util::StreamExt;
@@ -419,15 +422,89 @@ pub(crate) async fn drive(
     };
     state.running.store(false, Ordering::Release);
     session.bridge.settle();
-    if let Some(hooks) = &session.hook_runtime {
-        for err in hooks.take_errors() {
-            eprintln!("warning: {err}");
-        }
+    for err in session.hook_runtime.take_errors() {
+        eprintln!("warning: {err}");
     }
     if state.cancel.is_cancelled() {
         cancelled()
     } else {
         result
+    }
+}
+
+pub(crate) async fn run_background_turn(session: &Session, guard: TurnGuard) {
+    let state = &guard.state;
+    let Ok((model, _)) = session.workspace.auth.resolve_call(
+        &session.kit.model(),
+        session.workspace.config.provider_override.is_some(),
+    ) else {
+        return;
+    };
+    if !session.workspace.auth.authenticated_for(&model) {
+        return;
+    }
+    let Ok(Some(mut stream)) = session.kit.run_background_turn_owned() else {
+        return;
+    };
+    session.bridge.start_turn(state.cancel.clone());
+    let before = session.kit.leaf_id();
+    let cancel = state.cancel.clone();
+    let peer_closed = session.bridge.peer.closed.clone();
+    loop {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                session.kit.abort_now();
+                while stream.next().await.is_some() {}
+                break;
+            }
+            () = peer_closed.cancelled() => {
+                cancel.cancel();
+                session.kit.abort_now();
+                while stream.next().await.is_some() {}
+                break;
+            }
+            event = stream.next() => {
+                if event.is_none() {
+                    break;
+                }
+            }
+        }
+    }
+    let latest = session.kit.active_branch_since(before.as_deref());
+    let compacted = latest
+        .iter()
+        .any(|entry| matches!(entry.payload, SessionEntryPayload::Compaction { .. }));
+    session.compaction.complete(if compacted {
+        acp::CompactionStatus::Completed
+    } else if cancel.is_cancelled() {
+        acp::CompactionStatus::Cancelled
+    } else {
+        acp::CompactionStatus::Failed
+    });
+    let summary = session.kit.usage_summary();
+    let (used, limit) =
+        session
+            .kit
+            .context_usage()
+            .map_or((0, u64::from(model.context_window)), |context_usage| {
+                (
+                    context_usage
+                        .tokens
+                        .unwrap_or(context_usage.estimated_tokens),
+                    u64::from(context_usage.context_window),
+                )
+            });
+    let cost = summary.total_cost_usd;
+    let usage = acp::UsageUpdate::new(used, limit)
+        .cost((cost.is_finite() && cost > 0.0).then(|| acp::Cost::new(cost, "USD")));
+    session
+        .bridge
+        .update(acp::SessionUpdate::UsageUpdate(usage));
+    state.running.store(false, Ordering::Release);
+    session.bridge.settle();
+    for err in session.hook_runtime.take_errors() {
+        eprintln!("warning: {err}");
     }
 }
 
@@ -454,14 +531,21 @@ pub(crate) async fn run_prompt(
         .map_or((first_text, ""), |(word, rest)| (word, rest.trim()));
     let mut compact = false;
     match command {
+        "/reload" => {
+            let reloaded = session.reload_extensions().map_err(|err| failed(&err))?;
+            for warning in reloaded.warnings {
+                eprintln!("warning: {warning}");
+            }
+            return Ok(acp::PromptResponse::new(acp::StopReason::EndTurn));
+        }
         "/reload-skills" => {
             session.sync_skills(true);
             return Ok(acp::PromptResponse::new(acp::StopReason::EndTurn));
         }
         "/plan" => {
             let mut meta = session.metadata();
-            let changed = meta.mode != Mode::Plan;
-            meta.mode = Mode::Plan;
+            let changed = meta.mode != PermissionMode::Plan;
+            meta.mode = PermissionMode::Plan;
             if changed {
                 session.apply_metadata(server, &meta)?;
                 session.notify_options(server, true);

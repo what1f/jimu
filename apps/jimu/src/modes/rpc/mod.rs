@@ -69,6 +69,9 @@ pub(crate) async fn run_rpc(mut cli: args::CliArgs) -> ExitCode {
                     }
                 }
             }
+            Some(()) = runtime.next_background_wakeup() => {
+                runtime.handle_background_wakeup().await;
+            }
         }
     }
 

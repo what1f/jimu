@@ -1,15 +1,21 @@
-use futures_util::{FutureExt, future::Shared};
-use jimu_ai::{
-    BoxFuture, CancelToken, HttpRequest, HttpStreamResponse, HttpTransport, TransportError,
-};
-use jimu_http::{ProxyConfig, ReqwestTransport};
+//! Inherited environment plus ordered settings/CLI overrides and neutral proxy settings.
+
 use std::{collections::BTreeMap, sync::Arc};
+
+/// Transport-agnostic proxy overrides captured from environment modifications.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProxySettings {
+    pub http_proxy: Option<String>,
+    pub https_proxy: Option<String>,
+    pub all_proxy: Option<String>,
+    pub no_proxy: Option<String>,
+}
 
 /// The inherited environment plus ordered settings and command-line edits.
 #[derive(Clone)]
 pub struct ResolvedEnv {
     inherited: Arc<BTreeMap<String, String>>,
-    proxy: Option<ProxyConfig>,
+    proxy: Option<ProxySettings>,
     changes: BTreeMap<String, Option<String>>,
 }
 
@@ -28,6 +34,7 @@ impl Default for ResolvedEnv {
 }
 
 impl ResolvedEnv {
+    /// Apply an environment variable addition/override (`Some`) or removal (`None`).
     pub fn set(&mut self, key: &str, value: Option<String>) -> Result<(), String> {
         if key.is_empty()
             || key.contains(['=', '\0'])
@@ -47,7 +54,7 @@ impl ResolvedEnv {
                         .filter(|v| !v.is_empty())
                         .map(str::to_owned)
                 };
-                self.proxy = Some(ProxyConfig {
+                self.proxy = Some(ProxySettings {
                     http_proxy: inherited("HTTP_PROXY"),
                     https_proxy: inherited("HTTPS_PROXY"),
                     all_proxy: inherited("ALL_PROXY"),
@@ -70,6 +77,7 @@ impl ResolvedEnv {
         Ok(())
     }
 
+    /// Look up an effective environment variable value.
     pub fn get(&self, key: &str) -> Option<&str> {
         match self.changes.get(key) {
             Some(value) => value.as_deref(),
@@ -77,63 +85,28 @@ impl ResolvedEnv {
         }
     }
 
+    /// Return explicit proxy settings if any proxy environment variable was modified.
+    pub fn proxy_settings(&self) -> Option<&ProxySettings> {
+        self.proxy.as_ref()
+    }
+
     /// Keep per-session environment edits on the host when an editor offers a remote terminal.
-    pub(crate) fn requires_host_shell(&self) -> bool {
+    pub fn requires_host_shell(&self) -> bool {
         self.changes.keys().any(|key| key != "OSC7577_TOKEN")
     }
 
+    /// Iterate over all explicitly set/overridden `(key, value)` pairs.
     pub fn values(&self) -> impl Iterator<Item = (String, String)> + '_ {
         self.changes
             .iter()
             .filter_map(|(k, v)| Some((k.clone(), v.clone()?)))
     }
 
+    /// Iterate over all explicitly removed variable names (always includes `OSC7577_TOKEN`).
     pub fn removed(&self) -> impl Iterator<Item = &String> {
         self.changes
             .iter()
             .filter(|(_, v)| v.is_none())
             .map(|(k, _)| k)
-    }
-
-    pub fn transport(&self) -> impl HttpTransport + use<> {
-        let proxy = self.proxy.clone();
-        SessionHttp(
-            async move {
-                tokio::task::spawn_blocking(move || match proxy {
-                    Some(proxy) => ReqwestTransport::with_proxy_config(proxy),
-                    None => ReqwestTransport::new(),
-                })
-                .await
-                .ok()
-                .and_then(Result::ok)
-                .map(Arc::new)
-                .ok_or_else(|| {
-                    TransportError::Network("Could not configure the network connection.".into())
-                })
-            }
-            .boxed()
-            .shared(),
-        )
-    }
-}
-
-// The workspace retains the future. Cancelling the first waiter cannot start a
-// second certificate load while the blocking constructor is still running.
-struct SessionHttp(Shared<BoxFuture<'static, Result<Arc<ReqwestTransport>, TransportError>>>);
-
-impl HttpTransport for SessionHttp {
-    fn send(
-        &self,
-        request: HttpRequest,
-        cancel: CancelToken,
-    ) -> BoxFuture<'_, Result<HttpStreamResponse, TransportError>> {
-        Box::pin(async move {
-            let client = tokio::select! {
-                biased;
-                () = cancel.cancelled() => return Err(TransportError::Aborted),
-                client = self.0.clone() => client?,
-            };
-            client.send(request, cancel).await
-        })
     }
 }

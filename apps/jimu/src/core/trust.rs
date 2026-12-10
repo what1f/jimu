@@ -1,18 +1,10 @@
-use super::config::lock_file;
-use crate::providers::save;
+use crate::providers::{lock_file, save};
+pub use jimu_host::session::project_root;
 use std::{
     collections::BTreeSet,
     fs, io,
     path::{Path, PathBuf},
 };
-
-pub fn project_root(cwd: &Path) -> PathBuf {
-    let cwd = fs::canonicalize(cwd).unwrap_or_else(|_| cwd.to_owned());
-    cwd.ancestors()
-        .find(|p| p.join(".git").exists())
-        .unwrap_or(&cwd)
-        .to_owned()
-}
 
 fn trusted_projects(home: &Path) -> io::Result<BTreeSet<PathBuf>> {
     match fs::read(home.join("trusted_projects.json")) {

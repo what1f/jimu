@@ -4,7 +4,9 @@
 use super::env::ResolvedEnv;
 use futures_util::future::join_all;
 use jimu_ai::{CancelToken, HttpTransport};
-use jimu_kit::{KitSession, McpClient, McpToolRegistrationMode, StdioMcpConfig, StdioMcpTransport};
+use jimu_kit::{KitSession, McpClient, McpToolRegistrationMode};
+#[cfg(all(feature = "stdio", not(target_os = "ios")))]
+use jimu_kit::{StdioMcpConfig, StdioMcpTransport};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -47,7 +49,7 @@ impl From<McpRegistrationPolicy> for McpToolRegistrationMode {
     }
 }
 
-/// Transport-agnostic MCP server configuration used in `~/.jimu/settings.json`,
+/// Transport-agnostic MCP server configuration used in `settings.json`,
 /// `--mcp-config <path>`, `--mcp-server <name>=<spec>`, and ACP `NewSessionRequest.mcpServers`.
 #[derive(Clone, Default, Debug, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -88,7 +90,7 @@ pub struct McpConfigFile {
 /// Origin of a configured MCP server, determining whether failures warn or abort startup.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum McpServerSource {
-    /// Persistent user config from `~/.jimu/settings.json` (bad/unreachable servers warn and skip).
+    /// Persistent user config from settings (bad/unreachable servers warn and skip).
     Settings,
     /// Explicit per-run CLI (`--mcp-config`, `--mcp-server`) or ACP request (fail fast).
     Explicit,
@@ -245,10 +247,7 @@ struct ValidatedServer {
     mode: McpToolRegistrationMode,
 }
 
-pub(super) fn validate_server(
-    name: &str,
-    config: &McpServerConfig,
-) -> Result<String, McpConnectError> {
+pub fn validate_server(name: &str, config: &McpServerConfig) -> Result<String, McpConnectError> {
     let has_command = config
         .command
         .as_deref()
@@ -614,22 +613,30 @@ fn build_mcp_client(
     transport: &Arc<dyn HttpTransport>,
 ) -> Result<McpClient, String> {
     if let Some(command) = config.command.as_deref() {
-        let mut stdio = StdioMcpConfig::new(command);
-        stdio.args.clone_from(&config.args);
-        stdio.env = env.values().chain(config.env.clone()).collect();
-        stdio.remove_env = env
-            .removed()
-            .filter(|k| !config.env.contains_key(*k))
-            .cloned()
-            .collect();
-        stdio.cwd = Some(
-            config
-                .cwd
-                .clone()
-                .unwrap_or_else(|| default_cwd.to_path_buf()),
-        );
-        let child = StdioMcpTransport::spawn(stdio).map_err(|err| err.to_string())?;
-        Ok(McpClient::new(Arc::new(child)))
+        #[cfg(all(feature = "stdio", not(target_os = "ios")))]
+        {
+            let mut stdio = StdioMcpConfig::new(command);
+            stdio.args.clone_from(&config.args);
+            stdio.env = env.values().chain(config.env.clone()).collect();
+            stdio.remove_env = env
+                .removed()
+                .filter(|k| !config.env.contains_key(*k))
+                .cloned()
+                .collect();
+            stdio.cwd = Some(
+                config
+                    .cwd
+                    .clone()
+                    .unwrap_or_else(|| default_cwd.to_path_buf()),
+            );
+            let child = StdioMcpTransport::spawn(stdio).map_err(|err| err.to_string())?;
+            Ok(McpClient::new(Arc::new(child)))
+        }
+        #[cfg(not(all(feature = "stdio", not(target_os = "ios"))))]
+        {
+            let _ = (command, env, default_cwd);
+            Err("stdio MCP servers are not supported on this platform".into())
+        }
     } else if let Some(url) = config.url.as_deref() {
         let headers = config
             .headers

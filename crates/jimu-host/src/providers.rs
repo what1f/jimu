@@ -1,5 +1,5 @@
-//! Global provider presets, `~/.jimu/providers.json` configuration, and `~/.jimu/auth.json`
-//! credential management shared across TUI, ACP, RPC, and one-shot (`-p`) modes.
+//! Global provider presets, `providers.json` configuration, and `auth.json`
+//! credential management shared across hosts.
 
 use futures_util::stream::{self, StreamExt};
 use jimu_ai::{
@@ -111,9 +111,9 @@ pub fn preset(id: &str) -> Option<&'static ProviderPreset> {
 
 #[derive(Clone)]
 pub struct ProviderStoreConfig {
-    pub env: crate::core::env::ResolvedEnv,
+    pub env: crate::env::ResolvedEnv,
     pub settings_model: Option<String>,
-    pub jimu_home: PathBuf,
+    pub store_dir: PathBuf,
     pub provider: Option<String>,
     pub model: Option<String>,
     pub api: Option<ApiKind>,
@@ -125,18 +125,18 @@ pub struct ProviderStoreConfig {
 }
 
 #[derive(Clone, Default, Deserialize, Serialize)]
-pub(crate) struct Secrets {
-    pub(crate) codex: Option<CodexCredentials>,
+pub struct Secrets {
+    pub codex: Option<CodexCredentials>,
     #[serde(default)]
-    pub(crate) codex_signed_out: bool,
+    pub codex_signed_out: bool,
     #[serde(default)]
-    pub(crate) headers: BTreeMap<String, ProviderSecret>,
+    pub headers: BTreeMap<String, ProviderSecret>,
 }
 
 #[derive(Clone, Deserialize, Serialize)]
-pub(crate) struct ProviderSecret {
-    pub(crate) origin: String,
-    pub(crate) headers: Headers,
+pub struct ProviderSecret {
+    pub origin: String,
+    pub headers: Headers,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -178,7 +178,7 @@ fn is_false(value: &bool) -> bool {
     !*value
 }
 
-/// On-disk entry inside `~/.jimu/providers.json`.
+/// On-disk entry inside `providers.json`.
 ///
 /// For built-in presets (`anthropic`, `openai`, `openai-codex`, `google`, `deepseek`, `openrouter`),
 /// both `api` and `base_url` are optional and inherit the preset defaults.
@@ -204,7 +204,7 @@ pub struct ProviderRoute {
     pub disabled: bool,
 }
 
-/// Validated, preset-merged route loaded from `~/.jimu/providers.json`.
+/// Validated, preset-merged route loaded from `providers.json`.
 #[derive(Clone, Debug)]
 pub struct ResolvedRoute {
     pub discover_models: bool,
@@ -262,8 +262,9 @@ pub fn save(path: &Path, value: &impl Serialize) -> std::io::Result<()> {
     Ok(())
 }
 
-fn lock_credentials(home: &Path) -> std::io::Result<File> {
-    fs::create_dir_all(home)?;
+/// Acquire an exclusive advisory lock file (`0600` on Unix) inside `dir`.
+pub fn lock_file(dir: &Path, name: &str) -> std::io::Result<File> {
+    fs::create_dir_all(dir)?;
     let mut options = fs::OpenOptions::new();
     options.create(true).truncate(false).read(true).write(true);
     #[cfg(unix)]
@@ -271,12 +272,16 @@ fn lock_credentials(home: &Path) -> std::io::Result<File> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let lock = options.open(home.join("auth.lock"))?;
+    let lock = options.open(dir.join(name))?;
     lock.lock()?;
     Ok(lock)
 }
 
-fn codex_fallback(env: &crate::core::env::ResolvedEnv) -> Option<CodexCredentials> {
+fn lock_credentials(dir: &Path) -> std::io::Result<File> {
+    lock_file(dir, "auth.lock")
+}
+
+fn codex_fallback(env: &crate::env::ResolvedEnv) -> Option<CodexCredentials> {
     let home = env.get("CODEX_HOME").map(PathBuf::from).or_else(|| {
         env.get("HOME")
             .or_else(|| env.get("USERPROFILE"))
@@ -289,10 +294,7 @@ fn codex_fallback(env: &crate::core::env::ResolvedEnv) -> Option<CodexCredential
         .ok()
 }
 
-pub(crate) fn usable_codex(
-    secrets: &Secrets,
-    env: &crate::core::env::ResolvedEnv,
-) -> Option<CodexCredentials> {
+pub fn usable_codex(secrets: &Secrets, env: &crate::env::ResolvedEnv) -> Option<CodexCredentials> {
     if let Some(creds) = &secrets.codex {
         return (!creds.access_token.is_empty()
             && (!creds.is_expiring_within(now_ms(), 0) || creds.refresh_token.is_some()))
@@ -383,7 +385,7 @@ impl ProviderStore {
         }
     }
 
-    pub(crate) fn with_config(&self, config: ProviderStoreConfig) -> Self {
+    pub fn with_config(&self, config: ProviderStoreConfig) -> Self {
         Self {
             config,
             refresh: self.refresh.clone(),
@@ -397,21 +399,21 @@ impl ProviderStore {
     }
 
     pub fn auth_path(&self) -> PathBuf {
-        self.config.jimu_home.join("auth.json")
+        self.config.store_dir.join("auth.json")
     }
 
     pub fn providers_path(&self) -> PathBuf {
-        self.config.jimu_home.join("providers.json")
+        self.config.store_dir.join("providers.json")
     }
 
-    pub(crate) fn secrets(&self) -> Secrets {
+    pub fn secrets(&self) -> Secrets {
         read_optional(&self.auth_path())
             .ok()
             .flatten()
             .unwrap_or_default()
     }
 
-    /// Load `~/.jimu/providers.json` entry-by-entry so one invalid provider does not discard valid
+    /// Load `providers.json` entry-by-entry so one invalid provider does not discard valid
     /// entries, returning all valid resolved routes plus human-readable warnings.
     pub fn load_routes_with_warnings(&self) -> (BTreeMap<String, ResolvedRoute>, Vec<String>) {
         let path = self.providers_path();
@@ -619,7 +621,7 @@ impl ProviderStore {
         self.env_candidate(id, routes)
     }
 
-    pub(crate) fn has_key(
+    pub fn has_key(
         &self,
         id: &str,
         routes: &BTreeMap<String, ResolvedRoute>,
@@ -669,11 +671,7 @@ impl ProviderStore {
         redact_value(value, &self.redactions.read().unwrap(), false);
     }
 
-    pub(crate) fn remember_secrets(
-        &self,
-        routes: &BTreeMap<String, ResolvedRoute>,
-        secrets: &Secrets,
-    ) {
+    pub fn remember_secrets(&self, routes: &BTreeMap<String, ResolvedRoute>, secrets: &Secrets) {
         let mut values: Vec<String> = self
             .ids(routes)
             .iter()
@@ -767,7 +765,7 @@ impl ProviderStore {
             return Some(self.build_model(provider, first.id(), preset(provider), Some(route)));
         }
 
-        // No CLI model/provider: honor saved user default in `~/.jimu/settings.json` when still
+        // No CLI model/provider: honor saved user default in settings when still
         // valid and enabled, otherwise fall back to the first enabled provider with configured
         // models (preferring one with active credentials).
         if let Some(saved_key) = self.config.settings_model.as_deref()
@@ -848,7 +846,7 @@ impl ProviderStore {
         models
     }
 
-    /// Return all selectable models declared in `~/.jimu/providers.json` (plus any explicit CLI
+    /// Return all selectable models declared in `providers.json` (plus any explicit CLI
     /// `-m` model). Never injects hardcoded built-in models.
     pub fn models(&self) -> Vec<Model> {
         let routes = self.routes();
@@ -920,7 +918,7 @@ impl ProviderStore {
         None
     }
 
-    pub(crate) fn build_model(
+    pub fn build_model(
         &self,
         provider: &str,
         id: &str,
@@ -1052,7 +1050,7 @@ impl ProviderStore {
         self.remember_secrets(routes, &secrets);
         if model.id.trim().is_empty() {
             return Err(
-                "No model configured. Pass --provider <id> -m <model>, use /model, or add models to ~/.jimu/providers.json."
+                "No model configured. Pass --provider <id> -m <model>, use /model, or add models to providers.json."
                     .into(),
             );
         }
@@ -1135,7 +1133,7 @@ impl ProviderStore {
             guard = self.refresh.lock() => guard,
             () = cancel.cancelled() => return None,
         };
-        let home = self.config.jimu_home.clone();
+        let home = self.config.store_dir.clone();
         let lock_task = tokio::task::spawn_blocking(move || lock_credentials(&home));
         let _updates = tokio::select! {
             res = lock_task => res.ok()?.ok()?,
@@ -1168,7 +1166,7 @@ impl ProviderStore {
 
     pub async fn logout(&self) -> Result<(), String> {
         let _refresh = self.refresh.lock().await;
-        let _updates = lock_credentials(&self.config.jimu_home)
+        let _updates = lock_credentials(&self.config.store_dir)
             .map_err(|_| "Could not update saved credentials.".to_string())?;
         let mut secrets: Secrets = read_optional(&self.auth_path())
             .map_err(|_| "Could not open saved credentials.".to_string())?
@@ -1184,7 +1182,7 @@ impl ProviderStore {
         route: Option<ProviderRoute>,
         headers: Headers,
     ) -> Result<(), ProviderUpdateError> {
-        let _updates = lock_credentials(&self.config.jimu_home).map_err(|_| {
+        let _updates = lock_credentials(&self.config.store_dir).map_err(|_| {
             ProviderUpdateError::Failed("Could not update saved credentials.".into())
         })?;
         let mut raw_routes: BTreeMap<String, Value> =
@@ -1282,7 +1280,7 @@ pub fn clamp_thinking_level_for_model(
     current
 }
 
-/// Shared `StreamProvider` decorator that resolves `~/.jimu/providers.json` routes, credentials,
+/// Shared `StreamProvider` decorator that resolves `providers.json` routes, credentials,
 /// and custom headers before delegating to the underlying HTTP stream client.
 pub struct AuthStreamProvider {
     pub store: Arc<ProviderStore>,

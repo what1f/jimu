@@ -5,24 +5,21 @@ pub mod status_line;
 pub mod themes;
 use crate::session::HostConnections;
 use crate::{
+    approval::{ApprovalBroker, ApprovalDecision, ToolApprovalRequest, UnifiedApprovalMiddleware},
     config::save_preference,
-    hooks::{HookPermissionOverride, HookRuntime, PermissionRequestDecision},
+    hooks::HookRuntime,
     providers::{clamp_thinking_level_for_model, model_key},
     session::{
         BuiltWorkspaceTools, HostConfig, SessionOpenOverrides, apply_session_model_on_open,
-        canonical_jsonl_path, paths_same_dir, reload_session_extensions,
+        canonical_jsonl_path, paths_same_dir, reload_session_extensions, rename_session,
         resolve_existing_session_cwd, resolve_model_metadata, scan_session_records,
-        update_session_title,
     },
-    tools::{
-        PermissionMode, ToolPermissionClass, classify_tool_permission, tool_requires_approval,
-    },
+    tools::PermissionMode,
     tui::status_line::{
         ModelTokenUsage, StatusLinePerformance, StatusLineRunner, StatusLineSnapshot,
     },
 };
-use jimu_agent::{AgentMiddleware, BeforeToolCallCtx, BeforeToolCallResult};
-use jimu_ai::{BoxFuture, CancelToken};
+use jimu_ai::{BoxFuture, CancelToken, ServerToolApproval};
 use jimu_kit::KitSession;
 #[cfg(not(target_os = "ios"))]
 use jimu_kit::SkillWatcher;
@@ -44,7 +41,7 @@ use jimu_tui::{
 };
 use ratatui::{style::Color, text::Line};
 use std::{
-    collections::{BTreeMap, HashSet},
+    collections::BTreeMap,
     ffi::OsString,
     fs,
     path::{Path, PathBuf},
@@ -150,133 +147,47 @@ impl PermissionModeCap for SharedPermissionMode {
     }
 }
 
-/// Per-session permission middleware supporting live `/permissions` and `Shift+Tab` switching
-/// while keeping "always allow" grants scoped to the active session.
-struct DynamicPermissionMiddleware {
-    mode: Arc<Mutex<PermissionMode>>,
-    enabled_builtins: Arc<HashSet<String>>,
-    hook_runtime: Arc<HookRuntime>,
-    approval: JimuApprovalMiddleware,
+/// Thin TUI [`ApprovalBroker`] forwarding interactive approval prompts into [`JimuApprovalMiddleware`].
+struct TuiApprovalBroker {
+    inner: JimuApprovalMiddleware,
 }
 
-impl DynamicPermissionMiddleware {
-    fn new(
-        mode: Arc<Mutex<PermissionMode>>,
-        enabled_builtins: Arc<HashSet<String>>,
-        hook_runtime: Arc<HookRuntime>,
-        sink: JimuInteractionSink,
-    ) -> Self {
-        let approval = JimuApprovalMiddleware::new(sink, |_| true);
+impl TuiApprovalBroker {
+    fn new(sink: JimuInteractionSink) -> Self {
         Self {
-            mode,
-            enabled_builtins,
-            hook_runtime,
-            approval,
+            inner: JimuApprovalMiddleware::new(sink, |_| true),
         }
     }
+}
 
-    fn needs_approval(&self, ctx: &BeforeToolCallCtx<'_>) -> bool {
-        match self
-            .hook_runtime
-            .permission_overrides()
-            .take(&ctx.tool_call.id)
-        {
-            Some(HookPermissionOverride::Allow) => false,
-            Some(HookPermissionOverride::Ask) => true,
-            None => {
-                let current = *self.mode.lock().unwrap_or_else(|e| e.into_inner());
-                let name = ctx.tool_call.name.as_str();
-                if matches!(classify_tool_permission(name), ToolPermissionClass::Gateway) {
-                    false
-                } else if self.enabled_builtins.contains(name) {
-                    tool_requires_approval(name, current)
-                } else {
-                    !matches!(current, PermissionMode::BypassPermissions)
+impl ApprovalBroker for TuiApprovalBroker {
+    fn approve_tool<'a>(
+        &'a self,
+        req: ToolApprovalRequest<'a>,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, ApprovalDecision> {
+        Box::pin(async move {
+            if self.inner.ask_tool(req.tool_name, req.args, cancel).await {
+                ApprovalDecision::Allow
+            } else {
+                ApprovalDecision::Deny {
+                    reason: Some("Permission denied".into()),
+                    interrupt: false,
                 }
             }
-        }
-    }
-}
-
-impl AgentMiddleware for DynamicPermissionMiddleware {
-    fn approve_server_tool<'a>(
-        &'a self,
-        request: &'a jimu_ai::ServerToolApproval,
-        cancel: CancelToken,
-    ) -> BoxFuture<'a, Option<bool>> {
-        Box::pin(async move {
-            let input = serde_json::from_str::<serde_json::Value>(&request.arguments)
-                .unwrap_or_else(|_| serde_json::Value::String(request.arguments.clone()));
-            match self
-                .hook_runtime
-                .run_permission_request(&request.name, &request.id, &input, cancel.clone())
-                .await
-            {
-                PermissionRequestDecision::Allow { .. } => return Some(true),
-                PermissionRequestDecision::Deny { .. } => return Some(false),
-                PermissionRequestDecision::Ask => {}
-            }
-            self.hook_runtime
-                .run_notification(
-                    "permission_prompt",
-                    &format!(
-                        "Approval required for remote tool `{} / {}`",
-                        request.server_label, request.name
-                    ),
-                    Some("Permission Required"),
-                    cancel.clone(),
-                )
-                .await;
-            self.approval.approve_server_tool(request, cancel).await
         })
     }
 
-    fn before_tool_call<'a>(
+    fn approve_server_tool<'a>(
         &'a self,
-        ctx: BeforeToolCallCtx<'a>,
+        request: &'a ServerToolApproval,
+        parsed_args: &'a serde_json::Value,
         cancel: CancelToken,
-    ) -> BoxFuture<'a, Option<BeforeToolCallResult>> {
+    ) -> BoxFuture<'a, bool> {
         Box::pin(async move {
-            if !self.needs_approval(&ctx) {
-                return None;
-            }
-            match self
-                .hook_runtime
-                .run_permission_request(
-                    &ctx.tool_call.name,
-                    &ctx.tool_call.id,
-                    ctx.args,
-                    cancel.clone(),
-                )
+            self.inner
+                .ask_server_tool(request, parsed_args, cancel)
                 .await
-            {
-                PermissionRequestDecision::Allow { updated_input } => {
-                    return updated_input.map(|args| BeforeToolCallResult {
-                        block: false,
-                        reason: None,
-                        terminate: false,
-                        args_override: Some(args),
-                    });
-                }
-                PermissionRequestDecision::Deny { message, interrupt } => {
-                    return Some(BeforeToolCallResult {
-                        block: true,
-                        reason: Some(message),
-                        terminate: interrupt,
-                        args_override: None,
-                    });
-                }
-                PermissionRequestDecision::Ask => {}
-            }
-            self.hook_runtime
-                .run_notification(
-                    "permission_prompt",
-                    &format!("Approval required for tool `{}`", ctx.tool_call.name),
-                    Some("Permission Required"),
-                    cancel.clone(),
-                )
-                .await;
-            self.approval.before_tool_call(ctx, cancel).await
         })
     }
 }
@@ -684,26 +595,18 @@ impl SlashCommand for RenameCommand {
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
                 .clone();
-            let title = match session.set_session_name(trimmed) {
-                Ok(title) => title,
-                Err(err) => {
-                    ctx.controller
-                        .push_notice(NoticeLevel::Error, err.to_string());
-                    return;
-                }
-            };
-            if let Some(path) = self
+            let transcript_path = self
                 .transcript_path
                 .read()
                 .unwrap_or_else(|e| e.into_inner())
-                .clone()
-            {
-                let session_id = session.session_id();
-                if let Err(err) = update_session_title(&path, &session_id, &title) {
+                .clone();
+            let title = match rename_session(&session, transcript_path.as_deref(), trimmed) {
+                Ok(title) => title,
+                Err(err) => {
                     ctx.controller.push_notice(NoticeLevel::Error, err);
                     return;
                 }
-            }
+            };
             ctx.controller
                 .push_notice(NoticeLevel::Info, format!("Session renamed: {title}"));
             ctx.controller.request_redraw();
@@ -742,20 +645,14 @@ impl SessionTemplate {
                 .unwrap_or_else(|| connections.provider_store.unconfigured_placeholder_model()),
         );
         opts.store = store;
-        let enabled_builtins = Arc::new(
-            crate::tools::ALL_BUILTIN_TOOL_NAMES
-                .iter()
-                .filter(|name| host.tools.is_enabled(name))
-                .map(|s| (*s).to_owned())
-                .collect(),
-        );
-        opts.middlewares
-            .push(Arc::new(DynamicPermissionMiddleware::new(
+        opts.middlewares.push(Arc::new(
+            UnifiedApprovalMiddleware::new(
                 self.shared_mode.clone(),
-                enabled_builtins,
-                Arc::clone(&self.hook_runtime),
-                self.sink.clone(),
-            )));
+                Arc::new(TuiApprovalBroker::new(self.sink.clone())),
+                Some(Arc::clone(&self.hook_runtime)),
+            )
+            .with_builtin_names(Arc::new(host.tools.enabled_names())),
+        ));
         let requested_model = opts.model.clone();
         let opened = host.open_session(
             connections.provider.clone(),

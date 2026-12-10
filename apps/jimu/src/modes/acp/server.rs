@@ -3,10 +3,11 @@ use crate::acp::{
     auth::Auth,
     rpc::{Peer, Result, encode, failed, invalid, params},
     schema::v1 as acp,
-    session::{self, Metadata, Mode, Session, Sessions, branch},
+    session::{self, Metadata, Session, Sessions, branch, mode_state},
     turn,
 };
 use crate::session::HostConfig;
+use crate::tools::PermissionMode;
 use base64::Engine;
 use jimu_ai::{CancelToken, HttpTransport, StreamProvider};
 use serde::Deserialize;
@@ -22,7 +23,7 @@ pub struct AcpServer {
     catalog: Mutex<Option<crate::providers::CatalogRefresh>>,
     pub(crate) config: HostConfig,
     pub(crate) auth: Arc<Auth>,
-    pub(crate) mode: Mode,
+    pub(crate) mode: PermissionMode,
     pub(crate) sessions: Arc<Sessions>,
     pub(crate) transport: Arc<dyn HttpTransport>,
     pub(crate) provider: Arc<dyn StreamProvider>,
@@ -70,7 +71,8 @@ impl AcpServer {
         shared_sessions: Option<Arc<Sessions>>,
         parent_auth: Option<&Auth>,
     ) -> std::result::Result<Self, String> {
-        let mode = Mode::parse(&config.initial_mode).ok_or("Unknown session mode.")?;
+        let mode =
+            PermissionMode::parse(&config.initial_mode).map_err(|_| "Unknown session mode.")?;
         let transport =
             crate::session::build_http_transport(config.transport_override.clone(), &config.env);
         let auth = Arc::new(Auth::new(&config, parent_auth));
@@ -333,7 +335,7 @@ impl Connection {
                 let meta = session.metadata();
                 encode(
                     acp::NewSessionResponse::new(session.bridge.id.clone())
-                        .modes(meta.mode.state())
+                        .modes(mode_state(meta.mode))
                         .config_options(meta.options(&session.workspace.auth, &caps)),
                 )
             }
@@ -352,7 +354,7 @@ impl Connection {
                 let meta = session.metadata();
                 encode(
                     acp::LoadSessionResponse::new()
-                        .modes(meta.mode.state())
+                        .modes(mode_state(meta.mode))
                         .config_options(meta.options(&session.workspace.auth, &caps)),
                 )
             }
@@ -371,7 +373,7 @@ impl Connection {
                 let meta = session.metadata();
                 encode(
                     acp::ResumeSessionResponse::new()
-                        .modes(meta.mode.state())
+                        .modes(mode_state(meta.mode))
                         .config_options(meta.options(&session.workspace.auth, &caps)),
                 )
             }
@@ -393,7 +395,7 @@ impl Connection {
                 let meta = session.metadata();
                 encode(
                     acp::ForkSessionResponse::new(session.bridge.id.clone())
-                        .modes(meta.mode.state())
+                        .modes(mode_state(meta.mode))
                         .config_options(meta.options(&session.workspace.auth, &caps)),
                 )
             }
@@ -414,7 +416,7 @@ impl Connection {
                 };
                 encode(
                     acp::SessionOptionsResponse::new()
-                        .modes(meta.mode.state())
+                        .modes(mode_state(meta.mode))
                         .config_options(meta.options(&workspace.auth, &caps)),
                 )
             }
@@ -639,6 +641,7 @@ impl Connection {
                 match valid {
                     Ok(()) => {
                         let session = Arc::new(session);
+                        session.start_background_wakeup();
                         self.live
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -749,6 +752,7 @@ impl Connection {
                     current.shutdown().await;
                 }
                 let opened = Arc::new(opened);
+                opened.start_background_wakeup();
                 self.live.lock().unwrap().insert(id.into(), opened.clone());
                 Ok(opened)
             }

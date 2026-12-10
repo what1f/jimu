@@ -19,6 +19,7 @@ mod image_util;
 #[cfg(all(feature = "monitor", not(target_os = "ios")))]
 mod monitor;
 mod override_spec;
+mod permission;
 #[cfg(feature = "fs")]
 mod read;
 #[cfg(feature = "patch")]
@@ -54,6 +55,10 @@ pub use image_util::ImageProcessConfig;
 pub use monitor::{MonitorConfig, MonitorManager, MonitorTool, RunningMonitorInfo};
 pub use override_spec::{
     DescriptionOverride, OverriddenTool, ToolDefinitionOverride, wrap_tool_with_override,
+};
+pub use permission::{
+    PLAN_MODE_DENIAL_MESSAGE, PermissionMode, ToolPermissionClass, classify_tool_permission,
+    tool_blocked_in_plan, tool_requires_approval,
 };
 #[cfg(feature = "fs")]
 pub use read::ReadTool;

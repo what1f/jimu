@@ -2,7 +2,11 @@
 
 pub mod core;
 pub mod modes;
-pub use core::{command_tools, config, docs, hooks, mcp, prompt, providers, session, tools};
+#[cfg(not(target_os = "ios"))]
+pub use core::subprocess;
+pub use core::{
+    approval, command_tools, config, docs, env, hooks, mcp, prompt, providers, session, tools,
+};
 pub use modes::acp;
 #[cfg(feature = "tui")]
 pub use modes::tui;

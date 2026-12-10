@@ -18,11 +18,9 @@
 //!   `PostToolUseFailure`).
 //! - Any other non-zero exit code: non-blocking error logged and recorded without aborting the turn.
 
-use crate::core::{
-    env::ResolvedEnv,
-    subprocess::{ShellRunOptions, run_shell_command},
-    trust::project_root,
-};
+#[cfg(not(target_os = "ios"))]
+use crate::subprocess::{ShellRunOptions, run_shell_command};
+use crate::{env::ResolvedEnv, session::project_root};
 use bytes::Bytes;
 use futures_util::StreamExt;
 use jimu_agent::{
@@ -920,69 +918,92 @@ async fn execute_handler(
     let timeout_ms = handler.timeout_ms();
     match handler {
         HookHandlerConfig::Command { command, .. } => {
-            let Ok(input_bytes) = serde_json::to_vec(payload) else {
-                return HookOutcome::NonBlockingError("failed to serialize hook payload".into());
-            };
-            let cwd_str = cwd.to_string_lossy().into_owned();
-            let project_str = project_dir.to_string_lossy().into_owned();
-            let env_file_str = env_file.map(|p| p.to_string_lossy().into_owned());
-            let mut extra_env: Vec<(&str, &str)> = vec![
-                ("JIMU_HOOK_EVENT", event_name),
-                ("JIMU_CWD", cwd_str.as_str()),
-                ("JIMU_PROJECT_DIR", project_str.as_str()),
-                ("CLAUDE_PROJECT_DIR", project_str.as_str()),
-                ("JIMU_SESSION_ID", session_id),
-            ];
-            if let Some(path_str) = env_file_str.as_deref() {
-                extra_env.push(("JIMU_ENV_FILE", path_str));
-                extra_env.push(("CLAUDE_ENV_FILE", path_str));
-            }
-            match run_shell_command(
-                ShellRunOptions {
-                    command,
-                    cwd,
-                    env,
-                    extra_env: &extra_env,
-                    stdin: &input_bytes,
-                    timeout_ms,
-                    max_stdout_bytes: MAX_HOOK_OUTPUT_BYTES,
-                    max_stderr_bytes: MAX_HOOK_OUTPUT_BYTES,
-                    capture_stderr: true,
-                },
-                cancel,
-            )
-            .await
+            #[cfg(target_os = "ios")]
             {
-                Ok(out) => {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    match out.exit_code {
-                        0 => parse_hook_stdout(event_name, command, &stdout),
-                        2 => {
-                            let reason = if !stderr.trim().is_empty() {
-                                stderr.trim().to_owned()
-                            } else if !stdout.trim().is_empty() {
-                                stdout.trim().to_owned()
-                            } else {
-                                format!("Blocked by {event_name} hook")
-                            };
-                            HookOutcome::Blocked(reason)
-                        }
-                        code => {
-                            let detail = stderr.trim();
-                            HookOutcome::NonBlockingError(if detail.is_empty() {
-                                format!("{event_name} hook `{command}` exited with status {code}")
-                            } else {
-                                format!(
-                                    "{event_name} hook `{command}` exited with status {code}: {detail}"
-                                )
-                            })
+                let _ = (
+                    command,
+                    env,
+                    cwd,
+                    project_dir,
+                    session_id,
+                    event_name,
+                    payload,
+                    env_file,
+                    timeout_ms,
+                    cancel,
+                );
+                HookOutcome::NonBlockingError("command hooks are not supported on iOS".to_owned())
+            }
+            #[cfg(not(target_os = "ios"))]
+            {
+                let Ok(input_bytes) = serde_json::to_vec(payload) else {
+                    return HookOutcome::NonBlockingError(
+                        "failed to serialize hook payload".into(),
+                    );
+                };
+                let cwd_str = cwd.to_string_lossy().into_owned();
+                let project_str = project_dir.to_string_lossy().into_owned();
+                let env_file_str = env_file.map(|p| p.to_string_lossy().into_owned());
+                let mut extra_env: Vec<(&str, &str)> = vec![
+                    ("JIMU_HOOK_EVENT", event_name),
+                    ("JIMU_CWD", cwd_str.as_str()),
+                    ("JIMU_PROJECT_DIR", project_str.as_str()),
+                    ("CLAUDE_PROJECT_DIR", project_str.as_str()),
+                    ("JIMU_SESSION_ID", session_id),
+                ];
+                if let Some(path_str) = env_file_str.as_deref() {
+                    extra_env.push(("JIMU_ENV_FILE", path_str));
+                    extra_env.push(("CLAUDE_ENV_FILE", path_str));
+                }
+                match run_shell_command(
+                    ShellRunOptions {
+                        command,
+                        cwd,
+                        env,
+                        extra_env: &extra_env,
+                        stdin: &input_bytes,
+                        timeout_ms,
+                        max_stdout_bytes: MAX_HOOK_OUTPUT_BYTES,
+                        max_stderr_bytes: MAX_HOOK_OUTPUT_BYTES,
+                        capture_stderr: true,
+                    },
+                    cancel,
+                )
+                .await
+                {
+                    Ok(out) => {
+                        let stdout = String::from_utf8_lossy(&out.stdout);
+                        let stderr = String::from_utf8_lossy(&out.stderr);
+                        match out.exit_code {
+                            0 => parse_hook_stdout(event_name, command, &stdout),
+                            2 => {
+                                let reason = if !stderr.trim().is_empty() {
+                                    stderr.trim().to_owned()
+                                } else if !stdout.trim().is_empty() {
+                                    stdout.trim().to_owned()
+                                } else {
+                                    format!("Blocked by {event_name} hook")
+                                };
+                                HookOutcome::Blocked(reason)
+                            }
+                            code => {
+                                let detail = stderr.trim();
+                                HookOutcome::NonBlockingError(if detail.is_empty() {
+                                    format!(
+                                        "{event_name} hook `{command}` exited with status {code}"
+                                    )
+                                } else {
+                                    format!(
+                                        "{event_name} hook `{command}` exited with status {code}: {detail}"
+                                    )
+                                })
+                            }
                         }
                     }
+                    Err(err) => HookOutcome::NonBlockingError(format!(
+                        "{event_name} hook `{command}` failed: {err}"
+                    )),
                 }
-                Err(err) => HookOutcome::NonBlockingError(format!(
-                    "{event_name} hook `{command}` failed: {err}"
-                )),
             }
         }
         HookHandlerConfig::Http { url, headers, .. } => {
@@ -1416,7 +1437,7 @@ impl AgentMiddleware for HookRuntime {
                         "<system-reminder>\n{}\n</system-reminder>",
                         reminders.join("\n\n")
                     ),
-                    crate::core::providers::now_ms(),
+                    crate::providers::now_ms(),
                 ))));
             }
             if let Some(feedback) = self
@@ -1427,7 +1448,7 @@ impl AgentMiddleware for HookRuntime {
             {
                 messages.push(AgentMessage::Llm(Message::User(UserMessage::text(
                     feedback,
-                    crate::core::providers::now_ms(),
+                    crate::providers::now_ms(),
                 ))));
             }
             messages

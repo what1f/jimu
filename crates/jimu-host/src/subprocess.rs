@@ -4,7 +4,7 @@
 //! commands never steal the TUI controlling terminal, strips `OSC7577_TOKEN`, bounds captured
 //! stdout/stderr bytes, and kills the entire process group on timeout, cancellation, or drop.
 
-use crate::core::env::ResolvedEnv;
+use crate::env::ResolvedEnv;
 use jimu_ai::CancelToken;
 use std::{path::Path, process::Stdio, time::Duration};
 use tokio::{

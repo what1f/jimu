@@ -4,10 +4,9 @@
 //! `stdin`, and reads the tool output from `stdout` (accepting either plain text or a structured
 //! JSON tool-result object).
 
-use crate::core::{
-    env::ResolvedEnv,
-    subprocess::{ShellRunOptions, run_shell_command},
-};
+use crate::env::ResolvedEnv;
+#[cfg(not(target_os = "ios"))]
+use crate::subprocess::{ShellRunOptions, run_shell_command};
 use jimu_agent::{AgentTool, AgentToolResult, ToolExecutionMode, ToolProgressCallback};
 use jimu_ai::{BoxFuture, CancelToken, ContentPart, ImageContent, TextContent, ToolDefinition};
 use serde::{Deserialize, Serialize};
@@ -106,7 +105,7 @@ pub fn build_command_tools(
         let exec_cwd = match cfg.cwd.as_deref() {
             Some(raw) if !raw.trim().is_empty() => {
                 let base = cfg.base_dir.as_deref().unwrap_or(workspace_cwd);
-                super::session::expand_user_path(Path::new(raw), base)
+                crate::session::expand_user_path(Path::new(raw), base)
             }
             _ => workspace_cwd.to_path_buf(),
         };
@@ -223,64 +222,75 @@ impl AgentTool for CommandTool {
         _on_update: ToolProgressCallback,
     ) -> BoxFuture<'_, Result<AgentToolResult, String>> {
         Box::pin(async move {
-            let input_bytes = serde_json::to_vec(&args)
-                .map_err(|err| format!("failed to serialize tool arguments: {err}"))?;
-            let cwd_str = self.cwd.to_string_lossy().into_owned();
-            let extra_env = [
-                ("JIMU_TOOL_NAME", self.name.as_str()),
-                ("JIMU_TOOL_CALL_ID", tool_call_id.as_str()),
-                ("JIMU_CWD", cwd_str.as_str()),
-            ];
-
-            let output = run_shell_command(
-                ShellRunOptions {
-                    command: &self.command,
-                    cwd: &self.cwd,
-                    env: &self.env,
-                    extra_env: &extra_env,
-                    stdin: &input_bytes,
-                    timeout_ms: self.timeout_ms,
-                    max_stdout_bytes: MAX_COMMAND_TOOL_OUTPUT_BYTES,
-                    max_stderr_bytes: MAX_COMMAND_TOOL_OUTPUT_BYTES,
-                    capture_stderr: true,
-                },
-                cancel,
-            )
-            .await
-            .map_err(|err| format!("command tool `{}` failed: {err}", self.name))?;
-
-            let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
-            if output.stdout_truncated {
-                stdout.push_str("\n[output truncated]");
+            #[cfg(target_os = "ios")]
+            {
+                let _ = (tool_call_id, args, cancel);
+                Err(format!(
+                    "command tool `{}` is not supported on iOS",
+                    self.name
+                ))
             }
-            let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
-            if output.stderr_truncated {
-                stderr.push_str("\n[stderr truncated]");
-            }
+            #[cfg(not(target_os = "ios"))]
+            {
+                let input_bytes = serde_json::to_vec(&args)
+                    .map_err(|err| format!("failed to serialize tool arguments: {err}"))?;
+                let cwd_str = self.cwd.to_string_lossy().into_owned();
+                let extra_env = [
+                    ("JIMU_TOOL_NAME", self.name.as_str()),
+                    ("JIMU_TOOL_CALL_ID", tool_call_id.as_str()),
+                    ("JIMU_CWD", cwd_str.as_str()),
+                ];
 
-            if output.exit_code != 0 {
-                let mut msg = format!(
-                    "Command tool `{}` exited with status {}",
-                    self.name, output.exit_code
-                );
-                if !stderr.trim().is_empty() {
-                    msg.push_str("\nstderr:\n");
-                    msg.push_str(stderr.trim_end());
+                let output = run_shell_command(
+                    ShellRunOptions {
+                        command: &self.command,
+                        cwd: &self.cwd,
+                        env: &self.env,
+                        extra_env: &extra_env,
+                        stdin: &input_bytes,
+                        timeout_ms: self.timeout_ms,
+                        max_stdout_bytes: MAX_COMMAND_TOOL_OUTPUT_BYTES,
+                        max_stderr_bytes: MAX_COMMAND_TOOL_OUTPUT_BYTES,
+                        capture_stderr: true,
+                    },
+                    cancel,
+                )
+                .await
+                .map_err(|err| format!("command tool `{}` failed: {err}", self.name))?;
+
+                let mut stdout = String::from_utf8_lossy(&output.stdout).into_owned();
+                if output.stdout_truncated {
+                    stdout.push_str("\n[output truncated]");
                 }
-                if !stdout.trim().is_empty() {
-                    msg.push_str("\nstdout:\n");
-                    msg.push_str(stdout.trim_end());
+                let mut stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+                if output.stderr_truncated {
+                    stderr.push_str("\n[stderr truncated]");
                 }
-                return Ok(AgentToolResult {
-                    content: vec![ContentPart::Text(TextContent::plain(msg))],
-                    details: Value::Null,
-                    structured_content: None,
-                    is_error: true,
-                    terminate: false,
-                });
-            }
 
-            Ok(parse_stdout_result(&stdout, &stderr))
+                if output.exit_code != 0 {
+                    let mut msg = format!(
+                        "Command tool `{}` exited with status {}",
+                        self.name, output.exit_code
+                    );
+                    if !stderr.trim().is_empty() {
+                        msg.push_str("\nstderr:\n");
+                        msg.push_str(stderr.trim_end());
+                    }
+                    if !stdout.trim().is_empty() {
+                        msg.push_str("\nstdout:\n");
+                        msg.push_str(stdout.trim_end());
+                    }
+                    return Ok(AgentToolResult {
+                        content: vec![ContentPart::Text(TextContent::plain(msg))],
+                        details: Value::Null,
+                        structured_content: None,
+                        is_error: true,
+                        terminate: false,
+                    });
+                }
+
+                Ok(parse_stdout_result(&stdout, &stderr))
+            }
         })
     }
 }
