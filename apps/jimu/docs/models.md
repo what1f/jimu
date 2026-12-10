@@ -106,7 +106,12 @@ Configure custom providers, local model servers (such as Magpie, Ollama, or LM S
   - `google-generative-ai`
 - `base_url` — Optional for built-in presets; required for active custom providers.
 - `api_key_env` — Optional environment variable name for this provider's API key. If omitted, custom provider `<name>` automatically looks up `<NAME>_API_KEY`.
-- `models` — List of model IDs (strings) or model objects with optional `name`, `context_window`, `max_output_tokens`, `supports_images`, and `thinking_levels`. Only models listed here (plus any `-m` CLI model) appear in model pickers.
+- `models` — List of model IDs (strings) or model objects with optional `name`, `context_window`, `max_output_tokens`, `supports_images`, `thinking_levels`, `headers`, `compat`, and `server_tools`. Only models listed here (plus any `-m` CLI model or discovered subscription models) appear in model pickers.
+- `headers` — Optional provider-level (or model-level) non-secret custom HTTP headers.
+- `compat` — Optional protocol compatibility flags (such as `send_session_id` or `prompt_cache_key`).
+- `server_tools` — Optional array of provider-native `tools[]` JSON objects (for example `[{"type":"web_search"}]`, `[{"type":"code_interpreter","container":{"type":"auto"}}]`, or `[{"codeExecution":{}}]`). Passed through in declaration order; takes effect on new sessions.
+- `discover_models` — Optional boolean for subscription providers (set `"discover_models": false` on `openai-codex` to disable background catalog discovery and use only manual models).
+- `model_cache_ttl_secs` — Optional catalog cache TTL in seconds (default `3600`, stored under `$JIMU_HOME/cache/models-<hash>.json`; `0` refreshes on every query).
 - `disabled` — Optional boolean (`true` hides the provider; no `api` or `base_url` required).
 
 Entries in `providers.json` are validated individually: a malformed entry emits a warning and is skipped without discarding other valid providers.

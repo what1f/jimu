@@ -1,78 +1,84 @@
 # Jimu 架构与设计边界
 
-> **一句话定位**：用 Rust 编写的超轻量、模块化、Prompt Cache 友好的无头（Headless）Agent 运行时内核，配齐产品级单源内置工具箱、可扩展 Skills 与动态工具体系，原生提供 Rust Crate、Swift 6 SDK（`JimuKit`）与跨语言 JSONL RPC（`jimu --mode rpc`）。
+> **定位**：用 Rust 编写的超轻量、模块化、Prompt Cache 友好的无头（Headless）Agent 运行时引擎。底层提供纯无头单会话内核与单源可裁剪工具箱，中层提供全项可选的标准宿主组装件，上层以极薄适配器原生驱动 **Rust SDK、Swift 6 SDK（`JimuKit`）、TUI、ACP 与 JSONL RPC**。
 
 ---
 
 ## 1. 核心设计哲学
 
-### 1.1 为什么既有「极简微内核」又有「产品级内置工具箱」？
-像 `pi` 这类编程向框架内核极轻，但内置工具过于简陋（只有同步 `bash` 和基础读写，缺 `rg` 全文检索、后台长驻终端、`Monitor` 事件唤醒、网页正文提纯与可扩展 Skill 目录），直接拿去做产品时每个宿主都得重造一遍轮子。
+### 1.1 微内核 + 单源工具箱 + 可选标准宿主层
+传统 Agent 框架往往陷入两个极端：要么内核极简、工具匮乏，导致每个上层产品都要重写检索/终端/MCP/审批/Provider 路由；要么把 CLI 配置、界面逻辑和引擎揉成一团，无法嵌入桌面 App 或移动端。
 
-Jimu 采用**「微内核分层 + 单源可裁剪工具包」**架构同时解决这两个矛盾：
-- **核心层极度纯粹**：`jimu-schema`、`jimu-ai`、`jimu-agent`、`jimu-session` 零磁盘子进程依赖、零网络库绑定，任何沙盒环境（含 iOS、边缘运行时）均可嵌入。
-- **底层通用能力内核单源、全端同步支持**：凡属会话或运行时层的通用能力（如会话重命名 `session_info`、模型/思考档位切换、上下文注入、分支 `fork`、压缩、Skills/指令刷新等），统一沉淀在 `jimu-session` / `jimu-kit` 作为单一真源，并由 **Rust SDK、`jimu-ffi` / Swift `JimuKit`、TUI、ACP、RPC** 各端同步透出，保证跨入口行为一致、存储互通，不出现只在某一端可用的孤岛能力。
-- **产品级工具单源实现、按需裁剪**：`jimu-tools` 在 Rust 内统一实现一套工业级工作区工具（内嵌 `ripgrep` 的 `find`/`grep`、4 级容错 `edit`、带 PTY 的前后台 `exec_command`/`write_stdin`、按行防抖与防刷屏的 `monitor`、可提前打断的 `sleep`、移植自 Defuddle 的 `web_fetch`）。Rust 端靠 Cargo Features 裁剪，预编译 SDK（如 Swift `.xcframework`）靠独立 C 构造入口配合链接器 `-dead_strip` 自动剔除未选工具的重型依赖，彻底终结「每种语言 SDK 各抄一遍工具」的维护灾难。
+Jimu 用三层清晰切分解决这个矛盾：
+- **L1 核心极度纯粹**：`jimu-schema`、`jimu-ai`、`jimu-agent`、`jimu-session`、`jimu-kit` 零网络库绑定、零品牌目录硬编码，可在桌面、服务端、iOS 甚至边缘沙盒中直接嵌入。
+- **内置工具单源可裁剪**：工业级工作区工具（`fs`、`patch`、`search`、`shell`、`monitor`、`sleep`、`web-fetch`）只在 `jimu-tools` 实现一份。Rust 靠 Cargo Features 裁剪，预编译苹果 SDK（`.xcframework`）靠独立 C 构造入口配合链接器 `-dead_strip` 剔除未用工具的重型依赖，终结多语言重复造轮子。
+- **L2 通用宿主能力做成库级可选项**：`ProviderStore`、`McpHub`、`HookRuntime`、`CommandTools`、统一权限审批管线与 `HostSession` 不锁死在 CLI 二进制里，而是抽成中立的 `jimu-host` 库（全项可开关、默认不绑具体品牌目录），让 TUI / ACP / RPC 与外部宿主（Dora、Meerkat 等）共享同一套底层链路，需要就开、不需要就关。
 
-### 1.2 单会话引擎 vs 多 Agent 产品宿主的分工边界
-Jimu 严格守住**单会话运行时**边界，不与上层产品宿主（如 Dora、Meerkat）抢调度权：
+### 1.2 单会话引擎 vs 多 Agent 产品宿主的边界
+Jimu 严格守住**单会话运行时**边界，不与上层产品宿主抢全局调度权：
 
 ```mermaid
 flowchart TB
-    subgraph Host["产品宿主层（如 Dora / Meerkat / 业务 App）"]
-        GlobalSched["跨会话调度：持久化 Cron 定时、多 Agent 派小弟（Workers）、远程 Webhook"]
-        UI["交互与系统集成：审批弹窗卡片、选择题 UI（ask_user）、系统通知、窗口/日历原生工具"]
+    subgraph Product["产品宿主层（Dora / Meerkat / 业务 App）"]
+        Sched["跨会话调度：持久化 Cron · 多 Agent 派生协作（Workers）· 外部 Webhook"]
+        UI["产品交互与原生集成：审批弹窗 · 选择题卡片 · 系统通知 · 日历/窗口等平台工具"]
     end
 
-    subgraph Jimu["Jimu 单会话运行时内核"]
-        Kit["jimu-kit：会话编排 · 可扩展 Skills（增量 Diff） · BM25 延迟工具网关 · MCP · 后台唤醒收件箱"]
-        Tools["jimu-tools：read / write / edit / find / grep / exec_command / write_stdin / monitor / sleep / web_fetch"]
-        Loop["jimu-agent + jimu-session：回合状态机 · 5 阶拦截钩子 · 追加式会话树 · 保前缀自动压缩"]
-        Wire["jimu-ai：OpenAI Responses / Codex / Completions / Anthropic / Gemini 流式协议与跨模型切换"]
+    subgraph Jimu["Jimu 单会话运行时"]
+        L2["L2 可选标准宿主层（jimu-host）：HostSession · 统一审批+Hook 管线 · ProviderStore · McpHub · CommandTools"]
+        L1["L1 纯无头内核（jimu-kit + jimu-tools + jimu-session + jimu-agent + jimu-ai）"]
     end
 
-    Host -->|"挂自定义工具 & 前后置钩子（审批/环境变量/密钥脱敏）"| Kit
-    Kit --> Tools
-    Kit --> Loop
-    Loop --> Wire
+    Product -->|"按需启用 L2 模块，或直接对接 L1 挂自定义 Middleware/工具"| L2
+    L2 --> L1
 ```
+
+### 1.3 两种内核执行模型的分工
+- **实时轻量内核（`jimu-agent` + `jimu-session`，主力稳定）**：纯内存回合循环 + 追加式 JSONL 会话树，零事务开销、极低延迟，面向本地 CLI / TUI / ACP / 桌面端与移动端交互会话。
+- **事务级可恢复内核（`jimu-durable`，Experimental）**：对标 Pi Durable 的设计定位，基于单机 SQLite WAL 实现“先提交再可见（Commit-before-visible）”、租约隔离、幂等提交、挂起/信号唤醒与崩溃续跑，面向后台常驻守护进程与无人值守长任务（待服务端/守护进程场景正式接入时再与 `jimu-kit` / `jimu-host` 扩展生态对齐）。
 
 ---
 
-## 2. Workspace 包拓扑与职责
+## 2. 三层架构与 Workspace 包拓扑
+
+**单链路原则**：底层能力只在 L1 / L2 实现一份；L3 各个交互入口（TUI / ACP / RPC / Print / FFI）只能做协议翻译、UI 渲染与极薄的 `ApprovalBroker` 转发，**禁止在交互层重写审批状态机、权限枚举、Hook 编排或会话生命周期**。
 
 ```mermaid
 flowchart TD
-    subgraph Entry["接入入口层"]
+    subgraph L3["L3 极薄交互与语言绑定层"]
         Swift["swift/JimuKit (Swift 6 Actor SDK)"]
-        FFI["jimu-ffi (C-ABI 静态库桥接，零 reqwest/rustls)"]
-        TUI["jimu-tui (框架中立双屏 TUI + 可选 jimu 原生适配器)"]
-        CLI["apps/jimu (统一二进制 jimu · 可选 TUI · JSONL RPC · ACP v1 · one-shot)"]
+        FFI["jimu-ffi (C-ABI 静态库，零 reqwest/rustls)"]
+        TUI["jimu-tui (框架中立双屏 TUI + 可选 jimu feature)"]
+        CLI["apps/jimu (统一 CLI · modes/{tui,acp,rpc,print} 极薄适配器)"]
     end
 
-    subgraph Runtime["会话组装与扩展层"]
-        Kit["jimu-kit (KitSession · Skills · Deferred Tools · MCP · Wakeup Inbox)"]
-        Tools["jimu-tools (模块化内置工具箱 + Schema 覆盖)"]
-        Durable["jimu-durable (可选单机 SQLite WAL 事务恢复引擎)"]
-        CodeMode["jimu-codemode (QuickJS 受限工具编排沙盒)"]
+    subgraph L2["L2 可选标准宿主组装层（全项可开关、零品牌目录硬编码）"]
+        Host["jimu-host (HostSession · UnifiedApprovalMiddleware · ProviderStore · McpHub · HookRuntime · CommandTools)"]
         HTTP["jimu-http (reqwest + rustls + 系统根证书)"]
     end
 
-    subgraph Core["纯核心层（零 tokio / 零网络库）"]
-        Session["jimu-session (会话树 · Fork · Context 快照 · 保前缀压缩)"]
-        Agent["jimu-agent (Turn Loop · 并发工具调度 · Steer · Middleware)"]
-        AI["jimu-ai (多服务商流式线协议 · OAuth · HttpTransport Trait)"]
-        Schema["jimu-schema (Schema 构建 · 三遍参数纠偏 · 内置 NFA 校验)"]
+    subgraph L1["L1 纯无头单会话内核"]
+        Kit["jimu-kit (KitSession · Skills Diff · BM25 延迟网关 · MCP Client · Wakeup Inbox)"]
+        Tools["jimu-tools (单源可裁剪工具箱 · Schema 覆盖 · 唯一 PermissionMode)"]
+        CodeMode["jimu-codemode (受限 QuickJS 沙盒)"]
+        Session["jimu-session (会话树 · Fork · 去重上下文 · 保前缀压缩)"]
+        Durable["jimu-durable (Experimental · SQLite WAL 事务恢复内核)"]
+        Agent["jimu-agent (Turn Loop · 并发调度 · Steer · Middleware)"]
+        AI["jimu-ai (多服务商流式协议 · 跨模型 Handoff · OAuth · HttpTransport)"]
+        Schema["jimu-schema (Schema 构建 · 参数纠偏 · NFA 校验)"]
     end
 
     Swift --> FFI
     FFI --> Kit
     FFI --> Tools
+    FFI -.->|"可选，经 HttpTransport"| Host
     TUI -.->|"可选 jimu feature"| Kit
-    CLI --> Kit
-    CLI --> Tools
+    CLI --> Host
     CLI --> HTTP
+    CLI -.->|"可选 tui feature"| TUI
 
+    Host --> Kit
+    Host --> Tools
     Kit --> Session
     Kit --> CodeMode
     Durable --> Session
@@ -85,69 +91,36 @@ flowchart TD
     AI --> Schema
 ```
 
+> `jimu-tui` 默认零 `jimu-*` 依赖，内部按 `engine`（渲染/输入原语）→ `harness`（`TuiHarness` 契约）→ `ui`（视图）→ `app`（事件循环与终端协议）分层；启用 `jimu` feature 后原生直连 `KitSession`，与 iOS / `jimu-ffi` 完全隔离。
+
 ---
 
-`jimu-tui` 默认零 `jimu-*` 依赖，由四层组成。`engine` 提供主题、流式 Markdown、输入器和终端原语。`harness` 定义 `TuiHarness` 及其可选能力。`ui` 渲染对话滚屏、输入框和弹窗。`app` 管理鼠标和键盘输入、全屏与行内切换、终端恢复、OSC 7501 状态与 OSC 7577 重启恢复协议。启用 `feature = "jimu"` 后激活 `jimu_tui::jimu` 原生直连 `KitSession`（零 ACP 序列化）。iOS 与 Swift FFI 保持完全隔离。
+## 3. 五大核心架构机制
 
-## 3. 四大关键架构机制
-
-### 3.1 双轨网络抽象（`HttpTransport`）
-- **Linux / Windows / CLI / 服务端**：直接注入 `jimu-http::ReqwestTransport`（纯 Rust `reqwest` + `rustls` + 操作系统原生根证书库），单文件静态分发，完美避开 Linux OpenSSL 版本冲突与 Windows WinHTTP 流式缺陷，同时兼容企业内网根证书与系统代理。
-- **macOS / iOS 原生 App（`JimuKit`）**：`jimu-ffi` 不打包任何网络或 TLS 库，由 Swift 侧无痕 `URLSession` 实现同一套 `HttpTransport`。不仅省掉双份 TLS 体积，还能天然支持 iOS 联网权限弹窗、VPN 分流工具按应用规则代理以及 `web_fetch` 零额外依赖联网。
-- **网页访问策略**：`jimu-tools` 为每次页面请求和每一跳重定向检查 DNS 和地址范围。符合公网域名规则的名称可以解析到 `198.18.0.0/15` TUN Fake-IP。ACP 复用这套检查，用标准权限请求批准指定来源的本地访问。链路本地地址始终拦截。本地主机名解析到 IPv6 链路本地地址和其他可用地址时，只用可用地址继续。
-
-- **模型网络诊断**：Responses / Codex Responses 适配器用 tracing span 标识请求，在协议层记录首条带类型的 SSE 事件及结束状态。`jimu-http` 在同一 span 内记录发送、响应头、首个正文块和 IO 错误分类，非 2xx 在读正文前记录状态。只有 CLI 宿主选择落盘，文件不包含正文或凭据。诊断不改变重试、超时或线协议。
-
-- **自报身份与会话亲和**：`jimu-ai` 在统一出口 `send_cancellable` 给每个模型请求（各线协议与 OAuth 换票一致）补上 `user-agent: jimu/<版本> (<os>; <arch>)`（`jimu_ai::USER_AGENT`），模型自身 `headers` 里的 `user-agent` 优先；五个线协议在 `options.session_id` 非空时默认发送 `x-session-id` 请求头（可通过 `ModelCompat::send_session_id` 或 `options.headers` 设为 `None` 关闭），OpenAI Responses / Completions 按 `ModelCompat::prompt_cache_key` 发送 `prompt_cache_key`，Anthropic Messages 按需透传 `options.metadata["user_id"]`。请求头不参与 Prompt Cache 前缀，本地网关（如 magpie）与上游可据此维持稳定的会话粘性路由。
+### 3.1 双轨网络传输与安全边界
+- **双轨 `HttpTransport`**：桌面 CLI / Linux / Windows / 服务端注入 `jimu-http`（纯 Rust `reqwest` + `rustls` + 系统根证书），单文件零 OpenSSL 动态依赖；macOS / iOS 通过 `jimu-ffi` 桥接系统原生无痕 `URLSession`，天然继承系统代理、VPN 分流与 iOS 网络权限，省去双份 TLS 体积。
+- **网页访问安全边界**：`web_fetch` 逐跳校验目标与重定向地址，默认仅放行公网地址（兼容域名解析到 TUN Fake-IP），始终拦截链路本地地址，本地来源需经宿主显式授权。
+- **身份与可观测性**：所有模型请求在 `jimu-ai` 统一出口注入客户端身份与会话亲和头（供上游与网关维持稳定缓存路由，不进入 Prompt 前缀）；传输与协议层仅发射结构化 tracing 事件，是否落盘由上层宿主决定且绝不记录正文或凭据。
 
 ### 3.2 Prompt Cache 绝对前缀保护
-所有动态能力均围绕「已发送前缀字节恒定」设计：
-1. **常驻与延迟严格分池**：顶层 `tools` 数组在会话建立时锁定顺序；外部 MCP 工具或超预算工具自动进入 `DeferredToolRegistry`，通过常驻的 `tool_search`（BM25 分词相关性排序）按需拉取参数定义，通过 `call_tool` 执行（事件流自动透出内部真实工具名供 UI 展示）或在 `exec`（QuickJS 沙盒）中批量编排。
-2. **无品牌硬编码的 `AGENTS.md` 与 Skills 多级发现**：
-   - 库层只内置中立规范（`.agents/skills`、`~/.agents`、`AGENTS.override.md` > `AGENTS.md`），零 `.jimu` 写死路径，所有自定义目录、回溯边界（`ProjectRoot` 停 `.git` / `FilesystemRoot` 爬到 `/` / `CurrentDirOnly`）与指令体积上限（默认指令 `32 KiB` 可设 `None`）均交由宿主覆盖；多份正文完全一致的 `AGENTS.md` 自动去重不重复加载；所有可见 Skills 全量渲染进 `<available_skills>`（不截断、不做路径别名压缩）。
-   - **首轮与压缩后保真，中途自动热加载且只发增删 Diff**：`AGENTS.md` 走具名上下文块，压缩后自动保留防遗忘；`Skills` 默认在每轮对话前自动重扫并在桌面端通过可选跨平台 `SkillWatcher` 实时监听（兼容软链与尚未创建的 Skill 目录），会话运行中若新增、删除、移动或重指向软链 Skill，只在末尾追加 `# Skills changed` 增量块，原地修改已有 `SKILL.md` 正文静默不刷屏。
-3. **请求前自动压缩与前缀缓存保护**：自动压缩在每次模型采样前触发（Pre-Turn 计入新提问估算优先压旧历史 + 工具循环内通过 `TurnDecision::Pause` 执行 Mid-Turn 压缩后无缝续跑，不做回合结束后的 Post-Turn 强制压缩）；默认预留双段安全垫 `min(max_output_tokens, 20k) + 13k`（200k 窗 167k 触发、1M 窗 967k 触发）；摘要请求优先直接复用上一轮完整消息与工具前缀命中缓存，遇上游超窗报错时自动反应式压缩（并在摘要超窗时对工作副本渐进裁剪）且附带连续失败熔断保护。
+所有动态能力围绕「已发送前缀字节恒定」设计：
+1. **常驻与延迟严格分池**：顶层常驻 `tools` 与原生 `server_tools` 快照在会话建立时锁定顺序；外部 MCP、Command Tools 或超预算工具进入 `DeferredToolRegistry`，由常驻的 `tool_search`（BM25 检索）按需拉取定义，经 `call_tool` 执行或在 `exec`（受限 QuickJS 沙盒）中批量编排。
+2. **中立发现与 Skills 增量 Diff**：库层只内置跨生态中立目录，所有自定义路径、向上回溯边界与体积上限均开放宿主覆盖。完整 `<available_skills>` 仅在首轮与压缩后发送；每轮自动热加载与桌面端目录监听若发现增删或软链变更，只在对话末尾追加增量 Diff，原地修改正文静默不刷屏。
+3. **请求前保前缀自动压缩**：自动压缩只在每次模型采样前（Pre-Turn / Mid-Turn）触发，不做回合结束后的空转压缩；摘要请求优先原样复用上一轮完整前缀最大化命中缓存，遇上游超窗时自动反应式压缩重试并带连续失败熔断保护。
 
-### 3.3 前后台统一终端、`Monitor` 事件唤醒与 `Sleep`
-告别低效耗费 Token 的轮询等待：
-- **`exec_command` + `write_stdin`**：默认非 TTY 下 `stdin` 接 `/dev/null` 防假卡死，仅 `tty=true` 开启 PTY 交互输入；短命令在 `yield_time_ms`（默认 60s）内跑完直接返回输出；大输出超限时保留头尾并在中间插入断言式截断标记与完整落盘文件路径（`0600` 临时文件）；超过 `yield_time_ms` 被动转后台后走纯 Pull 轮询（不发退出回调，默认 300s 兜底回收，仅可提前唤醒 `sleep`）；仅显式 `background=true` 且退出尚未被 `write_stdin` 消费时触发 `ShellExited` 回调唤醒。
-- **`monitor` + 会话唤醒收件箱**：在后台监听命令标准输出（200ms 防抖合并成批，stderr 仅落盘日志，1 分钟超 200 行自动触发防刷屏熔断）。当 Agent 处于空闲态时，收件箱将到达的后台事件合并为单条 `<monitor_event>` 消息自动唤醒新一轮推理（或转交重宿主自己的调度器）；当 Agent 正在执行 `sleep` 时，新消息或 `monitor` 事件会立即提前打断休眠。
+### 3.3 事件驱动的终端与后台唤醒模型
+告别高耗时、耗 Token 的盲目轮询：
+- **统一前后台终端（`exec_command` + `write_stdin`）**：默认非 TTY 封闭 `stdin` 防卡死，仅交互场景按需开 PTY；短命令直接同步返回，超长输出保头尾并落盘完整日志；超时被动转后台后按需 Pull 读取，显式后台任务退出时按未消费状态触发唤醒。所有非 PTY 子进程独立成进程组，取消或关闭时整组强杀回收。
+- **事件监听与可打断休眠（`monitor` + `sleep` + Wakeup Inbox）**：`monitor` 在后台防抖合批推送输出并具备防刷屏熔断；事件进入会话唤醒收件箱后，若 Agent 正在 `sleep` 则立刻打断，空闲时由统一宿主唤醒新回合（或交由外部宿主调度器接管）。
 
-### 3.4 宿主拦截切面与工具 Schema 自定义
-宿主无需重写内置工具代码即可完成产品化定制：
-- **定义层覆盖（`ToolDefinitionOverride`）**：挂载内置工具时可改工具名（如把 `exec_command` 暴露为 `bash`）、替换或追加工具描述文案、隐藏指定可选参数并注入固定默认值。
-- **执行层切面（`AgentMiddleware` / SDK Hooks）**：`before_tool_call` 统一拦截权限审批与参数改写；`env_provider` 动态注入终端环境变量；`after_tool_call` 统一对输出中的敏感密钥打码脱敏或落盘截断。
+### 3.4 统一扩展、审批与隐藏上下文模型
+宿主无需修改或复制内核代码即可完成产品化定制：
+- **工具定义与执行切面**：挂载内置工具时可通过 `ToolDefinitionOverride` 改名、改描述或隐藏参数注入默认值；执行期通过 `AgentMiddleware`（工具调用、远程服务端工具审批、回合收尾）与 `SessionLifecycleHook`（输入提交、压缩前后）完成拦截、改参、脱敏与上下文回注。
+- **统一审批与声明式扩展（`jimu-host`）**：单一 `PermissionMode` 分类与 `UnifiedApprovalMiddleware` 串联声明式 `HookRuntime`（Claude Code 协议兼容）与 `ApprovalBroker` trait——TUI 弹窗、ACP `request_permission`、RPC `approval_request` 只是 `ApprovalBroker` 的不同投影；`CommandTools` 通过延迟网关挂入一次性外部命令工具，免去重型嵌入式脚本运行时。
+- **通用隐藏上下文原语（`is_meta`）**：`UserMessage` 原生携带 `is_meta` 标记（上游请求视为标准 `user` 消息、不泄露额外字段），统一承载系统提醒、Skill 展开、后台唤醒、压缩摘要与运行中隐藏插话，天然与 UI 可见对话隔离。
+- **原生服务端工具（`server_tools`）**：按服务商原生 JSON 声明透传，原生结果与正文引用保存在统一消息块中并按同源上下文回放，远程 MCP 审批复用同一条审批管线。
 
-### 3.5 通用隐藏上下文原语（`is_meta` / `isMeta`）
-宿主在注入系统提醒、后台事件唤醒或中途协议纠偏时，无需靠正则过滤 `<system-reminder>` 标签：
-- **底层统一标记**：`UserMessage` 原生携带 `is_meta: bool`（Swift / JSON 兼容 `isMeta`），向模型发请求时完全等同于标准 `user` 消息（不向任何上游模型 API 泄露额外字段，100% 保持缓存前缀字节一致），而对 UI 历史与实时事件天然区分用户发言与系统注入。
-- **全时机覆盖**：所有 `<system-reminder>`（`set_context` / `append_context` / `append_named_context`）、无标签隐藏块（`append_meta`）、自动压缩摘要、后台 `Monitor` 唤醒轮次、独立触发的隐藏轮次（`prompt_meta` / `submit_meta`）以及运行中隐藏插话（`steer_meta` / `follow_up_meta`，不触发面向用户的 `Steered` 气泡事件）均统一标记 `is_meta: true`，`visible_messages()` 与 ACP 历史回放自动过滤。
-
-### 3.6 轻量化扩展：Command Tools、Claude Code 对标 Hooks 与 TUI 主题/`status_line`
-CLI 宿主放弃重型嵌入式脚本运行时，统一采用「声明式配置 + 单次隔离进程」模型（全部复用 `apps/jimu/src/core/subprocess.rs` 的独立进程组与超时/取消强杀机制）：
-- **一次性 Command Tools（`command_tools`）**：在 `settings.json` 中声明名称、描述、JSON Schema 与 Shell 命令；调用时将参数 JSON 喂给 `stdin`、从 `stdout` 读取纯文本或结构化结果 JSON，通过 `tool_search` / `call_tool` 延迟网关挂载，无需常驻 MCP 进程。
-- **Claude Code 对标 Hooks（`hooks`）**：支持 12 个单会话生命周期事件（`SessionStart` / `SessionEnd` / `UserPromptSubmit` / `PreToolUse` / `PostToolUse` / `PostToolUseFailure` / `PermissionRequest` / `PreCompact` / `PostCompact` / `Stop` / `StopFailure` / `Notification`）、正则 `matcher`、`command`（`stdin` JSON、退出码 `0` 放行 / `2` 拦截并回传 `stderr`、`stdout` 结构化 JSON 控制 `permissionDecision` / `decision` / `updatedInput` / `additionalContext`，以及 `SessionStart` 通过 `JIMU_ENV_FILE`/`CLAUDE_ENV_FILE` 导出会话环境变量）、`http`（复用 `HttpTransport` 与代理设置）及 `"async": true` 后台异步执行。其中 `UserPromptSubmit` / `PreCompact` / `PostCompact` 通过 `jimu-kit::SessionLifecycleHook` 在内核层统一收口；`PreToolUse` 与 `PermissionRequest` 与 TUI/RPC/ACP 审批层协同；`PostToolUse` 与 `PostToolUseFailure` 按执行成败分离；`Stop` 与 `StopFailure` 按正常收尾与 API 报错分离。
-- **TUI 定制（声明式主题 + 外部 `status_line`）**：`~/.jimu/themes/*.json` 与 `<cwd>/.jimu/themes/*.json` 直接映射到 `jimu-tui` 的 `ThemeOverrides`；`tui.status_line` 由 `StatusLineRunner` 在后台以独立进程组执行（stdin 接收标准状态 JSON，stdout 解析完整 ANSI SGR，热路径 O(1) 读缓存，未配置时回退默认状态栏）。深度 UI 定制归宿主 Rust `ChromeSlots` / `ToolRendererRegistry`。
-
-### 3.7 CLI 宿主配置
-
-`apps/jimu/src/core/` 负责配置合并、项目信任、环境、服务商、工具、Command Tools、Hooks 和会话装配。`src/modes/{tui,acp,rpc,print}/` 将同一套宿主能力接到对应界面或协议。CLI 的四个模式默认开启 11 个工具，含 `exec`、`sleep` 和 `monitor`。注册选择在创建会话时生效。
-
-`ConfigLoader` 从低到高读取 user、project、local、显式 `--settings` 四层，最后应用专用 CLI 参数。`--fast <on|off>` 在共享 CLI 解析层转换为布尔配置 `fast`，不改变 SDK 或协议接口。`--setting-sources` 可筛选前三层。项目根为最近含 `.git` 的目录，找不到时用工作目录。项目和本地配置按规范路径检查信任。TUI 接受后将路径原子写入用户目录下的 `trusted_projects.json`，Unix 权限为 `0600`。非交互模式跳过未信任的来源并向 stderr 提示。`--trust-project` 允许单次加载。即使已信任，共享项目配置也不能设置 `tui`。
-
-`ResolvedEnv` 按进程环境、各层 `env`、`-e/--env` 合并，保留显式删除的键，供密钥解析与子进程启动使用。stdio MCP 的服务器变量可覆盖会话变量，子进程均剥离 `OSC7577_TOKEN`。未修改代理变量时，HTTP 使用 `ReqwestTransport::new()`。会话修改任一代理变量后，宿主将 HTTP、HTTPS、通用代理与排除列表传给 `ReqwestTransport::with_proxy_config(ProxyConfig)`；显式空配置关闭自动代理。配置字段与资源路径示例见 [CLI 配置手册](../apps/jimu/docs/customization.md)。
-
-### 服务端工具与模型目录
-
-`jimu-ai` 在各协议完成本地工具序列化后，将模型的 `server_tools` 顺序追加到请求的 `tools` 数组。数组元素保留服务商定义的字段、嵌套对象和顺序。服务商校验声明、选择并执行工具。新增同协议工具可以仅改配置。新增线协议或新的流式结果格式时，由协议适配器处理。
-
-原生结果保存在助手消息的 `provider` 块，宿主可以读取 `data`。适配器只在同提供方、模型、协议和端点回放标为 `replay` 的块。引用保存在正文的 `annotations`。Anthropic 的容器 ID 用于后续请求，`pause_turn` 触发下一次生成。需要显式审批的远程 MCP 请求交给 `AgentMiddleware::approve_server_tool`。
-
-CLI 启动用本地模型配置、恢复记录和目录快照（允许过期），不等待目录网络。TUI/ACP 在后台刷新候选，不修改当前模型。RPC 按显式目录查询刷新，RPC 和单次执行在没有本地可用模型时才为 prompt 等待发现。CLI 首个实际 HTTP 请求才在阻塞线程池创建共享客户端；独立 Rust SDK 构造器不变。缓存与 `providers.json` 分开保存，账号和端点决定缓存身份。SDK 使用相同的目录解析代码，存储策略归宿主。
-
-### 3.8 低内存稳态与零放大热路径
-
-长会话与高吞吐流式场景下，引擎在每一层显式控制驻留与峰值内存：
-- **JSONL 偏移索引与冷数据驱逐（`jimu-session` / `jimu-kit`）**：落盘会话为每条日志记录字节偏移 `EntryLocation` 与轻量元数据（token 估算、计费、分支结构），压缩或回合结束后自动驱逐冷/已落盘消息体（`evict_cold_entries` / `evict_disk_backed_messages`），仅保留 `Agent` 侧单份活跃上下文；`usage_summary`、`context_usage`、`has_messages` 直接命中元数据缓存，`entries()` / `entries_since()` / `active_branch_since()` 按需读盘水合；CLI 会话目录扫描使用扁平流式扫描器跳过消息体与图片字段。
-- **单副本请求生命周期与增量流事件（`jimu-ai` / `jimu-agent`）**：`AgentEvent::MessageUpdate` 仅传递增量 `delta`（不再按 token 克隆整条 `AssistantMessage`）；`jimu-agent` 与 5 套线协议适配器在进入网络 `.await` 前提前释放历史消息副本与临时 JSON DOM，避免流式响应期间内存放大；`jimu-tools` 对图片解码设置像素与内存上限、`web_fetch`（Defuddle）按值传递 DOM 零全树克隆、`read` 达上限后走纯字节计数尾扫。
-- **有界可释放高亮与滚屏渲染缓存（`jimu-tui`）**：跨主题共享单份 `Arc<SyntaxSet>` 并限制常驻编译语法数（超限轮换、空闲 10s 自动卸载并调用 `malloc_zone_pressure_relief` / `malloc_trim` 归还 OS 物理页）；滚屏条目采用惰性解析与视口外/行内提交即驱逐，开放代码块增量追加并复用已提交高亮行，流式增量按帧合批且禁止在 token delta 上重算会话遥测。
+### 3.5 低内存稳态与零放大热路径
+- **冷会话偏移索引与静息态脱水**：落盘会话逐行记录字节偏移与轻量元数据，回合落稳或压缩后自动驱逐重型消息体，常规统计与列表扫描零全量读盘，运行前按需水合。
+- **单副本请求与增量流事件**：流式更新事件仅传增量 `delta`；线协议适配器在进入网络 `.await` 前主动释放临时 DOM 与历史副本，避免挂起期间内存放大。
+- **有界可回收渲染缓存**：`jimu-tui` 跨主题共享语法集并对编译缓存与视口外滚屏条目做有界淘汰，空闲自动卸载并归还操作系统物理页。

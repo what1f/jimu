@@ -1,46 +1,45 @@
 # Jimu
 
-用 Rust 构建的超轻量、模块化、Prompt Cache 友好的无头（Headless）Agent 运行时引擎，内置单源可裁剪的产品级工具箱、可扩展 Skills 与 BM25 动态工具网关，原生提供 **Rust Crates**、零外部依赖的 **Swift 6 SDK (`JimuKit`)**，以及合并 **ACP 编辑器协议 (`jimu acp`)** 与跨语言 **JSONL RPC (`jimu --mode rpc`)** 的单一无头二进制 `jimu`。
+用 Rust 构建的超轻量、模块化、Prompt Cache 友好的无头（Headless）Agent 运行时引擎。底层提供纯无头单会话内核与单源可裁剪工具箱，中层提供全项可选的标准宿主组装层（`jimu-host`），上层原生驱动 **Rust SDK**、零外部依赖的 **Swift 6 SDK (`JimuKit`)**，以及统一二进制 **`jimu`**（TUI / ACP / JSONL RPC / one-shot）。
 
 ---
 
 ## 核心特性
 
-- **多协议无损流式引擎 (`jimu-ai`)**：统一支持 OpenAI Responses、OpenAI Codex（ChatGPT 订阅 OAuth PKCE）、Chat Completions、Anthropic Messages（含 Claude 4.7+/5.x Adaptive Thinking）与 Google Gemini，会话中途切换模型自动完成私有思考签名降级。
-- **Prompt Cache 一等公民 (`jimu-session` + `jimu-kit`)**：锁定基础指令与常驻工具字节顺序；动态上下文块去重尾部追加；压缩请求复用父前缀命中缓存读取；Skills 热更新采用增量 Diff。
-- **单源实现、按需裁剪的产品级工具箱 (`jimu-tools`)**：
-  - 文件与补丁：`read`（文本+多模态图片）、`write`、4 级容错行匹配的 `edit`（支持多处替换）；
-  - 高速本地检索：内嵌 `ripgrep` 核心库的 `find` 与 `grep`（自动遵循 `.gitignore`，无需终端审批，iOS 沙盒可用）；
-  - 前后台统一终端与监听：支持 PTY 交互与自动转后台的 `exec_command` + `write_stdin`、按行防抖与刷屏熔断唤醒的 `monitor`、可提前打断的 `sleep`；
-  - 网页正文提纯：移植自 Defuddle + Turndown + 站点路由（含 X 推文/长文）的 `web_fetch`（内置 SSRF 内网拦截，桌面走系统根证书 `reqwest`，苹果端自动走无痕 `URLSession`）；
-  - 支持按工具覆盖名称、描述与裁剪参数 Schema，未引用工具在 App 链接打包时自动死代码剔除。
-- **可扩展 Skills 与动态工具编排 (`jimu-kit` + `jimu-codemode`)**：默认兼容 `.agents/skills`（支持向上回溯仓库根与 Kitter 软链接）及自定义品牌目录，全量注入可见 `<available_skills>` 与增量 Diff、BM25 `tool_search`、超阈值自动转延迟与受限 QuickJS 批量工具编排沙盒。
+- **多协议无损流式引擎 (`jimu-ai`)**：统一 OpenAI Responses、OpenAI Codex（OAuth PKCE）、Chat Completions、Anthropic Messages 与 Google Gemini；跨模型切换自动完成推理签名降级。
+- **Prompt Cache 一等公民 (`jimu-session` + `jimu-kit`)**：锁定基础指令与常驻工具顺序；具名动态上下文去重尾部追加；Skills 增量 Diff 与 `is_meta` 隐藏展开；请求前保前缀自动压缩。
+- **单源实现、按需裁剪的工具箱 (`jimu-tools`)**：`read` / `write` / `edit`、`find` / `grep`（内嵌 `ripgrep`）、统一前后台终端 `exec_command` + `write_stdin`、事件唤醒 `monitor`、可打断 `sleep`、正文提纯 `web_fetch`；支持定义覆盖与 `-dead_strip` 死代码剔除。
+- **全项可选的标准宿主层 (`jimu-host`)**：统一 `ProviderStore`、`McpHub`、`HookRuntime`（Claude Code 协议兼容）、`CommandTools`、唯一权限与审批管线及 `HostSession`，让 TUI / ACP / RPC 与外部宿主（如 Dora、Meerkat）共用同一条底层链路。
+- **受限工具编排与事务恢复 (`jimu-codemode` / `jimu-durable`)**：内嵌禁 JIT 的 QuickJS 沙盒支持批量工具编排；另提供实验性 SQLite WAL 事务恢复内核（`jimu-durable`）面向常驻后台服务。
 
 ---
 
 ## 文档导航
 
-- **[仓库维护规范 (`AGENTS.md`)](./AGENTS.md)**：分层红线、缓存与并发不变量、测试铁律与提交流程（参与开发必读）。
-- **[架构与设计边界 (`docs/architecture.md`)](./docs/architecture.md)**：包依赖拓扑、引擎与宿主分工边界、核心状态机设计。
-- **[Rust 接入指南 (`docs/guide-rust.md`)](./docs/guide-rust.md)**：按层选包、工具定制、Skills 配置、后台唤醒与拦截切面。
-- **[Swift SDK (`JimuKit`) 接入指南 (`docs/guide-swift.md`)](./docs/guide-swift.md)**：macOS / iOS 集成、订阅登录、工具裁剪与权限审批。
-- **[ACP 编辑器接入指南 (`docs/guide-acp.md`)](./docs/guide-acp.md)**：接入 Zed、JetBrains、Neovim 等标准 ACP 客户端与 OAuth 登录。
-- **[JSONL RPC 跨语言接入指南 (`docs/guide-rpc.md`)](./docs/guide-rpc.md)**：`jimu --mode rpc` 命令与事件流协议。
+- **[仓库维护规范 (`AGENTS.md`)](./AGENTS.md)**：工程宪法、单链路分层红线、核心不变量与门禁（贡献必读）。
+- **[架构与设计边界 (`docs/architecture.md`)](./docs/architecture.md)**：设计哲学、三层拓扑与五大核心机制。
+- **[Rust SDK 接入指南 (`docs/guide-rust.md`)](./docs/guide-rust.md)**：按层选包、内置工具裁剪、Skills、隐藏上下文与可选宿主层。
+- **[Swift SDK (`JimuKit`) 接入指南 (`docs/guide-swift.md`)](./docs/guide-swift.md)**：macOS / iOS 集成、Codex 订阅登录、按需工具裁剪与审批。
+- **[Rust 终端 UI 嵌入指南 (`docs/guide-tui.md`)](./docs/guide-tui.md)**：`jimu-tui` 双屏框架与 `TuiHarness` / `JimuHarness` 接入。
+- **[ACP 编辑器接入指南 (`docs/guide-acp.md`)](./docs/guide-acp.md)**：Zed、JetBrains、Neovim 等标准 ACP 客户端集成。
+- **[JSONL RPC 协议指南 (`docs/guide-rpc.md`)](./docs/guide-rpc.md)**：`jimu rpc` 跨进程 JSONL 命令、事件与双向审批协议。
+- **[CLI 用户手册 (`apps/jimu/docs/index.md`)](./apps/jimu/docs/index.md)**：`jimu` 命令行安装、登录、模型配置、快捷键、Hooks 与定制。
 
 ---
 
 ## 快速构建与验证
 
 ```bash
-# 1. Rust 全量端到端测试与零警告检查
+# 1. Rust 全仓门禁与 E2E 测试
 cargo fmt --all --check
 cargo clippy --workspace --all-targets --all-features -- -D warnings
 cargo test --workspace --all-features
 
-# 2. 打包全平台 JimuCore.xcframework (macOS + iOS + Simulator) 并跑 Swift 6 E2E 测试
+# 2. 构建全平台 JimuCore.xcframework (macOS + iOS + Simulator) 并跑 Swift 6 E2E
 ./swift/scripts/build-xcframework.sh --all-platforms --zip
 swift test --package-path swift
 
-# 3. 构建统一无头 CLI 二进制（内置 RPC + ACP + one-shot，零 TUI 依赖）
+# 3. 构建统一 CLI（默认含 TUI；加 --no-default-features 构建零 TUI 依赖的无头二进制）
 cargo build --release -p jimu
+cargo build --release -p jimu --no-default-features
 ```

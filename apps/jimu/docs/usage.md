@@ -62,7 +62,7 @@ jimu -p -c "Now write a commit message for those changes"
 | `Esc` twice (empty input) | Open the Rewind / Branch Tree picker |
 | `Ctrl+C` | Interrupt if running, clear non-empty draft, or press twice to exit |
 | `Ctrl+D` / `Ctrl+Q` | Exit Jimu (`Ctrl+D` on empty input, `Ctrl+Q` anytime) |
-| `Shift+Tab` | Cycle permission mode (`default` → `acceptEdits` → `bypassPermissions`) |
+| `Shift+Tab` | Cycle permission mode (`default` → `acceptEdits` → `plan` → `bypassPermissions`) |
 | `Alt+P` | Open the model picker |
 | `Alt+T` | Cycle thinking / effort level |
 | `Ctrl+O` | Expand or collapse all tool and thinking cards |
@@ -87,6 +87,7 @@ Type `/` in the prompt editor to open the command menu:
 
 ### Session & History
 - `/new` (alias `/clear`) — Start a fresh conversation
+- `/rename <name>` — Rename the current session
 - `/resume` — Browse and switch to a saved session
 - `/rewind [user|all]` (alias `/tree [user|all]`) — Jump back to an earlier point or switch branches
 - `/export [path]` — Export the conversation to a Markdown file
@@ -124,9 +125,10 @@ Control when Jimu asks before making changes or running commands. Set an initial
 
 - `default` — Asks for approval before editing files, running shell commands, fetching web pages, or invoking MCP / extension tools.
 - `acceptEdits` — Automatically approves file edits; still asks before shell commands, web fetches, or MCP / extension tools.
+- `plan` — Read-only planning mode; allows read/search tools and blocks workspace edits and command execution.
 - `bypassPermissions` — Runs all tools without prompting. Use only in trusted projects or sandboxes.
 
-In non-interactive `-p` and `jimu rpc` modes there is no approval prompt, so passing an explicit `--permission-mode` other than `bypassPermissions` is rejected at startup.
+In non-interactive `-p` and `jimu rpc` modes there is no built-in terminal prompt, so passing an explicit `--permission-mode` other than `bypassPermissions` or `plan` is rejected at startup (RPC hosts can also enable interactive approvals at runtime via `set_approval_enabled`).
 
 ## Background Processes
 
