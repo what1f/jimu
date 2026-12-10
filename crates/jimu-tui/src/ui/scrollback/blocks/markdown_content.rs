@@ -308,6 +308,19 @@ impl MarkdownContent {
         super::mermaid_content::mermaid_block_ranges(&state.renderer.view())
     }
 
+    /// Cheap O(code_blocks) check for closed ` ```mermaid ` fences in the current rendered output
+    /// (works during streaming as soon as a closing fence arrives, without waiting for `finish()`).
+    pub fn has_closed_mermaid_blocks(&self) -> bool {
+        let mut state = self.state.borrow_mut();
+        Self::ensure_rendered_state(&mut state);
+        state.renderer.view().code_blocks.iter().any(|span| {
+            span.info
+                .split_whitespace()
+                .next()
+                .is_some_and(|tok| tok.eq_ignore_ascii_case(super::mermaid_content::MERMAID_INFO))
+        })
+    }
+
     /// Build the Mermaid detection skeleton from the current rendered output.
     /// Call at construction/finish (never per streaming chunk) to capture the detected diagrams.
     /// Detection only; rendering is lazy, driven by the affordance row on click.

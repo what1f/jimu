@@ -116,7 +116,7 @@ impl RenderParams {
     }
 }
 
-/// A rendered diagram: PNG bytes plus the exact raster dimensions.
+/// A rendered diagram: PNG bytes plus the exact raster dimensions and recommended terminal grid size.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RenderedDiagram {
     /// The encoded PNG image.
@@ -125,4 +125,8 @@ pub struct RenderedDiagram {
     pub width_px: u32,
     /// Output height in pixels.
     pub height_px: u32,
+    /// Natural terminal column width recommended by `merrow` (text matches terminal font size).
+    pub columns: u16,
+    /// Natural terminal row height recommended by `merrow`.
+    pub rows: u16,
 }

@@ -633,8 +633,14 @@ impl<'a, 'b, 'syn, 'oc> MarkdownParser<'a, 'b, 'syn, 'oc> {
                 }
 
                 if let Some(parent_code_block) = parent_code_block {
-                    // Closed mermaid fences render as a diagram; open ones fall through so the source shows while still streaming
-                    if let Some(lang) = parent_code_block.as_deref()
+                    // Closed mermaid fences render as Unicode box-drawing art on text-only terminals.
+                    // When Kitty scrollback inline images are active, skip Unicode art here so streaming
+                    // goes straight from open code block -> crisp PNG image without flashing Unicode first.
+                    let prefer_inline_png =
+                        cfg!(all(feature = "mermaid", feature = "inline-image"))
+                            && crate::engine::terminal::image::scrollback_inline_overlay_active();
+                    if !prefer_inline_png
+                        && let Some(lang) = parent_code_block.as_deref()
                         && lang
                             .split_whitespace()
                             .next()

@@ -1,9 +1,29 @@
+use std::cell::RefCell;
+
+use crate::engine::theme::{Theme, ThemeKind};
 use crate::ui::scrollback::block::BlockContent;
 use crate::ui::scrollback::types::{AccentStyle, BlockContext, BlockOutput};
 
 use super::markdown_content::MarkdownContent;
 use super::mermaid_content::{self, MermaidContent};
-use crate::ui::scrollback::appearance::AppearanceConfig;
+use crate::ui::scrollback::appearance::{AppearanceConfig, RenderMermaid};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct RenderedCacheKey {
+    width: u16,
+    generation: u64,
+    theme: ThemeKind,
+    render_mermaid: RenderMermaid,
+    inline_active: bool,
+}
+
+#[derive(Debug, Clone)]
+struct RenderedCache {
+    key: RenderedCacheKey,
+    output: BlockOutput,
+    media: Vec<crate::ui::scrollback::block::AnchoredMedia>,
+    affordances: Vec<mermaid_content::DiagramAffordance>,
+}
 
 /// Block displaying an agent message with streaming markdown support. When text arrives in chunks, call
 /// `push_chunk()` to append without re-rendering everything.
@@ -14,8 +34,15 @@ pub struct AgentMessageBlock {
     image_refs: Vec<crate::ui::scrollback::media::ScrollbackImageRef>,
     /// Cached video references extracted from the markdown source.
     video_refs: Vec<crate::ui::scrollback::media::ScrollbackVideoRef>,
-    /// Detected ` ```mermaid ` diagrams and render skeleton, populated at construction/finish (never per streaming chunk) like the media refs.
+    /// Detected ` ```mermaid ` diagrams and render skeleton (populated at construction/finish,
+    /// and refreshed lazily during streaming as soon as a mermaid fence closes).
     mermaid: MermaidContent,
+    /// Whether streaming chunks may contain a ` ```mermaid ` fence (avoids per-frame scanning on
+    /// ordinary prose replies).
+    may_have_mermaid: bool,
+    /// Per-frame memo for `rendered_output` so `output()`, `inline_media_placements()`, and
+    /// `diagram_affordances()` share one build instead of recomputing 3 times per frame.
+    rendered_cache: RefCell<Option<RenderedCache>>,
 }
 
 impl AgentMessageBlock {
@@ -24,7 +51,7 @@ impl AgentMessageBlock {
         let text = text.into();
         let image_refs = crate::ui::scrollback::media::extract_image_refs(&text);
         let video_refs = crate::ui::scrollback::media::extract_video_refs(&text);
-        let has_mermaid = text.contains("mermaid");
+        let has_mermaid = text.contains("mermaid") || text.contains("Mermaid");
         let content = MarkdownContent::new(text);
         // Only trigger eager markdown parsing when the text may actually contain a mermaid fence.
         let mermaid = if has_mermaid {
@@ -37,6 +64,8 @@ impl AgentMessageBlock {
             image_refs,
             video_refs,
             mermaid,
+            may_have_mermaid: has_mermaid,
+            rendered_cache: RefCell::new(None),
         }
     }
 
@@ -47,16 +76,24 @@ impl AgentMessageBlock {
             image_refs: Vec::new(),
             video_refs: Vec::new(),
             mermaid: MermaidContent::default(),
+            may_have_mermaid: false,
+            rendered_cache: RefCell::new(None),
         }
     }
 
     /// Push a streaming chunk of markdown text.
     pub fn push_chunk(&mut self, chunk: &str) {
+        if !self.may_have_mermaid && (chunk.contains('`') || chunk.contains('~')) {
+            self.may_have_mermaid = true;
+        }
         self.content.push_chunk(chunk);
     }
 
     /// Push a chunk without rendering immediately.
     pub fn push_chunk_deferred(&mut self, chunk: &str) {
+        if !self.may_have_mermaid && (chunk.contains('`') || chunk.contains('~')) {
+            self.may_have_mermaid = true;
+        }
         self.content.push_chunk_deferred(chunk);
     }
 
@@ -77,17 +114,19 @@ impl AgentMessageBlock {
             (
                 crate::ui::scrollback::media::extract_image_refs(text),
                 crate::ui::scrollback::media::extract_video_refs(text),
-                text.contains("mermaid"),
+                text.contains("mermaid") || text.contains("Mermaid"),
             )
         });
         self.image_refs = image_refs;
         self.video_refs = video_refs;
+        self.may_have_mermaid = has_mermaid;
         // Detection runs once the render is final, after the renderer freezes, never per streaming chunk
         self.mermaid = if has_mermaid {
             self.content.mermaid_content()
         } else {
             MermaidContent::default()
         };
+        *self.rendered_cache.borrow_mut() = None;
     }
 
     /// The detected Mermaid diagrams for this message (empty until finished or constructed from complete text).
@@ -98,11 +137,18 @@ impl AgentMessageBlock {
     /// Set the raw mode, re-rendering if it changed.
     pub fn set_raw_mode(&mut self, raw: bool) {
         self.content.set_raw_mode(raw);
+        *self.rendered_cache.borrow_mut() = None;
     }
 
     /// Access the underlying markdown content (for viewer item building).
     pub fn content(&self) -> &MarkdownContent {
         &self.content
+    }
+
+    /// Evict rebuildable wrap and rendered-mermaid caches when scrolled far off-screen.
+    pub fn evict_render_caches(&self) {
+        self.content.evict_wrap_cache();
+        *self.rendered_cache.borrow_mut() = None;
     }
 
     /// Mutable access to the underlying markdown content.
@@ -138,54 +184,98 @@ impl AgentMessageBlock {
         )
     }
 
-    /// It is deterministic for a given `ctx`, so calls produce matching rows and offsets without a shared cache
-    /// that could drift. Only callers that have already confirmed there are diagrams and we are not in raw mode should
-    /// reach here. The common diagram-free path never pays this build.
-    fn rendered_output(
-        &self,
-        ctx: &BlockContext,
-    ) -> (
-        BlockOutput,
-        Vec<crate::ui::scrollback::block::AnchoredMedia>,
-        Vec<mermaid_content::DiagramAffordance>,
-    ) {
-        let mut out = self.content.output(ctx.width as usize);
-        // Diagram pre-wrap ranges in document order
-        // The fence count and order are width-invariant, so range index `idx` pairs with the diagram's source (`self.mermaid.source(idx)`)
-        let ranges = self.content.mermaid_block_ranges();
-        let with_affordances = self.mermaid_display_mode(&ctx.appearance)
-            == mermaid_content::MermaidDisplay::Affordances;
-
-        #[cfg(all(feature = "mermaid", feature = "inline-image"))]
-        if mermaid_content::scrollback_inline_mermaid_active(ctx.appearance.render_mermaid) {
-            let (media, affordances) = mermaid_content::apply_inline_mermaid_diagrams(
-                &mut out,
-                &ranges,
-                ctx.width,
-                with_affordances,
-                |idx| self.mermaid.source(idx).unwrap_or_default().to_string(),
-            );
-            return (out, media, affordances);
+    /// Whether this block currently has at least one closed ` ```mermaid ` diagram ready to render
+    /// (works both after `finish()` and immediately during streaming once a fence closes).
+    fn has_active_mermaid(&self) -> bool {
+        if !self.mermaid.is_empty() {
+            return true;
         }
+        self.may_have_mermaid && self.content.has_closed_mermaid_blocks()
+    }
 
-        if with_affordances {
-            let affordances = mermaid_content::apply_affordance_rows(&mut out, &ranges, |idx| {
-                self.mermaid.source(idx).unwrap_or_default().to_string()
+    /// Compute or reuse the cached `(output, media, affordances)` tuple for `ctx`.
+    /// Keyed on `(width, generation, theme, render_mermaid, inline_active)` so `output()`,
+    /// `inline_media_placements()`, and `diagram_affordances()` never rebuild 3 times per frame.
+    fn with_rendered_cache<R>(&self, ctx: &BlockContext, f: impl FnOnce(&RenderedCache) -> R) -> R {
+        let inline_active =
+            mermaid_content::scrollback_inline_mermaid_active(ctx.appearance.render_mermaid);
+        let key = RenderedCacheKey {
+            width: ctx.width,
+            generation: self.content.generation(),
+            theme: Theme::current_kind(),
+            render_mermaid: ctx.appearance.render_mermaid,
+            inline_active,
+        };
+
+        let needs_rebuild = self
+            .rendered_cache
+            .borrow()
+            .as_ref()
+            .is_none_or(|cached| cached.key != key);
+
+        if needs_rebuild {
+            let mut out = self.content.output(ctx.width as usize);
+            let live_mermaid = if self.mermaid.is_empty() {
+                Some(self.content.mermaid_content())
+            } else {
+                None
+            };
+            let mermaid = live_mermaid.as_ref().unwrap_or(&self.mermaid);
+            let ranges = self.content.mermaid_block_ranges();
+            let with_affordances = !self.mermaid.is_empty()
+                && self.mermaid_display_mode(&ctx.appearance)
+                    == mermaid_content::MermaidDisplay::Affordances;
+
+            #[cfg(all(feature = "mermaid", feature = "inline-image"))]
+            let (media, affordances) = if inline_active {
+                mermaid_content::apply_inline_mermaid_diagrams(
+                    &mut out,
+                    &ranges,
+                    ctx.width,
+                    with_affordances,
+                    |idx| mermaid.source(idx).unwrap_or_default().to_string(),
+                )
+            } else if with_affordances {
+                let a = mermaid_content::apply_affordance_rows(&mut out, &ranges, |idx| {
+                    mermaid.source(idx).unwrap_or_default().to_string()
+                });
+                (Vec::new(), a)
+            } else {
+                (Vec::new(), Vec::new())
+            };
+
+            #[cfg(not(all(feature = "mermaid", feature = "inline-image")))]
+            let (media, affordances) = {
+                let a = if with_affordances {
+                    mermaid_content::apply_affordance_rows(&mut out, &ranges, |idx| {
+                        mermaid.source(idx).unwrap_or_default().to_string()
+                    })
+                } else {
+                    Vec::new()
+                };
+                (Vec::new(), a)
+            };
+
+            *self.rendered_cache.borrow_mut() = Some(RenderedCache {
+                key,
+                output: out,
+                media,
+                affordances,
             });
-            (out, Vec::new(), affordances)
-        } else {
-            (out, Vec::new(), Vec::new())
         }
+
+        let guard = self.rendered_cache.borrow();
+        f(guard.as_ref().expect("rendered cache populated"))
     }
 }
 
 impl BlockContent for AgentMessageBlock {
     fn output(&self, ctx: &BlockContext) -> BlockOutput {
-        // Common path: no diagrams (or raw mode) renders plain markdown, with no affordance machinery and no extra output rebuild
-        if ctx.raw || self.mermaid.is_empty() {
+        // Common path: no closed diagrams (or raw mode) renders plain markdown with zero extra work.
+        if ctx.raw || !self.has_active_mermaid() {
             return self.content.output(ctx.width as usize);
         }
-        self.rendered_output(ctx).0
+        self.with_rendered_cache(ctx, |c| c.output.clone())
     }
 
     fn inline_media_placements(
@@ -193,12 +283,12 @@ impl BlockContent for AgentMessageBlock {
         ctx: &BlockContext,
     ) -> Vec<crate::ui::scrollback::block::AnchoredMedia> {
         if ctx.raw
-            || self.mermaid.is_empty()
             || !mermaid_content::scrollback_inline_mermaid_active(ctx.appearance.render_mermaid)
+            || !self.has_active_mermaid()
         {
             return Vec::new();
         }
-        self.rendered_output(ctx).1
+        self.with_rendered_cache(ctx, |c| c.media.clone())
     }
 
     fn diagram_affordances(&self, ctx: &BlockContext) -> Vec<mermaid_content::DiagramAffordance> {
@@ -211,7 +301,7 @@ impl BlockContent for AgentMessageBlock {
         {
             return Vec::new();
         }
-        self.rendered_output(ctx).2
+        self.with_rendered_cache(ctx, |c| c.affordances.clone())
     }
 
     fn estimate_extra_rows(&self, appearance: &AppearanceConfig) -> u16 {

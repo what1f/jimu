@@ -110,6 +110,15 @@ impl TerminalGuard {
         {
             guard.flags = negotiated_kitty_flags(None, None);
         }
+        #[cfg(all(feature = "mermaid", feature = "inline-image"))]
+        if crate::engine::terminal::image::scrollback_inline_overlay_active() {
+            static WARM_FONTS: Once = Once::new();
+            WARM_FONTS.call_once(|| {
+                let _ = thread::Builder::new()
+                    .name("merrow-font-warm".to_string())
+                    .spawn(merrow::warm_font_cache);
+            });
+        }
         Ok(guard)
     }
 

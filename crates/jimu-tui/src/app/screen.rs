@@ -76,11 +76,15 @@ struct Drawing {
 }
 
 /// Manages Kitty graphics placements for visible scrollback inline media (`frame.inline_media`),
-/// keeping image IDs scoped above `KITTY_PLACEMENT_ID` (`>= 100`) and clearing cleanly on scroll,
-/// modal/dropdown open, prompt preview ownership, resize, or exit.
+/// keeping image IDs scoped above `KITTY_PLACEMENT_ID` (`>= 100`).
+///
+/// Decouples image transmission (`a=t`, once per unique image key, LRU-cached in terminal RAM)
+/// from placement (`a=p`, ~60 bytes per visible move/crop) so scrolling never re-uploads PNG bytes.
 #[cfg(feature = "inline-image")]
 pub(super) struct ScrollbackMediaState {
     next_id: u32,
+    transmitted: std::collections::HashMap<ScrollbackMediaKey, u32>,
+    transmitted_order: std::collections::VecDeque<ScrollbackMediaKey>,
     active: Vec<ActiveScrollbackPlacement>,
     file_png_cache: std::collections::HashMap<std::path::PathBuf, Option<Arc<[u8]>>>,
     file_cache_order: std::collections::VecDeque<std::path::PathBuf>,
@@ -88,6 +92,8 @@ pub(super) struct ScrollbackMediaState {
 
 #[cfg(feature = "inline-image")]
 const SCROLLBACK_KITTY_ID_BASE: u32 = 100;
+#[cfg(feature = "inline-image")]
+const MAX_TRANSMITTED_IMAGES: usize = 48;
 #[cfg(feature = "inline-image")]
 const MAX_CACHED_FILE_PNGS: usize = 32;
 
@@ -104,11 +110,13 @@ struct ActiveScrollbackPlacement {
     key: ScrollbackMediaKey,
     occurrence: usize,
     image_id: u32,
+    placement_id: u32,
     screen_rect: Rect,
     full_rows: u16,
     top_crop_rows: u16,
     img_w: u32,
     img_h: u32,
+    max_cols: Option<u16>,
 }
 
 #[cfg(feature = "inline-image")]
@@ -116,6 +124,8 @@ impl Default for ScrollbackMediaState {
     fn default() -> Self {
         Self {
             next_id: SCROLLBACK_KITTY_ID_BASE,
+            transmitted: std::collections::HashMap::new(),
+            transmitted_order: std::collections::VecDeque::new(),
             active: Vec::new(),
             file_png_cache: std::collections::HashMap::new(),
             file_cache_order: std::collections::VecDeque::new(),
@@ -133,6 +143,13 @@ impl ScrollbackMediaState {
             id + 1
         };
         id
+    }
+
+    fn touch_transmitted(&mut self, key: &ScrollbackMediaKey) {
+        if let Some(pos) = self.transmitted_order.iter().position(|k| k == key) {
+            self.transmitted_order.remove(pos);
+        }
+        self.transmitted_order.push_back(key.clone());
     }
 
     fn resolve_png_bytes(
@@ -170,7 +187,8 @@ impl ScrollbackMediaState {
         placements: &[crate::ui::scrollback::render::InlineMediaPlacement],
     ) -> Option<String> {
         use crate::engine::terminal::image::{
-            KittyImageFormat, clear_kitty_image, place_inline_image, transmit_kitty_image,
+            KittyImageFormat, clear_kitty_placement, free_kitty_image, place_inline_image,
+            transmit_kitty_image,
         };
 
         let mut seen_counts: std::collections::HashMap<ScrollbackMediaKey, usize> =
@@ -208,71 +226,102 @@ impl ScrollbackMediaState {
 
         let prev = std::mem::take(&mut self.active);
         let mut kept: Vec<ActiveScrollbackPlacement> = Vec::with_capacity(desired.len());
-        let mut to_clear: Vec<u32> = Vec::new();
+        let mut esc = String::new();
 
         for old in prev {
-            let still_exact = desired.iter().any(|(key, occ, p)| {
-                *key == old.key
-                    && *occ == old.occurrence
-                    && p.screen_rect == old.screen_rect
+            if let Some((_, _, p)) = desired
+                .iter()
+                .find(|(key, occ, _)| *key == old.key && *occ == old.occurrence)
+            {
+                let unchanged = p.screen_rect == old.screen_rect
                     && p.full_rows == old.full_rows
                     && p.top_crop_rows == old.top_crop_rows
                     && p.info.width == old.img_w
                     && p.info.height == old.img_h
-            });
-            if still_exact {
-                kept.push(old);
+                    && p.info.max_cols == old.max_cols;
+                if unchanged {
+                    kept.push(old);
+                }
+                // If it moved/cropped, do NOT delete it — the `a=p` with the same (image_id,
+                // placement_id) below replaces it atomically in-place without flicker.
             } else {
-                to_clear.push(old.image_id);
+                // Scrolled off-screen or covered by modal/dropdown: remove placement only (`d=i`)
+                // so the uploaded image stays warm in terminal RAM for instant scroll-back.
+                esc.push_str(&clear_kitty_placement(old.image_id, old.placement_id));
             }
         }
 
-        let mut esc = String::new();
-        for id in to_clear {
-            esc.push_str(&clear_kitty_image(id));
-        }
-
-        let mut painted_any = false;
         let mut paint_buf = String::new();
-        for (key, occ, p) in desired {
+        for (key, occ, p) in &desired {
             if kept
                 .iter()
-                .any(|existing| existing.key == key && existing.occurrence == occ)
+                .any(|existing| existing.key == *key && existing.occurrence == *occ)
             {
+                self.touch_transmitted(key);
                 continue;
             }
-            let Some(png) = self.resolve_png_bytes(&p.info) else {
-                continue;
+
+            let image_id = if let Some(&existing_id) = self.transmitted.get(key) {
+                self.touch_transmitted(key);
+                existing_id
+            } else {
+                let Some(png) = self.resolve_png_bytes(&p.info) else {
+                    continue;
+                };
+                let new_id = self.alloc_id();
+                paint_buf.push_str(&transmit_kitty_image(&png, KittyImageFormat::Png, new_id));
+                self.transmitted.insert(key.clone(), new_id);
+                self.touch_transmitted(key);
+                new_id
             };
-            let image_id = self.alloc_id();
+
+            let placement_id = (*occ as u32).saturating_add(1);
             let Some(place_esc) = place_inline_image(
-                &png,
+                &[],
                 p.info.width,
                 p.info.height,
                 p.screen_rect,
                 p.full_rows,
                 p.top_crop_rows,
                 image_id,
+                placement_id,
+                p.info.max_cols,
                 false,
             ) else {
                 continue;
             };
-            paint_buf.push_str(&transmit_kitty_image(&png, KittyImageFormat::Png, image_id));
             paint_buf.push_str(&place_esc);
-            painted_any = true;
             kept.push(ActiveScrollbackPlacement {
-                key,
-                occurrence: occ,
+                key: key.clone(),
+                occurrence: *occ,
                 image_id,
+                placement_id,
                 screen_rect: p.screen_rect,
                 full_rows: p.full_rows,
                 top_crop_rows: p.top_crop_rows,
                 img_w: p.info.width,
                 img_h: p.info.height,
+                max_cols: p.info.max_cols,
             });
         }
 
-        if painted_any {
+        // Evict oldest off-screen transmitted images above the LRU cap to bound terminal GPU/RAM.
+        while self.transmitted_order.len() > MAX_TRANSMITTED_IMAGES {
+            let Some(evict_pos) = self
+                .transmitted_order
+                .iter()
+                .position(|k| !kept.iter().any(|a| a.key == *k))
+            else {
+                break;
+            };
+            if let Some(evicted_key) = self.transmitted_order.remove(evict_pos)
+                && let Some(evicted_id) = self.transmitted.remove(&evicted_key)
+            {
+                esc.push_str(&free_kitty_image(evicted_id));
+            }
+        }
+
+        if !paint_buf.is_empty() {
             esc.push_str("\x1b7");
             esc.push_str(&paint_buf);
             esc.push_str("\x1b8");
@@ -283,14 +332,23 @@ impl ScrollbackMediaState {
     }
 
     pub(super) fn clear_all(&mut self) -> Option<String> {
-        if self.active.is_empty() {
+        if self.active.is_empty() && self.transmitted.is_empty() {
             return None;
         }
         let mut esc = String::new();
+        let mut freed = std::collections::HashSet::new();
+        for (_, id) in self.transmitted.drain() {
+            if freed.insert(id) {
+                esc.push_str(&crate::engine::terminal::image::free_kitty_image(id));
+            }
+        }
+        self.transmitted_order.clear();
         for old in self.active.drain(..) {
-            esc.push_str(&crate::engine::terminal::image::clear_kitty_image(
-                old.image_id,
-            ));
+            if freed.insert(old.image_id) {
+                esc.push_str(&crate::engine::terminal::image::free_kitty_image(
+                    old.image_id,
+                ));
+            }
         }
         Some(esc)
     }

@@ -90,6 +90,8 @@ fn render_with_options(
         png: png.png,
         width_px: png.width_px,
         height_px: png.height_px,
+        columns: png.columns,
+        rows: png.rows,
     })
 }
 

@@ -4415,6 +4415,8 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
         assert!(rendered.png.starts_with(b"\x89PNG\r\n\x1a\n"));
         assert!(rendered.width_px > 0 && rendered.height_px > 0);
 
+        // Text-only terminal path (inline overlay off): merrow renders Unicode box-drawing art + framed fallback.
+        jimu_tui::engine::terminal::image::set_inline_overlay_force_off(true);
         let mut md = StreamingMarkdownRenderer::new(MarkdownStyle::default(), true);
         md.push_and_render(
             "```mermaid\ngraph LR\n  A[Client] --> B[Server]\n```\n",
@@ -4456,14 +4458,16 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
             fallback_plain.contains("mermaid: unknownDiagramType"),
             "unsupported diagrams must fall back to framed source box, got:\n{fallback_plain}"
         );
+        jimu_tui::engine::terminal::image::set_inline_overlay_force_off(false);
     }
 
-    // 3. ScrollbackPane emits inline_media PNG placement for Mermaid when scrollback_inline is active,
+    // 3. ScrollbackPane emits inline_media PNG placement for Mermaid immediately once a streaming
+    //    fence closes (no Unicode flash, no waiting for finish(), natural height > 24 for tall graphs),
     //    and falls back to Unicode art when inline overlay is forced off.
     #[cfg(all(feature = "mermaid", feature = "inline-image"))]
     {
         use jimu_tui::engine::terminal::image::{
-            set_inline_overlay_force_off, set_probed_kitty_graphics,
+            place_inline_image, set_inline_overlay_force_off, set_probed_kitty_graphics,
         };
         use jimu_tui::ui::scrollback::{
             AgentMessageBlock, RenderBlock, ScratchBuffer, ScrollbackEntry, ScrollbackPane,
@@ -4475,12 +4479,16 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
         set_probed_kitty_graphics(true);
         set_inline_overlay_force_off(false);
 
-        let area = Rect::new(0, 0, 80, 30);
-        let mut buf = Buffer::empty(area);
+        let area = Rect::new(2, 0, 100, 40);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 102, 40));
         let mut scratch = ScratchBuffer::default();
         let mut state = ScrollbackState::new();
+        let mut streaming_block = AgentMessageBlock::streaming();
+        streaming_block.push_chunk(
+            "```mermaid\nflowchart TD\n  N1[Step 1] --> N2[Step 2]\n  N2 --> N3[Step 3]\n  N3 --> N4[Step 4]\n  N4 --> N5[Step 5]\n  N5 --> N6[Step 6]\n  N6 --> N7[Step 7]\n  N7 --> N8[Step 8]\n```\nMore text streaming...",
+        );
         state.push(ScrollbackEntry::new(RenderBlock::AgentMessage(
-            AgentMessageBlock::new("```mermaid\ngraph LR\n  A[Alpha] --> B[Beta]\n```\n"),
+            streaming_block,
         )));
 
         let frame = ScrollbackPane::new().render(area, &mut buf, &mut state, &mut scratch);
@@ -4490,7 +4498,7 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
                 .inline_media
                 .iter()
                 .find(|p| p.info.inline_png.is_some())
-                .expect("scrollback Mermaid block should emit an inline PNG placement");
+                .expect("closed streaming Mermaid fence should emit an inline PNG immediately");
             assert!(
                 png_placement
                     .info
@@ -4498,7 +4506,39 @@ fn graphics_capabilities_merrow_and_scrollback_inline_media_e2e() {
                     .as_deref()
                     .is_some_and(|b| b.starts_with(b"\x89PNG\r\n\x1a\n"))
             );
-            assert!(png_placement.full_rows > 0 && png_placement.screen_rect.height > 0);
+            assert!(
+                png_placement.full_rows > 24,
+                "tall 8-layer flowchart must keep natural readable height (> 24 rows), got {}",
+                png_placement.full_rows
+            );
+            assert!(png_placement.info.max_cols.is_some());
+            let esc = place_inline_image(
+                &[],
+                png_placement.info.width,
+                png_placement.info.height,
+                png_placement.screen_rect,
+                png_placement.full_rows,
+                png_placement.top_crop_rows,
+                100,
+                1,
+                png_placement.info.max_cols,
+                false,
+            )
+            .expect("Kitty placement escape");
+            // Left-aligned with area.x (1-based column = area.x + 1), using placement ID p=1.
+            let expected_pos = format!(
+                "\x1b[{};{}H",
+                png_placement.screen_rect.y + 1,
+                png_placement.screen_rect.x + 1
+            );
+            assert!(
+                esc.starts_with(&expected_pos),
+                "expected left-aligned placement {expected_pos:?}, got {esc:?}"
+            );
+            assert!(
+                esc.contains("a=p,i=100,p=1,"),
+                "expected decoupled a=p placement, got {esc:?}"
+            );
         }
 
         // Forcing scrollback inline overlay off must suppress inline PNG placements cleanly.

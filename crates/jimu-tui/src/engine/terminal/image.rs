@@ -507,9 +507,22 @@ fn kitty_chunked_escape(image_data: &[u8], first_chunk_header: &str) -> String {
 ///
 /// Tiny escape (~50 bytes): no image data, just placement metadata.
 pub fn place_kitty_image(image_id: u32, cols: u16, rows: u16, z: i32) -> String {
+    place_kitty_image_with_placement(image_id, image_id, cols, rows, z)
+}
+
+/// Place an already-transmitted image under an explicit `placement_id` (`a=p,i=...,p=...`).
+/// Repeating with the same `(image_id, placement_id)` atomically moves/updates the placement
+/// without re-uploading image data.
+pub fn place_kitty_image_with_placement(
+    image_id: u32,
+    placement_id: u32,
+    cols: u16,
+    rows: u16,
+    z: i32,
+) -> String {
     format!(
         "\x1b_Ga=p,i={},p={},c={},r={},z={},C=1,q=2\x1b\\",
-        image_id, image_id, cols, rows, z,
+        image_id, placement_id, cols, rows, z,
     )
 }
 
@@ -527,15 +540,44 @@ pub fn place_kitty_image_cropped(
     src_w: u32,
     src_h: u32,
 ) -> String {
-    format!(
-        "\x1b_Ga=p,i={},p={},c={},r={},z={},x={},y={},w={},h={},C=1,q=2\x1b\\",
+    place_kitty_image_cropped_with_placement(
         image_id, image_id, cols, rows, z, src_x, src_y, src_w, src_h,
     )
 }
 
-/// Build a Kitty escape sequence to delete a specific image by ID.
+/// Place an already-transmitted image with explicit `placement_id` and source crop (`a=p`).
+#[allow(clippy::too_many_arguments)]
+pub fn place_kitty_image_cropped_with_placement(
+    image_id: u32,
+    placement_id: u32,
+    cols: u16,
+    rows: u16,
+    z: i32,
+    src_x: u32,
+    src_y: u32,
+    src_w: u32,
+    src_h: u32,
+) -> String {
+    format!(
+        "\x1b_Ga=p,i={},p={},c={},r={},z={},x={},y={},w={},h={},C=1,q=2\x1b\\",
+        image_id, placement_id, cols, rows, z, src_x, src_y, src_w, src_h,
+    )
+}
+
+/// Build a Kitty escape sequence to delete placements for an image ID (keeping stored data).
 pub fn clear_kitty_image(image_id: u32) -> String {
     format!("\x1b_Ga=d,d=i,i={image_id},q=2\x1b\\")
+}
+
+/// Delete one specific Kitty placement (`d=i`) while keeping the uploaded image data in terminal RAM
+/// so scrolling back onto screen only needs a tiny `a=p` placement (~60 bytes, zero re-upload).
+pub fn clear_kitty_placement(image_id: u32, placement_id: u32) -> String {
+    format!("\x1b_Ga=d,d=i,i={image_id},p={placement_id},q=2\x1b\\")
+}
+
+/// Delete all placements AND free the stored Kitty image data in terminal RAM (`d=I`).
+pub fn free_kitty_image(image_id: u32) -> String {
+    format!("\x1b_Ga=d,d=I,i={image_id},q=2\x1b\\")
 }
 
 // -------------------------------------------------------------------------
@@ -611,9 +653,9 @@ pub fn transmit_inline_image(image_data: &[u8], image_id: u32) -> Option<String>
     }
 }
 
-/// For Kitty: ~80 bytes (no image data, just placement with crop).
+/// For Kitty: ~60 bytes (no image data, just placement with optional crop).
+/// Left-aligned with `area.x` so diagrams sit cleanly beneath left-aligned Markdown content.
 /// For iTerm2: sends full image data only when `emit_iterm_data` is true (no crop support).
-/// Pass `false` after the first placement to avoid re-decoding the same image on every TUI frame.
 #[allow(clippy::too_many_arguments)]
 pub fn place_inline_image(
     image_data: &[u8],
@@ -623,6 +665,8 @@ pub fn place_inline_image(
     full_rows: u16,
     top_crop_rows: u16,
     image_id: u32,
+    placement_id: u32,
+    max_cols: Option<u16>,
     emit_iterm_data: bool,
 ) -> Option<String> {
     let caps = graphics_capabilities();
@@ -635,10 +679,10 @@ pub fn place_inline_image(
         return None;
     }
 
-    // Compute fit dimensions as if the full image were visible.
-    let (fit_cols, fit_rows) = fit_image_to_cells(img_w, img_h, area.width, full_rows);
-    let pad_x = area.width.saturating_sub(fit_cols) / 2;
-    let img_x = area.x + pad_x;
+    // Compute fit dimensions as if the full image were visible, respecting natural column cap.
+    let col_budget = max_cols.map_or(area.width, |c| c.min(area.width)).max(1);
+    let (fit_cols, fit_rows) = fit_image_to_cells(img_w, img_h, col_budget, full_rows);
+    let img_x = area.x;
     let img_y = area.y;
 
     let mut esc = String::new();
@@ -646,29 +690,42 @@ pub fn place_inline_image(
     match protocol {
         GraphicsProtocol::Kitty => {
             let visible_rows = area.height.min(fit_rows);
+            if visible_rows == 0 {
+                return None;
+            }
             if top_crop_rows > 0 || visible_rows < fit_rows {
                 let src_y = if fit_rows > 0 {
-                    (top_crop_rows as u32 * img_h) / fit_rows as u32
+                    ((u64::from(top_crop_rows) * u64::from(img_h)) / u64::from(fit_rows))
+                        .min(u64::from(img_h.saturating_sub(1))) as u32
                 } else {
                     0
                 };
+                let max_h = img_h.saturating_sub(src_y).max(1);
                 let src_h = if fit_rows > 0 {
-                    (visible_rows as u32 * img_h) / fit_rows as u32
+                    ((u64::from(visible_rows) * u64::from(img_h)) / u64::from(fit_rows))
+                        .clamp(1, u64::from(max_h)) as u32
                 } else {
-                    img_h
+                    max_h
                 };
-                esc.push_str(&place_kitty_image_cropped(
+                esc.push_str(&place_kitty_image_cropped_with_placement(
                     image_id,
+                    placement_id,
                     fit_cols,
                     visible_rows,
                     -1,
                     0,
                     src_y,
                     img_w,
-                    src_h.max(1),
+                    src_h,
                 ));
             } else {
-                esc.push_str(&place_kitty_image(image_id, fit_cols, fit_rows, -1));
+                esc.push_str(&place_kitty_image_with_placement(
+                    image_id,
+                    placement_id,
+                    fit_cols,
+                    fit_rows,
+                    -1,
+                ));
             }
         }
         GraphicsProtocol::ITerm2 => {
@@ -679,6 +736,11 @@ pub fn place_inline_image(
         GraphicsProtocol::None => unreachable!(),
     }
     Some(esc)
+}
+
+/// Measured terminal cell width/height ratio (fallback 0.5 for typical ~8×16 px monospace cells).
+pub fn cell_aspect_ratio() -> f64 {
+    cell_aspect()
 }
 
 /// Fallback cell width/height ratio (typical monospace cell ~8×16 px), used when the terminal does not report its pixel size.

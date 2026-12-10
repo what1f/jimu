@@ -430,6 +430,7 @@ mod inline_png {
         png: Arc<[u8]>,
         width_px: u32,
         height_px: u32,
+        columns: u16,
         cache_id: u64,
     }
 
@@ -495,7 +496,7 @@ mod inline_png {
         } else {
             MermaidTheme::Light
         };
-        let target_cols = content_width.saturating_sub(2).max(16);
+        let target_cols = content_width.clamp(16, 255);
         let rendered = MerrowEngine::new()
             .render_for_columns(source, mermaid_theme, target_cols, None)
             .ok()
@@ -503,6 +504,7 @@ mod inline_png {
                 png: Arc::from(diagram.png),
                 width_px: diagram.width_px,
                 height_px: diagram.height_px,
+                columns: diagram.columns,
                 cache_id: derive_cache_id(&key),
             });
         if let Ok(mut guard) = cache().lock() {
@@ -511,13 +513,32 @@ mod inline_png {
         rendered
     }
 
-    fn mermaid_inline_rows(width_px: u32, height_px: u32, content_width: u16) -> u16 {
-        let max_cols = content_width.max(4);
-        let max_rows = (content_width / 2).clamp(6, 24);
-        let (_cols, rows) = crate::engine::terminal::image::fit_image_to_cells(
-            width_px, height_px, max_cols, max_rows,
-        );
-        rows.max(1)
+    /// Compute natural readable `(cols, rows)` for an inline Mermaid diagram.
+    ///
+    /// Matches `mermaid-tui` sizing: diagram labels render at ~1:1 with terminal text size,
+    /// capped by available width and the Kitty 255-cell protocol limit (never squished to 24 rows).
+    fn mermaid_inline_cells(
+        width_px: u32,
+        height_px: u32,
+        natural_cols: u16,
+        content_width: u16,
+    ) -> (u16, u16) {
+        const MAX_CELLS: u16 = 255;
+        let max_cols = content_width.clamp(4, MAX_CELLS);
+        let mut cols = natural_cols.clamp(8, max_cols);
+        let aspect = crate::engine::terminal::image::cell_aspect_ratio();
+        let img_w = f64::from(width_px.max(1));
+        let img_h = f64::from(height_px.max(1));
+        let mut rows = ((f64::from(cols) * img_h / img_w) * aspect)
+            .round()
+            .max(1.0);
+        if rows > f64::from(MAX_CELLS) {
+            cols = ((f64::from(cols) * f64::from(MAX_CELLS)) / rows)
+                .round()
+                .clamp(4.0, f64::from(max_cols)) as u16;
+            rows = f64::from(MAX_CELLS);
+        }
+        (cols, rows as u16)
     }
 
     /// Replace Mermaid Unicode-art ranges with blank image placeholder rows when `merrow` PNG
@@ -556,7 +577,12 @@ mod inline_png {
             let adj_end = (orig_end as isize + delta) as usize;
 
             let after_end = if let Some(cached) = render_cached_png(&source, content_width) {
-                let rows = mermaid_inline_rows(cached.width_px, cached.height_px, content_width);
+                let (cols, rows) = mermaid_inline_cells(
+                    cached.width_px,
+                    cached.height_px,
+                    cached.columns,
+                    content_width,
+                );
                 let old_prewrap_count = prewrap_range.end - prewrap_range.start;
                 let logical_rows = usize::from(rows).min(old_prewrap_count);
                 let mut replacement = Vec::with_capacity(usize::from(rows));
@@ -577,6 +603,7 @@ mod inline_png {
                         alt_text: "mermaid".to_string(),
                         inline_png: Some(cached.png),
                         cache_key: Some(cached.cache_id),
+                        max_cols: Some(cols),
                     },
                     row_offset: adj_start as u16,
                     rows,

@@ -19,6 +19,8 @@ pub struct InlineMediaInfo {
     pub inline_png: Option<std::sync::Arc<[u8]>>,
     /// Optional stable cache identity (e.g. content+theme+width hash for in-memory PNGs).
     pub cache_key: Option<u64>,
+    /// Optional natural maximum column width (prevents tiny diagrams from stretching across wide terminals).
+    pub max_cols: Option<u16>,
 }
 
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "tiff", "tif"];

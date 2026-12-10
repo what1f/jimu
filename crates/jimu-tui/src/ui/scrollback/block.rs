@@ -870,7 +870,7 @@ impl RenderBlock {
     /// rebuilds the wrap transparently. Called by `ScrollbackState::evict_offscreen_render_caches`.
     pub fn evict_render_caches(&self) {
         match self {
-            RenderBlock::AgentMessage(b) => b.content().evict_wrap_cache(),
+            RenderBlock::AgentMessage(b) => b.evict_render_caches(),
             RenderBlock::Thinking(b) => b.content().evict_wrap_cache(),
             RenderBlock::Btw(b) => b.content().evict_wrap_cache(),
             _ => {}

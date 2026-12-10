@@ -793,6 +793,7 @@ pub(crate) fn render_scrolled_entries_with_selection_boundaries(
                         alt_text: String::new(),
                         inline_png: None,
                         cache_key: None,
+                        max_cols: None,
                     },
                     screen_rect: ratatui::layout::Rect {
                         x: entry_content_area.x,
