@@ -2,8 +2,8 @@ use crate::middleware::{FfiAgentMiddleware, JimuMiddlewareCallbacks, SendMiddlew
 use crate::tools::{FfiAgentTool, JimuToolCallbacks, SendToolCallbacks};
 use crate::transport::{FfiHttpTransport, JimuHttpCallbacks, SendHttpCallbacks};
 use crate::types::{
-    FfiCompactionResultJson, FfiEvent, FfiPromptRequest, FfiSessionConfig, FfiSessionInfo,
-    FfiToolSpec, JimuStatus,
+    FfiBackgroundNotification, FfiCompactionResultJson, FfiEvent, FfiPromptRequest,
+    FfiSessionConfig, FfiSessionInfo, FfiToolSpec, JimuStatus,
 };
 use futures_channel::oneshot;
 use futures_executor::ThreadPool;
@@ -13,9 +13,12 @@ use jimu_ai::{
     AssistantBlock, AssistantMessageEvent, Client, ContentPart, Message, Model, StopReason,
     ThinkingLevel,
 };
+#[cfg(not(target_os = "ios"))]
+use jimu_kit::BackgroundEventSender;
 use jimu_kit::{
-    CALL_TOOL_NAME, CODEMODE_EXEC_TOOL_NAME, KitError, KitEvent, KitSession, KitSessionConfig,
-    KitToolSpec, SkillDiscoveryConfig, TOOL_SEARCH_NAME,
+    BackgroundNotification, CALL_TOOL_NAME, CODEMODE_EXEC_TOOL_NAME, KitError, KitEvent,
+    KitEventStream, KitSession, KitSessionConfig, KitToolSpec, SkillDiscoveryConfig,
+    TOOL_SEARCH_NAME,
 };
 use jimu_session::{
     JsonlSessionStore, MemorySessionStore, SessionEntry, SessionError, SessionEvent, SessionStore,
@@ -239,7 +242,7 @@ impl FfiSession {
             ));
         }
 
-        let mut stream = {
+        let stream = {
             let mut state = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
             if state.closed {
                 return Err((JimuStatus::ErrClosed, "session is closed".to_string()));
@@ -255,6 +258,73 @@ impl FfiSession {
             stream
         };
 
+        self.drive_kit_stream(stream, ctx, on_event, on_done);
+        Ok(())
+    }
+
+    pub(crate) fn enqueue_background_event(
+        &self,
+        req: FfiBackgroundNotification,
+    ) -> Result<(), (JimuStatus, String)> {
+        self.check_open()?;
+        let timestamp_ms = req.timestamp_ms.unwrap_or_else(|| {
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as u64)
+                .unwrap_or(0)
+        });
+        self.kit.background_sender().send(BackgroundNotification {
+            source_id: req.source_id,
+            kind: req.kind,
+            summary: req.summary,
+            xml_payload: req.xml_payload,
+            timestamp_ms,
+        });
+        Ok(())
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    pub(crate) fn background_sender(&self) -> Result<BackgroundEventSender, (JimuStatus, String)> {
+        self.check_open()?;
+        Ok(self.kit.background_sender())
+    }
+
+    pub(crate) fn start_background_turn(
+        self: &Arc<Self>,
+        ctx: SendCallbackCtx,
+        on_event: JimuEventFn,
+        on_done: JimuStreamDoneFn,
+    ) -> Result<bool, (JimuStatus, String)> {
+        let stream = {
+            let mut state = self.lifecycle.lock().unwrap_or_else(|e| e.into_inner());
+            if state.closed {
+                return Err((JimuStatus::ErrClosed, "session is closed".to_string()));
+            }
+            if state.active_waiters.is_some() {
+                return Err((JimuStatus::ErrBusy, "session is currently busy".to_string()));
+            }
+            let Some(stream) = self
+                .kit
+                .run_background_turn_owned()
+                .map_err(map_kit_error)?
+            else {
+                return Ok(false);
+            };
+            state.active_waiters = Some(Vec::new());
+            stream
+        };
+
+        self.drive_kit_stream(stream, ctx, on_event, on_done);
+        Ok(true)
+    }
+
+    fn drive_kit_stream(
+        self: &Arc<Self>,
+        mut stream: KitEventStream<'static>,
+        ctx: SendCallbackCtx,
+        on_event: JimuEventFn,
+        on_done: JimuStreamDoneFn,
+    ) {
         let this = Arc::clone(self);
         global_pool().spawn_ok(async move {
             let emit = move |event: &FfiEvent| {
@@ -422,8 +492,6 @@ impl FfiSession {
                 let _ = w.send(());
             }
         });
-
-        Ok(())
     }
 
     pub(crate) fn steer(&self, id: String, text: String, is_meta: bool) -> bool {

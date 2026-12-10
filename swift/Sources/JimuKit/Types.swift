@@ -732,6 +732,60 @@ public struct JimuAfterToolCallOverride: Sendable, Equatable, Encodable {
     }
 }
 
+/// Request passed to `JimuConfiguration.approveServerTool` before a provider executes a remote MCP tool.
+public struct JimuServerToolApprovalRequest: Sendable, Equatable {
+    public let id: String
+    public let endpoint: String
+    public let serverLabel: String
+    public let name: String
+    public let arguments: String
+
+    public init(
+        id: String,
+        endpoint: String = "",
+        serverLabel: String,
+        name: String,
+        arguments: String
+    ) {
+        self.id = id
+        self.endpoint = endpoint
+        self.serverLabel = serverLabel
+        self.name = name
+        self.arguments = arguments
+    }
+}
+
+/// A background wakeup notification enqueued into the session's wakeup inbox.
+public struct JimuBackgroundNotification: Sendable, Equatable, Encodable {
+    public var sourceID: String
+    public var kind: String
+    public var summary: String
+    public var xmlPayload: String
+    public var timestampMs: UInt64?
+
+    public init(
+        sourceID: String,
+        kind: String,
+        summary: String,
+        xmlPayload: String,
+        timestampMs: UInt64? = nil
+    ) {
+        self.sourceID = sourceID
+        self.kind = kind
+        self.summary = summary
+        self.xmlPayload = xmlPayload
+        self.timestampMs = timestampMs
+    }
+
+    enum CodingKeys: String, CodingKey {
+        case sourceID = "source_id"
+        case kind
+        case summary
+        case xmlPayload = "xml_payload"
+        case timestampMs = "timestamp_ms"
+    }
+}
+
 /// Session-wide hooks invoked before and after every tool call (resident, deferred, and codemode).
 public struct JimuToolHooks: Sendable {
     public var beforeToolCall: (@Sendable (JimuBeforeToolCallContext) async throws -> JimuBeforeToolCallDecision?)?
@@ -788,6 +842,8 @@ public struct JimuConfiguration: Sendable {
     public var beforeRequest: (@Sendable (Data) async throws -> Void)?
     /// Optional session-wide hooks invoked before and after every tool call.
     public var toolHooks: JimuToolHooks?
+    /// Optional approval callback for provider-hosted remote MCP tool requests (`nil` keeps default deny).
+    public var approveServerTool: (@Sendable (JimuServerToolApprovalRequest) async throws -> Bool?)?
 
     public init(
         model: JimuModel,
@@ -820,7 +876,8 @@ public struct JimuConfiguration: Sendable {
         httpClient: (any JimuHTTPClient)? = nil,
         authorizeRequest: JimuRequestAuthorizer? = nil,
         beforeRequest: (@Sendable (Data) async throws -> Void)? = nil,
-        toolHooks: JimuToolHooks? = nil
+        toolHooks: JimuToolHooks? = nil,
+        approveServerTool: (@Sendable (JimuServerToolApprovalRequest) async throws -> Bool?)? = nil
     ) {
         self.model = model
         self.systemPrompt = systemPrompt
@@ -853,5 +910,6 @@ public struct JimuConfiguration: Sendable {
         self.authorizeRequest = authorizeRequest
         self.beforeRequest = beforeRequest
         self.toolHooks = toolHooks
+        self.approveServerTool = approveServerTool
     }
 }

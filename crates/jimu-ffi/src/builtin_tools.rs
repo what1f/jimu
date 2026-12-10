@@ -1,4 +1,4 @@
-use crate::session::{JimuEventFn, JimuResultDoneFn, JimuVoidDoneFn, SendCallbackCtx};
+use crate::session::{JimuEventFn, JimuResultDoneFn, JimuSession, JimuVoidDoneFn, SendCallbackCtx};
 use crate::transport::{FfiHttpTransport, JimuHttpCallbacks, SendHttpCallbacks};
 use crate::{JimuStatus, read_cstr, write_out_string};
 use futures_channel::oneshot;
@@ -6,9 +6,11 @@ use futures_util::FutureExt;
 use jimu_agent::{AgentTool, AgentToolResult, ToolProgressCallback};
 use jimu_ai::{BoxFuture, CancelToken, HttpTransport};
 #[cfg(not(target_os = "ios"))]
+use jimu_kit::{BackgroundEventSender, BackgroundNotification};
+#[cfg(not(target_os = "ios"))]
 use jimu_tools::{
-    BackgroundEventCallback, ExecCommandTool, MonitorManager, MonitorTool, ProcessChangeCallback,
-    ProcessSessionManager, WriteStdinTool,
+    BackgroundEventCallback, BackgroundToolEvent, ExecCommandTool, MonitorManager, MonitorTool,
+    ProcessChangeCallback, ProcessSessionManager, WriteStdinTool, format_background_events_xml,
 };
 use jimu_tools::{
     EditTool, FindTool, GrepTool, ReadTool, SleepTool, ToolDefinitionOverride, WakeGate,
@@ -106,6 +108,8 @@ struct BuiltinEnv {
     #[cfg(not(target_os = "ios"))]
     background_event: Option<BackgroundEventCallback>,
     #[cfg(not(target_os = "ios"))]
+    session_senders: Arc<Mutex<Vec<BackgroundEventSender>>>,
+    #[cfg(not(target_os = "ios"))]
     exec_sessions_changed: Option<ProcessChangeCallback>,
     #[cfg(not(target_os = "ios"))]
     process_manager: ManagerSlot,
@@ -141,6 +145,11 @@ impl BuiltinEnv {
             let active = state.active.values().cloned().collect::<Vec<_>>();
             (active, std::mem::take(&mut state.cleanup))
         };
+        #[cfg(not(target_os = "ios"))]
+        self.session_senders
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clear();
         if active.is_empty() && cleanup.is_empty() {
             self.shutdown_done.send_replace(true);
             return true;
@@ -309,18 +318,35 @@ pub unsafe extern "C" fn jimu_builtin_env_create(
             }));
         }
         #[cfg(not(target_os = "ios"))]
-        let background_event = host.as_ref().and_then(|host| {
-            let send = host.background_event?;
-            let host = host.clone();
+        let session_senders: Arc<Mutex<Vec<BackgroundEventSender>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        #[cfg(not(target_os = "ios"))]
+        let background_event = {
+            let host_cb = host.as_ref().and_then(|host| {
+                let send = host.background_event?;
+                Some((host.clone(), send))
+            });
+            let senders = Arc::clone(&session_senders);
             let callback: BackgroundEventCallback = Arc::new(move |event| {
-                if let Ok(json) = serde_json::to_string(&event)
+                // Enqueue into attached session wakeup inboxes BEFORE notifying the Swift host
+                // stream so consumers reacting to `agent.backgroundEvents` can immediately call
+                // `runBackgroundTurn()` without racing the inbox push.
+                let attached = senders.lock().unwrap_or_else(|e| e.into_inner()).clone();
+                if !attached.is_empty() {
+                    let notification = background_tool_event_to_notification(&event);
+                    for sender in attached {
+                        sender.send(notification.clone());
+                    }
+                }
+                if let Some((host, send)) = &host_cb
+                    && let Ok(json) = serde_json::to_string(&event)
                     && let Ok(json) = CString::new(json)
                 {
                     send(host.ctx.as_ptr(), json.as_ptr());
                 }
             });
             Some(callback)
-        });
+        };
         #[cfg(not(target_os = "ios"))]
         let exec_sessions_changed = host.and_then(|host| {
             let notify = host.exec_sessions_changed?;
@@ -341,6 +367,8 @@ pub unsafe extern "C" fn jimu_builtin_env_create(
             wake_gate: WakeGate::new(),
             #[cfg(not(target_os = "ios"))]
             background_event,
+            #[cfg(not(target_os = "ios"))]
+            session_senders,
             #[cfg(not(target_os = "ios"))]
             exec_sessions_changed,
             #[cfg(not(target_os = "ios"))]
@@ -773,6 +801,89 @@ pub unsafe extern "C" fn jimu_builtin_env_kill_exec_session(
     }))
     .unwrap_or_else(|_| {
         unsafe { write_out_string(out_error, "panic inside jimu_builtin_env_kill_exec_session") };
+        JimuStatus::ErrInternal
+    })
+}
+
+#[cfg(not(target_os = "ios"))]
+fn background_tool_event_to_notification(event: &BackgroundToolEvent) -> BackgroundNotification {
+    let (source_id, kind, summary) = match event {
+        BackgroundToolEvent::MonitorLines { id, name, .. } => (
+            id.clone(),
+            "monitor_lines".to_string(),
+            format!("Monitor {name} produced output"),
+        ),
+        BackgroundToolEvent::MonitorExited { id, name, .. } => (
+            id.clone(),
+            "monitor_exited".to_string(),
+            format!("Monitor {name} exited"),
+        ),
+        BackgroundToolEvent::ShellExited {
+            session_id,
+            command,
+            ..
+        } => (
+            session_id.to_string(),
+            "shell_exited".to_string(),
+            format!("Shell command exited: {command}"),
+        ),
+    };
+    let xml_payload = format_background_events_xml(std::slice::from_ref(event));
+    BackgroundNotification {
+        source_id,
+        kind,
+        summary,
+        xml_payload,
+        timestamp_ms: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jimu_builtin_env_attach_session(
+    env: *mut JimuBuiltinEnv,
+    session: *mut JimuSession,
+    out_error: *mut *mut c_char,
+) -> JimuStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(env) = (unsafe { env.as_ref() }) else {
+            unsafe { write_out_string(out_error, "env is null") };
+            return JimuStatus::ErrInvalidArgument;
+        };
+        let Some(session) = (unsafe { session.as_ref() }) else {
+            unsafe { write_out_string(out_error, "session handle must not be null") };
+            return JimuStatus::ErrInvalidArgument;
+        };
+        #[cfg(not(target_os = "ios"))]
+        {
+            let sender = match session.inner.background_sender() {
+                Ok(sender) => sender,
+                Err((code, msg)) => {
+                    unsafe { write_out_string(out_error, msg) };
+                    return code;
+                }
+            };
+            let closed = env.0.state.lock().unwrap_or_else(|e| e.into_inner()).closed;
+            if closed {
+                unsafe { write_out_string(out_error, "Workspace tools are closed") };
+                return JimuStatus::ErrClosed;
+            }
+            env.0
+                .session_senders
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(sender);
+        }
+        #[cfg(target_os = "ios")]
+        {
+            let _ = (env, session);
+        }
+        JimuStatus::Ok
+    }))
+    .unwrap_or_else(|_| {
+        unsafe { write_out_string(out_error, "panic inside jimu_builtin_env_attach_session") };
         JimuStatus::ErrInternal
     })
 }

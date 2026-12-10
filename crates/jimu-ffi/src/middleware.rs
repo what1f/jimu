@@ -5,8 +5,8 @@ use futures_util::future::select;
 use jimu_agent::{
     AfterToolCallCtx, AfterToolCallResult, AgentMiddleware, BeforeToolCallCtx, BeforeToolCallResult,
 };
-use jimu_ai::{BoxFuture, CancelToken};
-use serde::Serialize;
+use jimu_ai::{BoxFuture, CancelToken, ServerToolApproval};
+use serde::{Deserialize, Serialize};
 use std::ffi::{CString, c_char, c_void};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -26,12 +26,15 @@ pub struct JimuMiddlewareCallbacks {
     pub ctx: *mut c_void,
     pub before_tool_call: Option<JimuMiddlewareHookFn>,
     pub after_tool_call: Option<JimuMiddlewareHookFn>,
+    pub approve_server_tool: Option<JimuMiddlewareHookFn>,
     pub cancel: Option<JimuMiddlewareCancelFn>,
 }
 
 impl JimuMiddlewareCallbacks {
     pub(crate) fn has_hooks(&self) -> bool {
-        self.before_tool_call.is_some() || self.after_tool_call.is_some()
+        self.before_tool_call.is_some()
+            || self.after_tool_call.is_some()
+            || self.approve_server_tool.is_some()
     }
 }
 
@@ -108,6 +111,20 @@ struct AfterPayload<'a> {
     result: &'a jimu_agent::AgentToolResult,
 }
 
+#[derive(Serialize)]
+struct ApproveServerToolPayload<'a> {
+    id: &'a str,
+    endpoint: &'a str,
+    server_label: &'a str,
+    name: &'a str,
+    arguments: &'a str,
+}
+
+#[derive(Deserialize)]
+struct ApproveServerToolResponse {
+    approved: bool,
+}
+
 pub(crate) struct FfiAgentMiddleware {
     callbacks: SendMiddlewareCallbacks,
     next_call_id: AtomicU64,
@@ -162,6 +179,37 @@ impl FfiAgentMiddleware {
 }
 
 impl AgentMiddleware for FfiAgentMiddleware {
+    fn approve_server_tool<'a>(
+        &'a self,
+        request: &'a ServerToolApproval,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Option<bool>> {
+        let Some(hook) = self.callbacks.raw.approve_server_tool else {
+            return Box::pin(async { None });
+        };
+        let payload = serde_json::to_string(&ApproveServerToolPayload {
+            id: &request.id,
+            endpoint: &request.endpoint,
+            server_label: &request.server_label,
+            name: &request.name,
+            arguments: &request.arguments,
+        });
+        Box::pin(async move {
+            let Ok(payload_json) = payload else {
+                return Some(false);
+            };
+            let raw = self.invoke(hook, payload_json, cancel).await?;
+            let trimmed = raw.trim();
+            if trimmed == "null" {
+                return None;
+            }
+            match serde_json::from_str::<ApproveServerToolResponse>(trimmed) {
+                Ok(decision) => Some(decision.approved),
+                Err(_) => Some(false),
+            }
+        })
+    }
+
     fn before_tool_call<'a>(
         &'a self,
         ctx: BeforeToolCallCtx<'a>,

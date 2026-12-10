@@ -24,6 +24,82 @@ pub enum JimuStatus {
     ErrCorruptSession = 9,
 }
 
+/// C-ABI permission mode matching `enum JimuPermissionMode` in `include/jimu.h`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JimuPermissionMode {
+    Default = 0,
+    AcceptEdits = 1,
+    Plan = 2,
+    BypassPermissions = 3,
+}
+
+impl From<jimu_tools::PermissionMode> for JimuPermissionMode {
+    fn from(mode: jimu_tools::PermissionMode) -> Self {
+        match mode {
+            jimu_tools::PermissionMode::Default => Self::Default,
+            jimu_tools::PermissionMode::AcceptEdits => Self::AcceptEdits,
+            jimu_tools::PermissionMode::Plan => Self::Plan,
+            jimu_tools::PermissionMode::BypassPermissions => Self::BypassPermissions,
+        }
+    }
+}
+
+impl From<JimuPermissionMode> for jimu_tools::PermissionMode {
+    fn from(mode: JimuPermissionMode) -> Self {
+        match mode {
+            JimuPermissionMode::Default => Self::Default,
+            JimuPermissionMode::AcceptEdits => Self::AcceptEdits,
+            JimuPermissionMode::Plan => Self::Plan,
+            JimuPermissionMode::BypassPermissions => Self::BypassPermissions,
+        }
+    }
+}
+
+impl TryFrom<u32> for JimuPermissionMode {
+    type Error = String;
+
+    fn try_from(raw: u32) -> Result<Self, Self::Error> {
+        match raw {
+            0 => Ok(Self::Default),
+            1 => Ok(Self::AcceptEdits),
+            2 => Ok(Self::Plan),
+            3 => Ok(Self::BypassPermissions),
+            other => Err(format!("invalid JimuPermissionMode value: {other}")),
+        }
+    }
+}
+
+/// C-ABI tool permission class matching `enum JimuToolPermissionClass` in `include/jimu.h`.
+#[repr(u32)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum JimuToolPermissionClass {
+    Gateway = 0,
+    ReadOnly = 1,
+    Edit = 2,
+    Execute = 3,
+}
+
+impl From<jimu_tools::ToolPermissionClass> for JimuToolPermissionClass {
+    fn from(class: jimu_tools::ToolPermissionClass) -> Self {
+        match class {
+            jimu_tools::ToolPermissionClass::Gateway => Self::Gateway,
+            jimu_tools::ToolPermissionClass::ReadOnly => Self::ReadOnly,
+            jimu_tools::ToolPermissionClass::Edit => Self::Edit,
+            jimu_tools::ToolPermissionClass::Execute => Self::Execute,
+        }
+    }
+}
+
+/// C-ABI permission evaluation result matching `struct JimuToolPermissionEvaluation`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct JimuToolPermissionEvaluation {
+    pub permission_class: JimuToolPermissionClass,
+    pub requires_approval: bool,
+    pub blocked_in_plan: bool,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct FfiToolSpec {
     pub name: String,
@@ -187,6 +263,16 @@ pub struct FfiPromptRequest {
     pub content: Vec<ContentPart>,
     #[serde(default)]
     pub is_meta: bool,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct FfiBackgroundNotification {
+    pub source_id: String,
+    pub kind: String,
+    pub summary: String,
+    pub xml_payload: String,
+    #[serde(default)]
+    pub timestamp_ms: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]

@@ -350,6 +350,7 @@ final class JimuSessionBridge: @unchecked Sendable {
     private let authorizeRequest: JimuRequestAuthorizer?
     private let beforeRequest: (@Sendable (Data) async throws -> Void)?
     private let toolHooks: JimuToolHooks?
+    private let approveServerTool: (@Sendable (JimuServerToolApprovalRequest) async throws -> Bool?)?
 
     private let lock = NSLock()
     private var toolsByName: [String: JimuTool]
@@ -364,12 +365,14 @@ final class JimuSessionBridge: @unchecked Sendable {
         authorizeRequest: JimuRequestAuthorizer?,
         beforeRequest: (@Sendable (Data) async throws -> Void)?,
         toolHooks: JimuToolHooks? = nil,
+        approveServerTool: (@Sendable (JimuServerToolApprovalRequest) async throws -> Bool?)? = nil,
         initialTools: [JimuTool]
     ) {
         self.httpClient = httpClient
         self.authorizeRequest = authorizeRequest
         self.beforeRequest = beforeRequest
         self.toolHooks = toolHooks
+        self.approveServerTool = approveServerTool
         self.toolsByName = Dictionary(initialTools.map { ($0.name, $0) }, uniquingKeysWith: { _, last in last })
     }
 
@@ -733,6 +736,26 @@ final class JimuSessionBridge: @unchecked Sendable {
         }
     }
 
+    private struct WireApproveServerToolPayload: Decodable {
+        let id: String
+        let endpoint: String
+        let serverLabel: String
+        let name: String
+        let arguments: String
+
+        enum CodingKeys: String, CodingKey {
+            case id
+            case endpoint
+            case serverLabel = "server_label"
+            case name
+            case arguments
+        }
+    }
+
+    private struct WireApproveServerToolResponse: Encodable {
+        let approved: Bool
+    }
+
     func startBeforeToolCall(
         callHandleID: UInt64,
         payloadJSON: String,
@@ -810,6 +833,47 @@ final class JimuSessionBridge: @unchecked Sendable {
                 }
             } catch {
                 jimu_middleware_complete(completionPtr.raw, nil)
+            }
+        }
+    }
+
+    func startApproveServerTool(
+        callHandleID: UInt64,
+        payloadJSON: String,
+        completionPtr: SendableToolCompletionPtr
+    ) {
+        startMiddlewareTask(callHandleID: callHandleID, completionPtr: completionPtr) { [weak self] in
+            guard let self, let hook = self.approveServerTool else {
+                jimu_middleware_complete(completionPtr.raw, nil)
+                return
+            }
+            guard let data = payloadJSON.data(using: .utf8),
+                  let payload = try? JSONDecoder().decode(WireApproveServerToolPayload.self, from: data)
+            else {
+                "{\"approved\":false}".withCString { jimu_middleware_complete(completionPtr.raw, $0) }
+                return
+            }
+            do {
+                try Task.checkCancellation()
+                let request = JimuServerToolApprovalRequest(
+                    id: payload.id,
+                    endpoint: payload.endpoint,
+                    serverLabel: payload.serverLabel,
+                    name: payload.name,
+                    arguments: payload.arguments
+                )
+                if let approved = try await hook(request) {
+                    let response = WireApproveServerToolResponse(approved: approved)
+                    if let json = try? encodeJSONString(response) {
+                        json.withCString { jimu_middleware_complete(completionPtr.raw, $0) }
+                    } else {
+                        "{\"approved\":false}".withCString { jimu_middleware_complete(completionPtr.raw, $0) }
+                    }
+                } else {
+                    jimu_middleware_complete(completionPtr.raw, nil)
+                }
+            } catch {
+                "{\"approved\":false}".withCString { jimu_middleware_complete(completionPtr.raw, $0) }
             }
         }
     }
@@ -922,6 +986,17 @@ let jimuAfterToolCallTrampoline: JimuMiddlewareHookFn = { ctx, callHandleID, pay
     let bridge = Unmanaged<JimuSessionBridge>.fromOpaque(ctx).takeUnretainedValue()
     let payloadJSON = payloadJSONPtr.map { String(cString: $0) } ?? "{}"
     bridge.startAfterToolCall(
+        callHandleID: callHandleID,
+        payloadJSON: payloadJSON,
+        completionPtr: SendableToolCompletionPtr(raw: completionPtr)
+    )
+}
+
+let jimuApproveServerToolTrampoline: JimuMiddlewareHookFn = { ctx, callHandleID, payloadJSONPtr, completionPtr in
+    guard let ctx, let completionPtr else { return }
+    let bridge = Unmanaged<JimuSessionBridge>.fromOpaque(ctx).takeUnretainedValue()
+    let payloadJSON = payloadJSONPtr.map { String(cString: $0) } ?? "{}"
+    bridge.startApproveServerTool(
         callHandleID: callHandleID,
         payloadJSON: payloadJSON,
         completionPtr: SendableToolCompletionPtr(raw: completionPtr)

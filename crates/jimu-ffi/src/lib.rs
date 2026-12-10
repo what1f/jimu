@@ -23,7 +23,9 @@ pub use oauth::*;
 pub use session::{JimuEventFn, JimuResultDoneFn, JimuSession, JimuStreamDoneFn, JimuVoidDoneFn};
 pub use tools::{JimuToolCallbacks, JimuToolCancelFn, JimuToolCompletion, JimuToolExecuteFn};
 pub use transport::{JimuHttpCallbacks, JimuHttpCancelFn, JimuHttpStartFn, JimuHttpStream};
-pub use types::JimuStatus;
+pub use types::{
+    JimuPermissionMode, JimuStatus, JimuToolPermissionClass, JimuToolPermissionEvaluation,
+};
 
 use bytes::Bytes;
 use jimu_agent::AgentToolResult;
@@ -31,7 +33,8 @@ use jimu_ai::{Model, ThinkingLevel};
 use session::{FfiSession, SendCallbackCtx};
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use types::{FfiPromptRequest, FfiSessionConfig, FfiToolSpec};
+use std::sync::OnceLock;
+use types::{FfiBackgroundNotification, FfiPromptRequest, FfiSessionConfig, FfiToolSpec};
 
 unsafe fn write_out_string(out: *mut *mut c_char, value: impl Into<String>) {
     if out.is_null() {
@@ -353,6 +356,82 @@ pub unsafe extern "C" fn jimu_session_prompt_start(
             .start_prompt(req, SendCallbackCtx(ctx), ev_cb, done_cb)
         {
             Ok(()) => JimuStatus::Ok,
+            Err((code, msg)) => {
+                unsafe { write_out_string(out_error, msg) };
+                code
+            }
+        }
+    }))
+    .unwrap_or(JimuStatus::ErrInternal)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jimu_session_enqueue_background_event(
+    session: *mut JimuSession,
+    notification_json: *const c_char,
+    out_error: *mut *mut c_char,
+) -> JimuStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        let s = match with_session(session, out_error) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let json_str = match unsafe { read_cstr(notification_json, "notification_json") } {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe { write_out_string(out_error, e) };
+                return JimuStatus::ErrInvalidArgument;
+            }
+        };
+        let req: FfiBackgroundNotification = match serde_json::from_str(json_str) {
+            Ok(r) => r,
+            Err(e) => {
+                unsafe { write_out_string(out_error, format!("invalid notification JSON: {e}")) };
+                return JimuStatus::ErrInvalidArgument;
+            }
+        };
+        match s.inner.enqueue_background_event(req) {
+            Ok(()) => JimuStatus::Ok,
+            Err((code, msg)) => {
+                unsafe { write_out_string(out_error, msg) };
+                code
+            }
+        }
+    }))
+    .unwrap_or(JimuStatus::ErrInternal)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jimu_session_run_background_turn(
+    session: *mut JimuSession,
+    ctx: *mut c_void,
+    on_event: Option<JimuEventFn>,
+    on_done: Option<JimuStreamDoneFn>,
+    out_started: *mut bool,
+    out_error: *mut *mut c_char,
+) -> JimuStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        if !out_started.is_null() {
+            unsafe { *out_started = false };
+        }
+        let s = match with_session(session, out_error) {
+            Ok(s) => s,
+            Err(code) => return code,
+        };
+        let (Some(ev_cb), Some(done_cb)) = (on_event, on_done) else {
+            unsafe { write_out_string(out_error, "on_event and on_done must not be null") };
+            return JimuStatus::ErrInvalidArgument;
+        };
+        match s
+            .inner
+            .start_background_turn(SendCallbackCtx(ctx), ev_cb, done_cb)
+        {
+            Ok(started) => {
+                if !out_started.is_null() {
+                    unsafe { *out_started = started };
+                }
+                JimuStatus::Ok
+            }
             Err((code, msg)) => {
                 unsafe { write_out_string(out_error, msg) };
                 code
@@ -1198,4 +1277,86 @@ fn encode_skill_catalog(
             std::ptr::null_mut()
         }
     }
+}
+
+/* ---- Tool Permission Policy (Single Source of Truth from jimu-tools) ---- */
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jimu_tool_permission_evaluate(
+    tool_name: *const c_char,
+    mode: u32,
+    out_evaluation: *mut JimuToolPermissionEvaluation,
+    out_error: *mut *mut c_char,
+) -> JimuStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_evaluation.is_null() {
+            unsafe { write_out_string(out_error, "out_evaluation must not be null") };
+            return JimuStatus::ErrInvalidArgument;
+        }
+        let name = match unsafe { read_cstr(tool_name, "tool_name") } {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe { write_out_string(out_error, e) };
+                return JimuStatus::ErrInvalidArgument;
+            }
+        };
+        let ffi_mode = match JimuPermissionMode::try_from(mode) {
+            Ok(m) => m,
+            Err(e) => {
+                unsafe { write_out_string(out_error, e) };
+                return JimuStatus::ErrInvalidArgument;
+            }
+        };
+        let core_mode: jimu_tools::PermissionMode = ffi_mode.into();
+        let eval = JimuToolPermissionEvaluation {
+            permission_class: jimu_tools::classify_tool_permission(name).into(),
+            requires_approval: jimu_tools::tool_requires_approval(name, core_mode),
+            blocked_in_plan: jimu_tools::tool_blocked_in_plan(name),
+        };
+        unsafe { *out_evaluation = eval };
+        JimuStatus::Ok
+    }))
+    .unwrap_or(JimuStatus::ErrInternal)
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jimu_permission_mode_parse(
+    raw: *const c_char,
+    out_mode: *mut JimuPermissionMode,
+    out_error: *mut *mut c_char,
+) -> JimuStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        if out_mode.is_null() {
+            unsafe { write_out_string(out_error, "out_mode must not be null") };
+            return JimuStatus::ErrInvalidArgument;
+        }
+        let raw_str = match unsafe { read_cstr(raw, "raw") } {
+            Ok(v) => v,
+            Err(e) => {
+                unsafe { write_out_string(out_error, e) };
+                return JimuStatus::ErrInvalidArgument;
+            }
+        };
+        match jimu_tools::PermissionMode::parse(raw_str) {
+            Ok(mode) => {
+                unsafe { *out_mode = mode.into() };
+                JimuStatus::Ok
+            }
+            Err(e) => {
+                unsafe { write_out_string(out_error, e) };
+                JimuStatus::ErrInvalidArgument
+            }
+        }
+    }))
+    .unwrap_or(JimuStatus::ErrInternal)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn jimu_plan_mode_denial_message() -> *const c_char {
+    static MSG: OnceLock<CString> = OnceLock::new();
+    MSG.get_or_init(|| {
+        CString::new(jimu_tools::PLAN_MODE_DENIAL_MESSAGE)
+            .expect("PLAN_MODE_DENIAL_MESSAGE must not contain NUL")
+    })
+    .as_ptr()
 }

@@ -101,6 +101,7 @@ typedef struct JimuMiddlewareCallbacks {
     void *ctx;
     JimuMiddlewareHookFn before_tool_call;
     JimuMiddlewareHookFn after_tool_call;
+    JimuMiddlewareHookFn approve_server_tool;
     JimuMiddlewareCancelFn cancel;
 } JimuMiddlewareCallbacks;
 
@@ -218,6 +219,14 @@ JimuStatus jimu_builtin_env_kill_exec_session(
     char **out_error
 );
 
+/* Attaches a workspace environment's background tool events directly to a session's
+ * wakeup inbox (no-op returning JIMU_OK on iOS) while preserving host callbacks. */
+JimuStatus jimu_builtin_env_attach_session(
+    JimuBuiltinEnv *env,
+    JimuSession *session,
+    char **out_error
+);
+
 JimuBuiltinTool *jimu_builtin_tool_read(JimuBuiltinEnv *env, char **out_error);
 JimuBuiltinTool *jimu_builtin_tool_write(JimuBuiltinEnv *env, char **out_error);
 JimuBuiltinTool *jimu_builtin_tool_edit(JimuBuiltinEnv *env, char **out_error);
@@ -279,6 +288,26 @@ JimuStatus jimu_session_prompt_start(
     void *ctx,
     JimuEventFn on_event,
     JimuStreamDoneFn on_done,
+    char **out_error
+);
+
+/* Enqueues a background wakeup notification into the session's wakeup inbox. */
+JimuStatus jimu_session_enqueue_background_event(
+    JimuSession *session,
+    const char *notification_json,
+    char **out_error
+);
+
+/* Starts a background turn if pending wakeup notifications are ready.
+ * Sets `*out_started` (when non-NULL) to true if a turn started (in which case
+ * `on_event` and `on_done` will be invoked), or false if the inbox was empty/paused
+ * (in which case `on_done` is NOT invoked and status is JIMU_OK). */
+JimuStatus jimu_session_run_background_turn(
+    JimuSession *session,
+    void *ctx,
+    JimuEventFn on_event,
+    JimuStreamDoneFn on_done,
+    bool *out_started,
     char **out_error
 );
 
@@ -467,6 +496,47 @@ void jimu_codex_fetch_models(
     void *ctx,
     JimuResultDoneFn on_done
 );
+
+/* ---- Tool Permission Policy (Single Source of Truth from jimu-tools) ---- */
+
+typedef enum JimuPermissionMode {
+    JIMU_PERMISSION_DEFAULT = 0,
+    JIMU_PERMISSION_ACCEPT_EDITS = 1,
+    JIMU_PERMISSION_PLAN = 2,
+    JIMU_PERMISSION_BYPASS_PERMISSIONS = 3
+} JimuPermissionMode;
+
+typedef enum JimuToolPermissionClass {
+    JIMU_TOOL_PERMISSION_GATEWAY = 0,
+    JIMU_TOOL_PERMISSION_READ_ONLY = 1,
+    JIMU_TOOL_PERMISSION_EDIT = 2,
+    JIMU_TOOL_PERMISSION_EXECUTE = 3
+} JimuToolPermissionClass;
+
+typedef struct JimuToolPermissionEvaluation {
+    JimuToolPermissionClass permission_class;
+    bool requires_approval;
+    bool blocked_in_plan;
+} JimuToolPermissionEvaluation;
+
+/* Evaluates a tool's permission classification, approval requirement under `mode`,
+ * and Plan-mode block status using Rust `jimu_tools` as single source of truth. */
+JimuStatus jimu_tool_permission_evaluate(
+    const char *tool_name,
+    JimuPermissionMode mode,
+    JimuToolPermissionEvaluation *out_evaluation,
+    char **out_error
+);
+
+/* Parses a permission mode wire/config string (accepting canonical names and aliases). */
+JimuStatus jimu_permission_mode_parse(
+    const char *raw,
+    JimuPermissionMode *out_mode,
+    char **out_error
+);
+
+/* Returns the static NUL-terminated Plan-mode denial message (do not free). */
+const char *jimu_plan_mode_denial_message(void);
 
 #ifdef __cplusplus
 }

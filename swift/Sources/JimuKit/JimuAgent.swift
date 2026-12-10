@@ -87,6 +87,7 @@ public actor JimuAgent {
             authorizeRequest: configuration.authorizeRequest,
             beforeRequest: configuration.beforeRequest,
             toolHooks: configuration.toolHooks,
+            approveServerTool: configuration.approveServerTool,
             initialTools: configuration.tools
         )
         let bridgePtr = Unmanaged.passRetained(bridge).toOpaque()
@@ -102,11 +103,15 @@ public actor JimuAgent {
             execute: jimuToolExecuteTrampoline,
             cancel: jimuToolCancelTrampoline
         )
+        let hasMiddleware = configuration.toolHooks?.beforeToolCall != nil
+            || configuration.toolHooks?.afterToolCall != nil
+            || configuration.approveServerTool != nil
         let middlewareCallbacks = JimuMiddlewareCallbacks(
             ctx: bridgePtr,
             before_tool_call: configuration.toolHooks?.beforeToolCall == nil ? nil : jimuBeforeToolCallTrampoline,
             after_tool_call: configuration.toolHooks?.afterToolCall == nil ? nil : jimuAfterToolCallTrampoline,
-            cancel: configuration.toolHooks == nil ? nil : jimuMiddlewareCancelTrampoline
+            approve_server_tool: configuration.approveServerTool == nil ? nil : jimuApproveServerToolTrampoline,
+            cancel: hasMiddleware ? jimuMiddlewareCancelTrampoline : nil
         )
 
         let configJSON: String
@@ -139,6 +144,13 @@ public actor JimuAgent {
         appendEnvironment(configuration.workspaceEnvironment)
         for tool in configuration.tools {
             appendEnvironment(tool.associatedEnvironment)
+        }
+        for environment in workspaceEnvironments {
+            var attachError: UnsafeMutablePointer<CChar>?
+            let attachStatus = jimu_builtin_env_attach_session(environment.raw, sessionPtr, &attachError)
+            if attachStatus != JIMU_OK {
+                _ = takeOwnedCString(attachError)
+            }
         }
 
         return JimuAgent(
@@ -217,6 +229,59 @@ public actor JimuAgent {
             let err = mapStatusError(status, message: takeOwnedCString(errorPtr))
             continuation.finish(throwing: err)
             throw err
+        }
+
+        return stream
+    }
+
+    /// Enqueues a background wakeup notification into the session's wakeup inbox.
+    public func enqueueBackgroundEvent(_ notification: JimuBackgroundNotification) throws {
+        let session = try requireSession()
+        let json = try encodeJSONString(notification)
+        var errorPtr: UnsafeMutablePointer<CChar>?
+        let status = json.withCString { cstr in
+            jimu_session_enqueue_background_event(session, cstr, &errorPtr)
+        }
+        if status != JIMU_OK {
+            throw mapStatusError(status, message: takeOwnedCString(errorPtr))
+        }
+    }
+
+    /// Consumes pending background wakeup events and streams the resulting turn's events.
+    /// Returns an immediately finished empty stream when no background events are pending.
+    public func runBackgroundTurn() async throws -> AsyncThrowingStream<JimuEvent, any Error> {
+        let session = try requireSession()
+
+        var capturedContinuation: AsyncThrowingStream<JimuEvent, any Error>.Continuation?
+        let stream = AsyncThrowingStream<JimuEvent, any Error> { continuation in
+            capturedContinuation = continuation
+        }
+        guard let continuation = capturedContinuation else {
+            throw JimuError.internalError("Failed to initialize event stream")
+        }
+
+        let box = PromptStreamBox(continuation: continuation)
+        let boxPtr = Unmanaged.passRetained(box).toOpaque()
+
+        var started = false
+        var errorPtr: UnsafeMutablePointer<CChar>?
+        let status = jimu_session_run_background_turn(
+            session,
+            boxPtr,
+            jimuPromptEventTrampoline,
+            jimuPromptDoneTrampoline,
+            &started,
+            &errorPtr
+        )
+        if status != JIMU_OK {
+            Unmanaged<PromptStreamBox>.fromOpaque(boxPtr).release()
+            let err = mapStatusError(status, message: takeOwnedCString(errorPtr))
+            continuation.finish(throwing: err)
+            throw err
+        }
+        if !started {
+            Unmanaged<PromptStreamBox>.fromOpaque(boxPtr).release()
+            continuation.finish()
         }
 
         return stream

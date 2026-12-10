@@ -2247,4 +2247,324 @@ struct JimuKitE2ETests {
         #expect(try await reopenedNamed.sessionName() == "Swift Session")
         await reopenedNamed.close()
     }
+
+    @Test("20. Remote MCP approveServerTool allow, deny, default-deny, and interrupt cancellation E2E")
+    func testApproveServerToolE2E() async throws {
+        let responsesModel = JimuModel(
+            id: "gpt-5.4",
+            name: "GPT-5.4",
+            provider: "openai",
+            api: .openaiResponses,
+            baseURL: "https://mock.local/v1",
+            contextWindow: 128_000,
+            maxOutputTokens: 8_192,
+            supportsImages: true,
+            supportsReasoning: true,
+            serverTools: [[
+                "type": .string("mcp"),
+                "server_label": .string("remote_fs"),
+                "server_url": .string("https://mcp.example.com"),
+            ]]
+        )
+
+        let approvalRequestChunks = [
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_mcp_1\"}}\n\n",
+            #"data: {"type":"response.output_item.done","output_index":0,"item":{"type":"mcp_approval_request","id":"approve_1","name":"list_files","server_label":"remote_fs","arguments":"{\"path\":\"/\"}"}}"# + "\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_mcp_1\",\"status\":\"completed\",\"usage\":{\"input_tokens\":10,\"output_tokens\":5,\"total_tokens\":15}}}\n\n",
+        ]
+        let finalTextChunks = [
+            "data: {\"type\":\"response.created\",\"response\":{\"id\":\"r_mcp_2\"}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"message\",\"id\":\"m_mcp_2\",\"content\":[{\"type\":\"output_text\",\"text\":\"MCP handled\"}]}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"id\":\"r_mcp_2\",\"status\":\"completed\",\"usage\":{\"input_tokens\":20,\"output_tokens\":4,\"total_tokens\":24}}}\n\n",
+        ]
+
+        // 1. Verify allow (true), deny (false), nil delegate (default deny), and unconfigured callback (default deny).
+        enum CaseKind {
+            case allow
+            case deny
+            case returnNil
+            case unconfigured
+        }
+        let cases: [(CaseKind, Bool)] = [
+            (.allow, true),
+            (.deny, false),
+            (.returnNil, false),
+            (.unconfigured, false),
+        ]
+
+        for (kind, expectedApproved) in cases {
+            let mock = MockSSEClient(handlers: [
+                { _, _ in MockSSEClient.sseResponse(chunks: approvalRequestChunks) },
+                { _, _ in MockSSEClient.sseResponse(chunks: finalTextChunks) },
+            ])
+
+            actor RequestRecorder {
+                var requests: [JimuServerToolApprovalRequest] = []
+                func record(_ req: JimuServerToolApprovalRequest) { requests.append(req) }
+                func all() -> [JimuServerToolApprovalRequest] { requests }
+            }
+            let recorder = RequestRecorder()
+
+            let callback: (@Sendable (JimuServerToolApprovalRequest) async throws -> Bool?)?
+            switch kind {
+            case .allow:
+                callback = { req in
+                    await recorder.record(req)
+                    return true
+                }
+            case .deny:
+                callback = { req in
+                    await recorder.record(req)
+                    return false
+                }
+            case .returnNil:
+                callback = { req in
+                    await recorder.record(req)
+                    return nil
+                }
+            case .unconfigured:
+                callback = nil
+            }
+
+            let agent = try await JimuAgent.open(configuration: JimuConfiguration(
+                model: responsesModel,
+                systemPrompt: "MCP approval test",
+                httpClient: mock,
+                approveServerTool: callback
+            ))
+            let events = try await collectEvents(try await agent.prompt("List remote files"))
+            #expect(events.last == .turnEnded(stopReason: .stop, userMessageKept: true, errorMessage: nil))
+            #expect(!events.contains {
+                if case .toolStarted = $0 { return true }
+                return false
+            })
+
+            let requests = await mock.recordedRequests()
+            #expect(requests.count == 2)
+            let followUpBody = try JSONDecoder().decode(JSONValue.self, from: requests[1].body)
+            let lastInput = try #require(followUpBody["input"]?.arrayValue?.last)
+            #expect(lastInput["type"]?.stringValue == "mcp_approval_response")
+            #expect(lastInput["approval_request_id"]?.stringValue == "approve_1")
+            #expect(lastInput["approve"]?.boolValue == expectedApproved)
+
+            let seen = await recorder.all()
+            if case .unconfigured = kind {
+                #expect(seen.isEmpty)
+            } else {
+                #expect(seen.count == 1)
+                #expect(seen[0].id == "approve_1")
+                #expect(seen[0].serverLabel == "remote_fs")
+                #expect(seen[0].name == "list_files")
+                #expect(seen[0].arguments == "{\"path\":\"/\"}")
+            }
+            await agent.close()
+        }
+
+        // 2. Interrupting while approveServerTool is suspended propagates cancellation to the Swift Task.
+        let enteredApproval = Signal()
+        let observedCancel = Signal()
+        let gate = CancellableGate()
+        let cancelMock = MockSSEClient(handlers: [
+            { _, _ in MockSSEClient.sseResponse(chunks: approvalRequestChunks) },
+        ])
+        let cancelAgent = try await JimuAgent.open(configuration: JimuConfiguration(
+            model: responsesModel,
+            systemPrompt: "Cancel approval test",
+            httpClient: cancelMock,
+            approveServerTool: { _ in
+                await enteredApproval.fire()
+                do {
+                    try await gate.waitUntilCancelled()
+                    return true
+                } catch is CancellationError {
+                    await observedCancel.fire()
+                    throw CancellationError()
+                }
+            }
+        ))
+
+        let stream = try await cancelAgent.prompt("Run slow remote approval")
+        let drainTask = Task { try await collectEvents(stream) }
+        await enteredApproval.wait()
+        await cancelAgent.interrupt()
+        await observedCancel.wait()
+        let cancelledEvents = try await drainTask.value
+        if case .turnEnded(let reason, _, _) = cancelledEvents.last {
+            #expect(reason == .aborted)
+        } else {
+            Issue.record("Expected aborted turnEnded after interrupting pending approveServerTool")
+        }
+        await cancelAgent.close()
+    }
+
+    @Test("21. runBackgroundTurn consumes enqueued and workspace background wakeups cleanly E2E")
+    func testRunBackgroundTurnE2E() async throws {
+        let mock = MockSSEClient(handlers: [
+            { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "Handled manual wakeup")) },
+            { _, _ in MockSSEClient.sseResponse(chunks: MockSSEClient.textChunks(text: "Handled workspace wakeup")) },
+        ])
+
+        let tmpDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("jimu_bg_turn_\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        #if os(macOS)
+        let wsEnv = try JimuWorkspaceEnvironment(workspace: tmpDir)
+        let execTool = try JimuBuiltinTools.execCommand(wsEnv)
+        let config = JimuConfiguration(
+            model: testModel(),
+            systemPrompt: "Background wakeup test",
+            tools: [execTool],
+            workspaceEnvironment: wsEnv,
+            enableDeferredGateway: false,
+            httpClient: mock
+        )
+        #else
+        let config = JimuConfiguration(
+            model: testModel(),
+            systemPrompt: "Background wakeup test",
+            enableDeferredGateway: false,
+            httpClient: mock
+        )
+        #endif
+
+        let agent = try await JimuAgent.open(configuration: config)
+
+        // 1. Empty inbox returns an immediately finished empty stream without hitting the LLM.
+        let emptyEvents = try await collectEvents(try await agent.runBackgroundTurn())
+        #expect(emptyEvents.isEmpty)
+        #expect(await mock.recordedRequests().isEmpty)
+
+        // 2. Manual enqueueBackgroundEvent + runBackgroundTurn streams the wakeup turn as hidden meta input.
+        try await agent.enqueueBackgroundEvent(JimuBackgroundNotification(
+            sourceID: "timer-1",
+            kind: "webhook",
+            summary: "Build finished",
+            xmlPayload: "<webhook id=\"timer-1\">build passed</webhook>"
+        ))
+        let manualEvents = try await collectEvents(try await agent.runBackgroundTurn())
+        let manualText = manualEvents.compactMap { event -> String? in
+            if case .textDelta(_, let delta) = event { return delta }
+            return nil
+        }.joined()
+        #expect(manualText == "Handled manual wakeup")
+        #expect(manualEvents.last == .turnEnded(stopReason: .stop, userMessageKept: true, errorMessage: nil))
+
+        let firstReq = try #require(await mock.recordedRequests().first)
+        let firstBody = try JSONDecoder().decode(JSONValue.self, from: firstReq.body)
+        let messages = try #require(firstBody["messages"]?.arrayValue)
+        let bgUserMsg = try #require(messages.last { $0["role"]?.stringValue == "user" })
+        let bgContent = bgUserMsg["content"]?.stringValue ?? ""
+        #expect(bgContent.contains("<background_events>"))
+        #expect(bgContent.contains("<webhook id=\"timer-1\">build passed</webhook>"))
+
+        // Inbox is now drained; another runBackgroundTurn returns empty cleanly.
+        let drainedEvents = try await collectEvents(try await agent.runBackgroundTurn())
+        #expect(drainedEvents.isEmpty)
+
+        #if os(macOS)
+        // 3. Built-in exec_command background exit delivers both to agent.backgroundEvents AND the wakeup inbox.
+        var bgIter = agent.backgroundEvents.makeAsyncIterator()
+        let bgExecOut = try await execTool.execute(
+            JimuToolCallContext(toolCallID: "bg_exit_1", toolName: "exec_command"),
+            .object(["command": .string("printf 'bg-done'"), "background": .bool(true)])
+        )
+        #expect(!bgExecOut.isError)
+        let observedBg = await bgIter.next()
+        #expect(observedBg?.type == .shellExited)
+
+        let wsTurnEvents = try await collectEvents(try await agent.runBackgroundTurn())
+        let wsTurnText = wsTurnEvents.compactMap { event -> String? in
+            if case .textDelta(_, let delta) = event { return delta }
+            return nil
+        }.joined()
+        #expect(wsTurnText == "Handled workspace wakeup")
+        #expect(wsTurnEvents.last == .turnEnded(stopReason: .stop, userMessageKept: true, errorMessage: nil))
+
+        let secondReq = try #require(await mock.recordedRequests().dropFirst().first)
+        let secondBody = try JSONDecoder().decode(JSONValue.self, from: secondReq.body)
+        let secondMessages = try #require(secondBody["messages"]?.arrayValue)
+        let secondBgMsg = try #require(secondMessages.last { $0["role"]?.stringValue == "user" })
+        let secondBgContent = secondBgMsg["content"]?.stringValue ?? ""
+        #expect(secondBgContent.contains("<background_events>"))
+        #expect(secondBgContent.contains("bg-done"))
+        #endif
+
+        await agent.close()
+    }
+
+    @Test("22. JimuPermissionMode four-tier policy and tool classification from Rust jimu-tools E2E")
+    func testPermissionModeEvaluationE2E() throws {
+        // Canonical classification backed by Rust jimu_tools::classify_tool_permission
+        #expect(JimuToolPermission.classify("tool_search") == .gateway)
+        #expect(JimuToolPermission.classify("call_tool") == .gateway)
+        #expect(JimuToolPermission.classify("exec") == .gateway)
+        #expect(JimuToolPermission.classify("read") == .readOnly)
+        #expect(JimuToolPermission.classify("find") == .readOnly)
+        #expect(JimuToolPermission.classify("grep") == .readOnly)
+        #expect(JimuToolPermission.classify("sleep") == .readOnly)
+        #expect(JimuToolPermission.classify("web_fetch") == .readOnly)
+        #expect(JimuToolPermission.classify("write") == .edit)
+        #expect(JimuToolPermission.classify("edit") == .edit)
+        #expect(JimuToolPermission.classify("exec_command") == .execute)
+        #expect(JimuToolPermission.classify("mcp__github__create_issue") == .execute)
+
+        // Four-tier mode matrix
+        // 1. .default: ask for edit & execute, auto-allow readOnly & gateway
+        #expect(!JimuPermissionMode.default.requiresApproval(for: "read"))
+        #expect(!JimuPermissionMode.default.requiresApproval(for: "tool_search"))
+        #expect(JimuPermissionMode.default.requiresApproval(for: "write"))
+        #expect(JimuPermissionMode.default.requiresApproval(for: "edit"))
+        #expect(JimuPermissionMode.default.requiresApproval(for: "exec_command"))
+        #expect(!JimuPermissionMode.default.blocks(toolName: "write"))
+
+        // 2. .acceptEdits: auto-allow readOnly, gateway, and edit; ask for execute
+        #expect(!JimuPermissionMode.acceptEdits.requiresApproval(for: "read"))
+        #expect(!JimuPermissionMode.acceptEdits.requiresApproval(for: "write"))
+        #expect(!JimuPermissionMode.acceptEdits.requiresApproval(for: "edit"))
+        #expect(JimuPermissionMode.acceptEdits.requiresApproval(for: "exec_command"))
+        #expect(!JimuPermissionMode.acceptEdits.blocks(toolName: "exec_command"))
+
+        // 3. .plan: allow readOnly & gateway; block edit & execute
+        let planRead = JimuPermissionMode.plan.evaluate(toolName: "read")
+        #expect(planRead == JimuToolPermissionEvaluation(
+            permissionClass: .readOnly,
+            requiresApproval: false,
+            blockedInPlan: false
+        ))
+        #expect(!JimuPermissionMode.plan.blocks(toolName: "read"))
+        #expect(!JimuPermissionMode.plan.blocks(toolName: "tool_search"))
+
+        let planWrite = JimuPermissionMode.plan.evaluate(toolName: "write")
+        #expect(planWrite == JimuToolPermissionEvaluation(
+            permissionClass: .edit,
+            requiresApproval: true,
+            blockedInPlan: true
+        ))
+        #expect(JimuPermissionMode.plan.blocks(toolName: "write"))
+        #expect(JimuPermissionMode.plan.blocks(toolName: "exec_command"))
+        #expect(JimuToolPermission.isBlockedInPlan("edit"))
+        #expect(!JimuToolPermission.isBlockedInPlan("grep"))
+        #expect(!JimuToolPermission.planModeDenialMessage.isEmpty)
+
+        // 4. .bypassPermissions: auto-allow everything
+        #expect(!JimuPermissionMode.bypassPermissions.requiresApproval(for: "read"))
+        #expect(!JimuPermissionMode.bypassPermissions.requiresApproval(for: "write"))
+        #expect(!JimuPermissionMode.bypassPermissions.requiresApproval(for: "exec_command"))
+        #expect(!JimuPermissionMode.bypassPermissions.blocks(toolName: "exec_command"))
+
+        // Wire parsing (canonical names + aliases + error on unknown)
+        #expect(try JimuPermissionMode.parse("default") == .default)
+        #expect(try JimuPermissionMode.parse("ask") == .default)
+        #expect(try JimuPermissionMode.parse("acceptEdits") == .acceptEdits)
+        #expect(try JimuPermissionMode.parse("auto_edit") == .acceptEdits)
+        #expect(try JimuPermissionMode.parse("plan") == .plan)
+        #expect(try JimuPermissionMode.parse("read_only") == .plan)
+        #expect(try JimuPermissionMode.parse("bypassPermissions") == .bypassPermissions)
+        #expect(try JimuPermissionMode.parse("yolo") == .bypassPermissions)
+        #expect(throws: JimuError.self) {
+            _ = try JimuPermissionMode.parse("invalid_mode")
+        }
+    }
 }
