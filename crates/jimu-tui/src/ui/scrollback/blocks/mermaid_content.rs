@@ -189,7 +189,7 @@ impl MermaidCacheKey {
 
 /// Render-pipeline revision baked into [`MermaidCacheKey::cache_filename`].
 /// Bump whenever the renderer's output changes for the same source/theme/width/tier.
-const RENDER_REVISION: u8 = 3;
+const RENDER_REVISION: u8 = 4;
 
 /// Detected Mermaid diagrams for one agent message. A detection skeleton: it records detection results and exposes
 /// each diagram's source, but never renders and tracks no per-diagram render state. Constructed once at message
