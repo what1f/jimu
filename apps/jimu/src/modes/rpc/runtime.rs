@@ -1074,6 +1074,7 @@ impl RpcRuntime {
             flush_hook_errors(&task_hooks, &task_writer);
             task_running.store(false, Ordering::Release);
             task_writer.send_json(&AgentSettledEvent::with_error(final_aborted, stream_error));
+            jimu_kit::reclaim_allocator_memory();
             task_turn_done.notify_waiters();
         });
 

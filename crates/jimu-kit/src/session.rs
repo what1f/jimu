@@ -2763,12 +2763,16 @@ impl KitRuntime {
 
         if let Some(tx) = tx {
             let _ = tx.unbounded_send(KitEvent::Agent(AgentEvent::AgentEnd {
-                messages: new_messages.clone(),
+                messages: new_messages,
                 user_message_kept: last_user_message_kept,
             }));
+            // Stream consumers discard `drive_prompt`'s return value; moving `new_messages`
+            // avoids cloning multi-MB multimodal payloads and ensures `drive_prompt` holds no
+            // duplicate messages alive while `dehydrate_idle_memory()` reclaims pages.
+            Ok((Vec::new(), failed))
+        } else {
+            Ok((new_messages, failed))
         }
-
-        Ok((new_messages, failed))
     }
 
     fn can_attempt_reactive_compaction(&self) -> bool {

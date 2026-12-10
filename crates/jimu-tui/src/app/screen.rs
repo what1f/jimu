@@ -90,6 +90,7 @@ pub struct ScrollbackMediaState {
     active: Vec<ActiveScrollbackPlacement>,
     file_png_cache: std::collections::HashMap<std::path::PathBuf, Option<Arc<[u8]>>>,
     file_cache_order: std::collections::VecDeque<std::path::PathBuf>,
+    file_cache_bytes: usize,
 }
 
 #[cfg(feature = "inline-image")]
@@ -104,7 +105,13 @@ pub const MAX_CACHED_OFFSCREEN_KITTY_TRANSMISSION_BYTES: usize = 32 * 1024 * 102
 #[cfg(feature = "inline-image")]
 pub const MAX_CACHED_OFFSCREEN_KITTY_DECODED_BYTES: usize = 64 * 1024 * 1024;
 #[cfg(feature = "inline-image")]
-const MAX_CACHED_FILE_PNGS: usize = 32;
+const MAX_CACHED_FILE_PNGS: usize = 16;
+/// Maximum total PNG bytes held in process RAM for file-backed inline media (8 MiB).
+#[cfg(feature = "inline-image")]
+const MAX_CACHED_FILE_PNG_BYTES: usize = 8 * 1024 * 1024;
+/// Single file PNGs larger than this are uploaded on demand without retaining a process-RAM copy.
+#[cfg(feature = "inline-image")]
+const MAX_CACHED_FILE_PNG_ENTRY_BYTES: usize = 4 * 1024 * 1024;
 
 #[cfg(feature = "inline-image")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -157,6 +164,7 @@ impl Default for ScrollbackMediaState {
             active: Vec::new(),
             file_png_cache: std::collections::HashMap::new(),
             file_cache_order: std::collections::VecDeque::new(),
+            file_cache_bytes: 0,
         }
     }
 }
@@ -197,17 +205,46 @@ impl ScrollbackMediaState {
             .ok()
             .and_then(|raw| crate::engine::terminal::image::prepare_kitty_overlay_image_bytes(&raw))
             .map(Arc::<[u8]>::from);
-        if !self.file_png_cache.contains_key(&info.path) {
-            while self.file_cache_order.len() >= MAX_CACHED_FILE_PNGS {
-                if let Some(evicted) = self.file_cache_order.pop_front() {
-                    self.file_png_cache.remove(&evicted);
+        let entry_bytes = prepared.as_ref().map_or(0, |b| b.len());
+        if entry_bytes <= MAX_CACHED_FILE_PNG_ENTRY_BYTES {
+            while self.file_cache_order.len() >= MAX_CACHED_FILE_PNGS
+                || (entry_bytes > 0
+                    && self.file_cache_bytes.saturating_add(entry_bytes)
+                        > MAX_CACHED_FILE_PNG_BYTES)
+            {
+                let Some(evicted) = self.file_cache_order.pop_front() else {
+                    break;
+                };
+                if let Some(Some(old)) = self.file_png_cache.remove(&evicted) {
+                    self.file_cache_bytes = self.file_cache_bytes.saturating_sub(old.len());
                 }
             }
             self.file_cache_order.push_back(info.path.clone());
+            self.file_cache_bytes = self.file_cache_bytes.saturating_add(entry_bytes);
+            self.file_png_cache
+                .insert(info.path.clone(), prepared.clone());
         }
-        self.file_png_cache
-            .insert(info.path.clone(), prepared.clone());
         prepared
+    }
+
+    fn remove_cached_file_png(&mut self, path: &std::path::Path) {
+        if let Some(removed) = self.file_png_cache.remove(path) {
+            if let Some(bytes) = removed {
+                self.file_cache_bytes = self.file_cache_bytes.saturating_sub(bytes.len());
+            }
+            if let Some(pos) = self.file_cache_order.iter().position(|p| p == path) {
+                self.file_cache_order.remove(pos);
+            }
+        }
+    }
+
+    /// Drop cached file-backed PNG bytes from process RAM (already uploaded to Kitty or on disk).
+    pub fn clear_file_png_cache(&mut self) -> bool {
+        let had_bytes = self.file_cache_bytes > 0;
+        self.file_png_cache.clear();
+        self.file_cache_order.clear();
+        self.file_cache_bytes = 0;
+        had_bytes
     }
 
     pub fn reconcile(
@@ -378,6 +415,9 @@ impl ScrollbackMediaState {
             if let Some(evicted_key) = self.transmitted_order.remove(evict_pos)
                 && let Some(evicted) = self.transmitted.remove(&evicted_key)
             {
+                if let ScrollbackMediaKey::File(path) = &evicted_key {
+                    self.remove_cached_file_png(path);
+                }
                 esc.push_str(&free_kitty_image(evicted.image_id));
                 offscreen_count = offscreen_count.saturating_sub(1);
                 offscreen_tx_bytes = offscreen_tx_bytes.saturating_sub(evicted.transmission_bytes);
@@ -421,6 +461,7 @@ impl ScrollbackMediaState {
     }
 
     pub fn clear_all(&mut self) -> Option<String> {
+        self.clear_file_png_cache();
         if self.active.is_empty() && self.transmitted.is_empty() {
             return None;
         }

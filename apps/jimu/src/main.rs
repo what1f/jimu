@@ -17,22 +17,147 @@ use std::process::ExitCode;
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
 #[cfg(not(target_arch = "wasm32"))]
-fn configure_allocator() {
+mod allocator {
+    use std::cell::Cell;
+    use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+
+    /// `mi_option_purge_delay` (`= 15` in mimalloc v2/v3 `mimalloc.h`; not re-exported by
+    /// `libmimalloc-sys 0.1.49`, sitting directly between `mi_option_eager_commit_delay = 14`
+    /// and `mi_option_use_numa_nodes = 16`).
+    const MI_OPTION_PURGE_DELAY: libmimalloc_sys::mi_option_t = 15;
+
+    /// Run before `std::rt` reserves mimalloc's initial 1 GiB arena so macOS `vmmap`/`footprint`
+    /// tags the entire Rust heap as `App-Specific Tag 15` (254) instead of colliding with
+    /// `VM_MEMORY_IOACCELERATOR` (100), and sets `purge_delay = 0` from the very first allocation.
+    #[cfg(target_os = "macos")]
+    #[unsafe(link_section = "__DATA,__mod_init_func")]
+    #[used]
+    static MACOS_MIMALLOC_EARLY_INIT: extern "C" fn() = {
+        extern "C" fn init() {
+            unsafe extern "C" {
+                fn getenv(name: *const std::ffi::c_char) -> *const std::ffi::c_char;
+            }
+            // SAFETY: `getenv` and `mi_option_set` perform no heap allocations and only update
+            // mimalloc's static option table prior to `std::rt` arena reservation.
+            unsafe {
+                if getenv(c"MIMALLOC_OS_TAG".as_ptr()).is_null() {
+                    libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_os_tag, 254);
+                }
+                if getenv(c"MIMALLOC_PURGE_DELAY".as_ptr()).is_null()
+                    && getenv(c"MIMALLOC_RESET_DELAY".as_ptr()).is_null()
+                {
+                    libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
+                }
+            }
+        }
+        init
+    };
+
+    static RECLAIM_EPOCH: AtomicU64 = AtomicU64::new(0);
+    static RECLAIM_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+    static RUNTIME_HANDLE: OnceLock<(tokio::runtime::Handle, usize)> = OnceLock::new();
+
+    thread_local! {
+        static THREAD_RECLAIM_EPOCH: Cell<u64> = const { Cell::new(0) };
+    }
+
+    /// Run `mi_collect(true)` on the current thread if a global reclaim epoch was bumped since
+    /// this thread last collected. Invoked on Tokio `on_thread_park` (fast path: 1 atomic load).
+    pub(crate) fn collect_current_thread_if_stale() {
+        let target = RECLAIM_EPOCH.load(Ordering::Acquire);
+        THREAD_RECLAIM_EPOCH.with(|cell| {
+            if cell.get() < target {
+                // SAFETY: `mi_collect(true)` is thread-safe and collects only the calling
+                // thread's heap plus shared abandoned/arena purge queues.
+                unsafe {
+                    libmimalloc_sys::mi_collect(true);
+                }
+                cell.set(target);
+            }
+        });
+    }
+
+    pub(crate) fn register_runtime(handle: tokio::runtime::Handle, worker_threads: usize) {
+        let _ = RUNTIME_HANDLE.set((handle, worker_threads));
+    }
+
     fn collect_mimalloc() {
+        let target = RECLAIM_EPOCH.fetch_add(1, Ordering::AcqRel) + 1;
         // SAFETY: `mi_collect(true)` is a thread-safe mimalloc C entry point that collects
-        // abandoned segments and immediately purges empty OS pages back to the kernel.
+        // the calling thread's heap and immediately purges empty OS pages back to the kernel.
         unsafe {
             libmimalloc_sys::mi_collect(true);
         }
+        THREAD_RECLAIM_EPOCH.with(|cell| {
+            if cell.get() < target {
+                cell.set(target);
+            }
+        });
+
+        // Cross-thread frees land in the originating worker's `xthread_free` queue and cannot
+        // be purged until that worker runs `mi_collect`. Nudge idle Tokio workers so they wake,
+        // run `collect_current_thread_if_stale()`, and collect again on `on_thread_park`.
+        if let Some((handle, worker_threads)) = RUNTIME_HANDLE.get()
+            && RECLAIM_IN_FLIGHT
+                .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let handle = handle.clone();
+            let count = (*worker_threads).max(1);
+            handle.spawn(async move {
+                let mut joins = Vec::with_capacity(count);
+                for _ in 0..count {
+                    joins.push(tokio::spawn(async {
+                        collect_current_thread_if_stale();
+                    }));
+                }
+                for join in joins {
+                    let _ = join.await;
+                }
+                // One final local pass to purge pages freed while workers drained delayed lists.
+                unsafe {
+                    libmimalloc_sys::mi_collect(true);
+                }
+                RECLAIM_IN_FLIGHT.store(false, Ordering::Release);
+            });
+        }
     }
-    jimu_kit::register_allocator_reclaim_hook(collect_mimalloc);
-    #[cfg(feature = "tui")]
-    jimu_tui::engine::util::register_allocator_reclaim_hook(collect_mimalloc);
+
+    pub(crate) fn configure() {
+        // mimalloc v3 defaults `purge_delay` to 1000ms with no background sweeper thread, which
+        // leaves multi-MB image/JSON buffers pinned dirty in macOS `phys_footprint` indefinitely
+        // once worker threads go idle. Setting 0 purges empty pages immediately via
+        // `MADV_FREE_REUSABLE` unless the user explicitly overrides via env.
+        if std::env::var_os("MIMALLOC_PURGE_DELAY").is_none()
+            && std::env::var_os("MIMALLOC_RESET_DELAY").is_none()
+        {
+            // SAFETY: single-threaded process entry before runtime startup; option 15 is valid.
+            unsafe {
+                libmimalloc_sys::mi_option_set(MI_OPTION_PURGE_DELAY, 0);
+            }
+        }
+
+        // mimalloc's default macOS `os_tag = 100` collides with Apple's `VM_MEMORY_IOACCELERATOR`
+        // (100), causing `vmmap`/`footprint` to mislabel Rust heap arenas as GPU/Metal buffers.
+        // Tag 254 falls in Apple's reserved application-specific range (240..=255).
+        #[cfg(target_os = "macos")]
+        if std::env::var_os("MIMALLOC_OS_TAG").is_none() {
+            // SAFETY: single-threaded process entry; `mi_option_os_tag` accepts 100..=255.
+            unsafe {
+                libmimalloc_sys::mi_option_set(libmimalloc_sys::mi_option_os_tag, 254);
+            }
+        }
+
+        jimu_kit::register_allocator_reclaim_hook(collect_mimalloc);
+        #[cfg(feature = "tui")]
+        jimu_tui::engine::util::register_allocator_reclaim_hook(collect_mimalloc);
+    }
 }
 
 fn main() -> ExitCode {
     #[cfg(not(target_arch = "wasm32"))]
-    configure_allocator();
+    allocator::configure();
     // Capture and remove OSC7577_TOKEN while the process is still single-threaded so no worker
     // thread or spawned subprocess (shell tools, MCP servers, status line, external editor, etc.)
     // can ever inherit or abuse the terminal's program-resume token.
@@ -48,18 +173,23 @@ fn main() -> ExitCode {
     let executable_arg0 = std::env::args_os().next();
 
     let worker_threads = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
-    let runtime = match tokio::runtime::Builder::new_multi_thread()
+    let mut builder = tokio::runtime::Builder::new_multi_thread();
+    builder
         .worker_threads(worker_threads)
         .max_blocking_threads(16)
-        .enable_all()
-        .build()
-    {
+        .thread_keep_alive(std::time::Duration::from_secs(2))
+        .enable_all();
+    #[cfg(not(target_arch = "wasm32"))]
+    builder.on_thread_park(allocator::collect_current_thread_if_stale);
+    let runtime = match builder.build() {
         Ok(rt) => rt,
         Err(err) => {
             eprintln!("error: failed to initialize async runtime: {err}");
             return ExitCode::FAILURE;
         }
     };
+    #[cfg(not(target_arch = "wasm32"))]
+    allocator::register_runtime(runtime.handle().clone(), worker_threads);
     runtime.block_on(async_main(osc7577_token, executable_arg0))
 }
 

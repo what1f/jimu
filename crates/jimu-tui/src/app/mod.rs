@@ -624,6 +624,9 @@ impl TuiApp {
                     .turn_error
                     .take()
                     .map_or_else(ProgramStatus::done, ProgramStatus::error);
+                #[cfg(feature = "inline-image")]
+                self.scrollback_media.clear_file_png_cache();
+                crate::engine::util::reclaim_allocator_memory();
             }
             _ => {}
         }
