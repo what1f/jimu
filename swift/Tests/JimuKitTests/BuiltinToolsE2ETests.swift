@@ -167,11 +167,24 @@ func backgroundWorkspaceTools() async throws {
             "background": true,
         ])
         try #require(!bgDone.isError)
-        let exited = try #require(await events.next())
-        #expect(exited.type == .shellExited)
-        #expect(exited.exitCode == 0)
+        let bgID = try #require(bgDone.details["session_id"])
+        var combinedBgOutput = bgDone.textOutput
+        var bgPolled = try await stdin.execute(context(for: stdin), [
+            "session_id": bgID, "yield_time_ms": 60_000,
+        ])
+        combinedBgOutput += bgPolled.textOutput
+        while bgPolled.details["status"] == "running" {
+            bgPolled = try await stdin.execute(context(for: stdin), [
+                "session_id": bgID, "yield_time_ms": 60_000,
+            ])
+            combinedBgOutput += bgPolled.textOutput
+        }
+        #expect(!bgPolled.isError)
+        #expect(bgPolled.details["status"] == "exited")
+        #expect(bgPolled.details["exit_code"] == 0)
+        #expect(combinedBgOutput.contains("bg done"))
 
-        // Shutdown must reap a child that still has its TTY stdin open.
+        // Shutdown must reap a child that still has its TTY stdin open without emitting shell events.
         let pending = try await exec.execute(context(for: exec), [
             "command": "read line", "background": true, "tty": true,
         ])

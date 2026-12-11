@@ -178,7 +178,7 @@ let chat_history = session.visible_messages();
 ```
 
 ### 4.3 后台事件唤醒
-启用 `exec_command` / `monitor` / `sleep` 时，将后台事件回调接入 `KitSession` 唤醒收件箱，并订阅 `session.subscribe_background_wakeups()`：会话空闲时调用 `session.run_background_turn()` 将合批事件作为新一轮推理处理；若正在 `sleep` 会自动提前打断。关闭会话时调用 `ProcessSessionManager::shutdown()` / `MonitorManager::shutdown()` 回收所有子进程组。
+启用 `monitor` / `sleep` 时，将 `MonitorManager` 的后台事件回调接入 `KitSession` 唤醒收件箱，并订阅 `session.subscribe_background_wakeups()`：多步工具回合进行中到达的事件会在当前回合下一轮推理前直接吸收；会话空闲时调用 `session.run_background_turn()` 将合批事件作为新一轮推理处理；若正在 `sleep` 会自动提前打断。`exec_command` 始终为纯 Pull（`write_stdin` 拉取，不触发后台唤醒回合）。关闭会话时调用 `ProcessSessionManager::shutdown()` / `MonitorManager::shutdown()` 回收所有子进程组。
 
 ---
 

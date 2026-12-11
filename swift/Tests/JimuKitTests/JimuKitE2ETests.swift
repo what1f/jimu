@@ -1561,8 +1561,8 @@ struct JimuKitE2ETests {
             { _, _ in
                 MockSSEClient.sseResponse(chunks: MockSSEClient.toolCallChunks(
                     id: "bg_quick",
-                    name: "exec_command",
-                    argumentsJSON: "{\"command\":\"printf done\",\"background\":true}"
+                    name: "monitor",
+                    argumentsJSON: "{\"action\":\"start\",\"name\":\"quick\",\"command\":\"printf 'done\\n'\",\"notify\":\"exit\"}"
                 ))
             },
             { _, _ in
@@ -1587,7 +1587,7 @@ struct JimuKitE2ETests {
         )
         let bgEventTask = Task { () -> JimuBackgroundEvent? in
             for await event in bgAgent.backgroundEvents {
-                if event.type == .shellExited {
+                if event.type == .monitorExited {
                     return event
                 }
             }
@@ -1595,9 +1595,9 @@ struct JimuKitE2ETests {
         }
         let bgTurn = try await collectEvents(try await bgAgent.prompt("Start background"))
         #expect(bgTurn.last == .turnEnded(stopReason: .stop, userMessageKept: true, errorMessage: nil))
-        let shellEvent = await bgEventTask.value
-        #expect(shellEvent?.type == .shellExited)
-        #expect(shellEvent?.reason == "exited")
+        let monitorEvent = await bgEventTask.value
+        #expect(monitorEvent?.type == .monitorExited)
+        #expect(monitorEvent?.reason == "exited")
         await bgAgent.close()
         if let pidText = try? String(contentsOf: pidFile, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
            let pid = Int32(pidText) {
@@ -2411,11 +2411,11 @@ struct JimuKitE2ETests {
 
         #if os(macOS)
         let wsEnv = try JimuWorkspaceEnvironment(workspace: tmpDir)
-        let execTool = try JimuBuiltinTools.execCommand(wsEnv)
+        let monitorTool = try JimuBuiltinTools.monitor(wsEnv)
         let config = JimuConfiguration(
             model: testModel(),
             systemPrompt: "Background wakeup test",
-            tools: [execTool],
+            tools: [monitorTool],
             workspaceEnvironment: wsEnv,
             enableDeferredGateway: false,
             httpClient: mock
@@ -2464,15 +2464,20 @@ struct JimuKitE2ETests {
         #expect(drainedEvents.isEmpty)
 
         #if os(macOS)
-        // 3. Built-in exec_command background exit delivers both to agent.backgroundEvents AND the wakeup inbox.
+        // 3. Built-in monitor exit delivers both to agent.backgroundEvents AND the wakeup inbox.
         var bgIter = agent.backgroundEvents.makeAsyncIterator()
-        let bgExecOut = try await execTool.execute(
-            JimuToolCallContext(toolCallID: "bg_exit_1", toolName: "exec_command"),
-            .object(["command": .string("printf 'bg-done'"), "background": .bool(true)])
+        let bgMonitorOut = try await monitorTool.execute(
+            JimuToolCallContext(toolCallID: "bg_exit_1", toolName: "monitor"),
+            .object([
+                "action": .string("start"),
+                "name": .string("bg-check"),
+                "command": .string("printf 'bg-done\\n'"),
+                "notify": .string("exit"),
+            ])
         )
-        #expect(!bgExecOut.isError)
+        #expect(!bgMonitorOut.isError)
         let observedBg = await bgIter.next()
-        #expect(observedBg?.type == .shellExited)
+        #expect(observedBg?.type == .monitorExited)
 
         let wsTurnEvents = try await collectEvents(try await agent.runBackgroundTurn())
         let wsTurnText = wsTurnEvents.compactMap { event -> String? in

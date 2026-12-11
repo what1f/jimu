@@ -16,13 +16,6 @@ pub enum MonitorStopReason {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
-pub enum ShellStopReason {
-    Exited,
-    Timeout,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum BackgroundToolEvent {
     MonitorLines {
@@ -38,13 +31,6 @@ pub enum BackgroundToolEvent {
         reason: MonitorStopReason,
         tail_lines: String,
         log_path: PathBuf,
-    },
-    ShellExited {
-        session_id: u32,
-        command: String,
-        exit_code: Option<i32>,
-        reason: ShellStopReason,
-        output: String,
     },
 }
 
@@ -109,24 +95,14 @@ pub(crate) fn elapsed_ms(started: Instant) -> u64 {
     u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX)
 }
 
-#[cfg(all(not(target_os = "ios"), any(feature = "shell", feature = "monitor")))]
+#[cfg(all(not(target_os = "ios"), feature = "monitor"))]
 #[derive(Clone)]
 pub(crate) struct BackgroundEvents {
     pub wake_gate: WakeGate,
     pub callback: Option<BackgroundEventCallback>,
 }
 
-impl ShellStopReason {
-    #[cfg(all(not(target_os = "ios"), any(feature = "shell", feature = "monitor")))]
-    pub(crate) fn wake_reason(&self) -> &'static str {
-        match self {
-            Self::Timeout => "Background command timed out.",
-            Self::Exited => "Background command finished.",
-        }
-    }
-}
-
-#[cfg(all(not(target_os = "ios"), any(feature = "shell", feature = "monitor")))]
+#[cfg(all(not(target_os = "ios"), feature = "monitor"))]
 impl BackgroundEvents {
     pub fn emit(&self, event: BackgroundToolEvent) {
         let reason = match &event {
@@ -135,16 +111,11 @@ impl BackgroundEvents {
                 Some(hint) => format!("Monitor {name} ended. {hint}"),
                 None => format!("Monitor {name} ended."),
             },
-            BackgroundToolEvent::ShellExited { reason, .. } => reason.wake_reason().into(),
         };
         if let Some(callback) = &self.callback {
             // An unwinding host callback must not interrupt process cleanup.
             let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| callback(event)));
         }
-        self.wake_gate.notify(reason);
-    }
-
-    pub fn notify_wake_only(&self, reason: impl Into<String>) {
         self.wake_gate.notify(reason);
     }
 }
@@ -198,30 +169,6 @@ pub fn format_background_events_xml(events: &[BackgroundToolEvent]) -> String {
                 }
                 escape_xml(&mut xml, tail_lines, false);
                 xml.push_str("\n</monitor_event>");
-            }
-            BackgroundToolEvent::ShellExited {
-                session_id,
-                command,
-                exit_code,
-                reason,
-                output,
-            } => {
-                let _ = write!(xml, "<shell_event session_id=\"{session_id}\"");
-                exit_attribute(&mut xml, *exit_code);
-                let name = match reason {
-                    ShellStopReason::Exited => "exited",
-                    ShellStopReason::Timeout => "timeout",
-                };
-                let _ = writeln!(xml, " reason=\"{name}\">");
-                xml.push_str("<command>");
-                escape_xml(&mut xml, command, false);
-                xml.push_str("</command>");
-                if !output.is_empty() {
-                    xml.push_str("\n<output>\n");
-                    escape_xml(&mut xml, output, false);
-                    xml.push_str("\n</output>");
-                }
-                xml.push_str("\n</shell_event>");
             }
         }
     }

@@ -37,8 +37,8 @@ pub mod web;
 pub use edit::EditTool;
 #[cfg(feature = "sleep")]
 pub use events::{
-    BackgroundEventCallback, BackgroundToolEvent, MonitorStopReason, ShellStopReason, WakeGate,
-    WakeOutcome, format_background_events_xml,
+    BackgroundEventCallback, BackgroundToolEvent, MonitorStopReason, WakeGate, WakeOutcome,
+    format_background_events_xml,
 };
 #[cfg(all(feature = "shell", not(target_os = "ios")))]
 pub use exec_session::{

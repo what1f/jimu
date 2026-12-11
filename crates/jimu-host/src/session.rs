@@ -462,15 +462,6 @@ where
                 "monitor_exited".to_string(),
                 format!("Monitor {name} exited"),
             ),
-            BackgroundToolEvent::ShellExited {
-                session_id,
-                command,
-                ..
-            } => (
-                session_id.to_string(),
-                "shell_exited".to_string(),
-                format!("Shell command exited: {command}"),
-            ),
         };
         let xml_payload = format_background_events_xml(&[event]);
         sender.send(BackgroundNotification {
@@ -553,11 +544,7 @@ pub fn build_workspace_tools(
     {
         let workspace = Arc::new(workspace);
         if selection.uses_process_manager() {
-            let processes = ProcessSessionManager::new(
-                Arc::clone(&workspace),
-                wake_gate.clone(),
-                bg_callback.clone(),
-            );
+            let processes = ProcessSessionManager::new(Arc::clone(&workspace), wake_gate.clone());
             if selection.is_enabled("exec_command") {
                 tools.push(Arc::new(ExecCommandTool::new(processes.clone())));
             }

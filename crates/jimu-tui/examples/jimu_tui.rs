@@ -111,16 +111,6 @@ fn make_bg_callback(sender_slot: Arc<OnceLock<BackgroundEventSender>>) -> Backgr
             return;
         };
         let (source_id, kind, summary) = match &event {
-            BackgroundToolEvent::ShellExited {
-                session_id,
-                command,
-                exit_code,
-                ..
-            } => (
-                format!("shell:{session_id}"),
-                "shell_exited".to_string(),
-                format!("shell #{session_id} exited ({exit_code:?}): {command}"),
-            ),
             BackgroundToolEvent::MonitorLines { id, name, .. } => (
                 format!("monitor:{id}"),
                 "monitor_lines".to_string(),
@@ -183,11 +173,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         WorkspaceToolsConfig::new(cli.cwd.clone())
             .with_enabled_tools(BuiltinToolSet::default().without(BuiltinToolKind::ExecCommand)),
     );
-    let process_manager = ProcessSessionManager::new(
-        Arc::clone(&ws_cfg),
-        wake_gate.clone(),
-        Some(Arc::clone(&bg_cb)),
-    );
+    let process_manager = ProcessSessionManager::new(Arc::clone(&ws_cfg), wake_gate.clone());
     let monitor_manager = MonitorManager::new(Arc::clone(&ws_cfg), wake_gate.clone(), Some(bg_cb));
 
     let mut kit_cfg = KitSessionConfig::new(active_model);

@@ -218,8 +218,8 @@ impl BuiltinEnv {
         let on_change = self.exec_sessions_changed.clone();
         self.manager(
             &self.process_manager,
-            move |config, wake_gate, background_event| {
-                let manager = ProcessSessionManager::new(config, wake_gate, background_event);
+            move |config, wake_gate, _background_event| {
+                let manager = ProcessSessionManager::new(config, wake_gate);
                 manager.set_on_change(on_change);
                 manager
             },
@@ -817,15 +817,6 @@ fn background_tool_event_to_notification(event: &BackgroundToolEvent) -> Backgro
             id.clone(),
             "monitor_exited".to_string(),
             format!("Monitor {name} exited"),
-        ),
-        BackgroundToolEvent::ShellExited {
-            session_id,
-            command,
-            ..
-        } => (
-            session_id.to_string(),
-            "shell_exited".to_string(),
-            format!("Shell command exited: {command}"),
         ),
     };
     let xml_payload = format_background_events_xml(std::slice::from_ref(event));

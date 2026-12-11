@@ -1,7 +1,5 @@
 use crate::WorkspaceToolsConfig;
-use crate::events::{
-    BackgroundEventCallback, BackgroundEvents, BackgroundToolEvent, ShellStopReason, WakeGate,
-};
+use crate::events::WakeGate;
 use crate::util::{TailSpilloverBuffer, TruncatedOutput, display_path, resolve_path};
 use jimu_agent::{AgentTool, AgentToolResult, ToolExecutionMode, ToolProgressCallback};
 use jimu_ai::{BoxFuture, CancelToken, ToolDefinition};
@@ -195,7 +193,7 @@ pub struct ProcessSessionManager(Arc<SessionManagerInner>);
 
 struct SessionManagerInner {
     workspace: Arc<WorkspaceToolsConfig>,
-    events: BackgroundEvents,
+    wake_gate: WakeGate,
     on_change: Mutex<Option<ProcessChangeCallback>>,
     max_sessions: usize,
     sessions: Mutex<Sessions>,
@@ -252,26 +250,18 @@ impl Sessions {
 }
 
 impl ProcessSessionManager {
-    pub fn new(
-        workspace: Arc<WorkspaceToolsConfig>,
-        wake_gate: WakeGate,
-        callback: Option<BackgroundEventCallback>,
-    ) -> Self {
-        Self::with_max_sessions(workspace, wake_gate, callback, DEFAULT_MAX_SESSIONS)
+    pub fn new(workspace: Arc<WorkspaceToolsConfig>, wake_gate: WakeGate) -> Self {
+        Self::with_max_sessions(workspace, wake_gate, DEFAULT_MAX_SESSIONS)
     }
 
     pub fn with_max_sessions(
         workspace: Arc<WorkspaceToolsConfig>,
         wake_gate: WakeGate,
-        callback: Option<BackgroundEventCallback>,
         max_sessions: usize,
     ) -> Self {
         Self(Arc::new(SessionManagerInner {
             workspace,
-            events: BackgroundEvents {
-                wake_gate,
-                callback,
-            },
+            wake_gate,
             on_change: Mutex::new(None),
             max_sessions,
             sessions: Mutex::default(),
@@ -366,11 +356,10 @@ impl ProcessSessionManager {
         let max_lines = self.0.workspace.max_output_lines;
         let session = Arc::new(Session {
             id,
-            command: command.clone(),
+            command,
             cwd,
             started_at_ms: now_unix_ms(),
             tty: args.tty,
-            notify_on_exit: args.background,
             control: child.control.clone(),
             input: AsyncMutex::new(input),
             changed: Notify::new(),
@@ -379,8 +368,6 @@ impl ProcessSessionManager {
                 has_output: false,
                 backgrounded: args.background,
                 exit: None,
-                exit_consumed: false,
-                active_waiters: 0,
             }),
             max_output_bytes: max_bytes,
             max_output_lines: max_lines,
@@ -397,15 +384,7 @@ impl ProcessSessionManager {
         let cleanup_session = session.clone();
         spawn_managed(
             session.control.clone(),
-            run_shell(
-                manager,
-                session.clone(),
-                command,
-                child,
-                output,
-                deadline,
-                progress,
-            ),
+            run_shell(manager, session.clone(), child, output, deadline, progress),
             move || {
                 let was_active = if let Some(manager) = cleanup_manager.upgrade() {
                     let removed = manager
@@ -462,9 +441,6 @@ impl ProcessSessionManager {
             let exit = if explicit_background {
                 None
             } else {
-                if state.exit.is_some() {
-                    state.exit_consumed = true;
-                }
                 state.exit
             };
             (unread, exit)
@@ -511,7 +487,6 @@ struct Session {
     cwd: PathBuf,
     started_at_ms: u64,
     tty: bool,
-    notify_on_exit: bool,
     control: Arc<ProcessControl>,
     input: AsyncMutex<Option<ProcessInput>>,
     changed: Notify,
@@ -525,25 +500,6 @@ struct SessionState {
     has_output: bool,
     backgrounded: bool,
     exit: Option<ProcessExit>,
-    exit_consumed: bool,
-    active_waiters: usize,
-}
-
-struct ActiveWaiterGuard<'a>(&'a Session);
-
-impl<'a> ActiveWaiterGuard<'a> {
-    fn enter(session: &'a Session) -> Self {
-        let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.active_waiters += 1;
-        Self(session)
-    }
-}
-
-impl Drop for ActiveWaiterGuard<'_> {
-    fn drop(&mut self) {
-        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
-        state.active_waiters = state.active_waiters.saturating_sub(1);
-    }
 }
 
 impl Session {
@@ -606,17 +562,10 @@ impl Session {
             None => unread.render(self.max_output_bytes),
         };
         let text = if exit.is_none() {
-            let status_line = if self.notify_on_exit {
-                format!(
-                    "[session_id: {}, status: running]\nRunning in the background; you will be notified when it exits. Use write_stdin(session_id={}) to check output or send input, or write_stdin(session_id={}, kill=true) to stop it if no longer needed.",
-                    self.id, self.id, self.id
-                )
-            } else {
-                format!(
-                    "[session_id: {}, status: running]\nStill running in the background (no exit notification). Use write_stdin(session_id={}) to poll output, or write_stdin(session_id={}, kill=true) to stop it if no longer needed.",
-                    self.id, self.id, self.id
-                )
-            };
+            let status_line = format!(
+                "[session_id: {}, status: running]\nRunning in the background. Use write_stdin(session_id={}) to poll output or send input, or write_stdin(session_id={}, kill=true) to stop it when no longer needed.",
+                self.id, self.id, self.id
+            );
             if output.text.is_empty() {
                 status_line
             } else {
@@ -662,7 +611,6 @@ impl Session {
 async fn run_shell(
     manager: Weak<SessionManagerInner>,
     session: Arc<Session>,
-    command: String,
     mut child: ProcessChild,
     mut output: ProcessOutput,
     deadline: Option<Instant>,
@@ -690,41 +638,27 @@ async fn run_shell(
         });
     };
     let (exit, ()) = tokio::join!(child.wait(deadline, None), read);
-    let (emit_callback, wake_only_reason, event_output, notify_changed) = if let Some(manager) =
-        manager.upgrade()
-    {
+    let (wake_reason, notify_changed) = if let Some(manager) = manager.upgrade() {
         let mut sessions = manager.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
         state.exit = Some(exit);
         let stopped = exit.reason == ProcessEnd::Stopped || session.control.stopped.is_cancelled();
         if state.backgrounded && !sessions.closed {
-            let should_deliver = !stopped && !state.exit_consumed && state.active_waiters == 0;
-            let rendered = if should_deliver && session.notify_on_exit {
-                state.unread.render(session.max_output_bytes).text
-            } else {
-                String::new()
-            };
             sessions.finished.push_back((session.id, session.clone()));
             if sessions.finished.len() > manager.max_sessions {
                 sessions.finished.pop_front();
             }
-            if !should_deliver {
-                (false, None, String::new(), true)
-            } else if session.notify_on_exit {
-                (true, None, rendered, true)
-            } else {
-                let reason = match exit.reason {
-                    ProcessEnd::Timeout => ShellStopReason::Timeout,
-                    _ => ShellStopReason::Exited,
-                };
-                (false, Some(reason.wake_reason()), String::new(), true)
-            }
+            let reason = (!stopped).then_some(match exit.reason {
+                ProcessEnd::Timeout => "Background command timed out.",
+                _ => "Background command finished.",
+            });
+            (reason, true)
         } else {
-            (false, None, String::new(), false)
+            (None, false)
         }
     } else {
         session.state.lock().unwrap_or_else(|e| e.into_inner()).exit = Some(exit);
-        (false, None, String::new(), false)
+        (None, false)
     };
     session.changed.notify_waiters();
     session.input.lock().await.take();
@@ -734,21 +668,8 @@ async fn run_shell(
         if notify_changed {
             manager.notify_changed();
         }
-        let events = manager.events.clone();
-        if emit_callback {
-            let reason = match exit.reason {
-                ProcessEnd::Timeout => ShellStopReason::Timeout,
-                _ => ShellStopReason::Exited,
-            };
-            events.emit(BackgroundToolEvent::ShellExited {
-                session_id: session.id,
-                command,
-                exit_code: exit.code(),
-                reason,
-                output: event_output,
-            });
-        } else if let Some(reason) = wake_only_reason {
-            events.notify_wake_only(reason);
+        if let Some(reason) = wake_reason {
+            manager.wake_gate.notify(reason);
         }
     }
 }
@@ -856,7 +777,7 @@ impl AgentTool for ExecCommandTool {
                         "background",
                         with_description(
                             bool_schema(),
-                            "Start in background immediately and notify automatically on exit.",
+                            "Start in background immediately (no exit notification).",
                         ),
                         false,
                     ),
@@ -872,7 +793,7 @@ impl AgentTool for ExecCommandTool {
                 ));
                 ToolDefinition {
                     name: "exec_command".into(),
-                    description: "Run a shell command. Yields to background after yield_time_ms (default 60000ms) with session_id; poll via write_stdin (no exit notification). Set background=true for async exit notification.".into(),
+                    description: "Run a shell command. Yields to background after yield_time_ms (default 60000ms) or when background=true; poll/stop via write_stdin (use monitor for notifications).".into(),
                     parameters: obj_schema(fields),
                 }
             }
@@ -1261,7 +1182,7 @@ impl AgentTool for WriteStdinTool {
                     "kill",
                     with_description(
                         bool_schema(),
-                        "Terminate the command and its process group immediately (no notification).",
+                        "Terminate the command and its process group immediately.",
                     ),
                     false,
                 ),
@@ -1292,9 +1213,6 @@ impl AgentTool for WriteStdinTool {
                 session.control.wait_done().await;
                 let (unread, exit) = {
                     let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
-                    if state.exit.is_some() {
-                        state.exit_consumed = true;
-                    }
                     (session.take_output(&mut state), state.exit)
                 };
                 if exit.is_some() {
@@ -1317,7 +1235,6 @@ impl AgentTool for WriteStdinTool {
                 #[cfg(not(unix))]
                 return Err("stdin is closed for this session.".into());
             }
-            let _waiter = ActiveWaiterGuard::enter(&session);
             let deadline = deadline_after_ms(args.yield_time_ms.unwrap_or(DEFAULT_STDIN_YIELD_MS));
             if !args.chars.is_empty() {
                 let write = async {
@@ -1350,12 +1267,8 @@ impl AgentTool for WriteStdinTool {
             }
             let (unread, exit) = {
                 let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
-                if state.exit.is_some() {
-                    state.exit_consumed = true;
-                }
                 (session.take_output(&mut state), state.exit)
             };
-            drop(_waiter);
             if exit.is_some() {
                 self.manager
                     .0

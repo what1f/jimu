@@ -2161,6 +2161,105 @@ fn background_events_coalesce_and_wait_for_clean_foreground_completion() {
 }
 
 #[test]
+fn mid_turn_background_notifications_are_absorbed_before_next_model_step() {
+    use futures_util::FutureExt;
+    use jimu_agent::{AgentTool, AgentToolResult, ToolProgressCallback};
+    use jimu_ai::{BoxFuture, CancelToken, ToolDefinition};
+    use std::sync::OnceLock;
+
+    struct TriggerBgTool {
+        sender: Arc<OnceLock<jimu_kit::BackgroundEventSender>>,
+    }
+
+    impl AgentTool for TriggerBgTool {
+        fn definition(&self) -> ToolDefinition {
+            ToolDefinition {
+                name: "trigger_bg".into(),
+                description: "Emits a background event while the turn is active.".into(),
+                parameters: json!({"type": "object", "properties": {}}),
+            }
+        }
+
+        fn execute(
+            &self,
+            _id: String,
+            _args: serde_json::Value,
+            _cancel: CancelToken,
+            _on_update: ToolProgressCallback,
+        ) -> BoxFuture<'_, Result<AgentToolResult, String>> {
+            let sender = Arc::clone(&self.sender);
+            Box::pin(async move {
+                sender
+                    .get()
+                    .expect("sender attached")
+                    .send(BackgroundNotification {
+                        source_id: "mon-1".into(),
+                        kind: "monitor_exited".into(),
+                        summary: "Monitor ended".into(),
+                        xml_payload: "<monitor_event id=\"mon-1\">mid-turn-signal</monitor_event>"
+                            .into(),
+                        timestamp_ms: 42,
+                    });
+                Ok(AgentToolResult::text("tool-ok"))
+            })
+        }
+    }
+
+    block_on(async {
+        let http = Arc::new(FauxTransport::new());
+        let sender_slot: Arc<OnceLock<jimu_kit::BackgroundEventSender>> = Arc::new(OnceLock::new());
+        let tool = Arc::new(TriggerBgTool {
+            sender: Arc::clone(&sender_slot),
+        });
+        let config = KitSessionConfig::new(test_model())
+            .with_skill_discovery(SkillDiscoveryConfig {
+                include_agents_skills: false,
+                include_user_skills: false,
+                ..Default::default()
+            })
+            .with_tool(KitToolSpec::resident(tool));
+        let session = KitSession::new(Arc::new(Client::new(http.clone())), config).unwrap();
+        let _ = sender_slot.set(session.background_sender());
+        let mut wakeups = session.subscribe_background_wakeups();
+
+        http.enqueue_sse(openai_sse_tool_call(
+            "step1",
+            "call_1",
+            "trigger_bg",
+            &json!({}),
+        ));
+        http.enqueue_sse(openai_sse_text("step2", "Absorbed in active turn."));
+
+        session.prompt("Run tool").await.unwrap();
+
+        let requests = http.requests();
+        assert_eq!(requests.len(), 2);
+        let second_body = requests[1].body_json.to_string();
+        assert!(
+            second_body.contains("tool-ok"),
+            "second model call should include tool result: {second_body}"
+        );
+        assert!(
+            second_body.contains(
+                r#"<background_events>\n<monitor_event id=\"mon-1\">mid-turn-signal</monitor_event>\n</background_events>"#
+            ),
+            "second model call should absorb queued mid-turn background event: {second_body}"
+        );
+        // No trailing background turn or wakeup remains after the active turn finishes.
+        assert!(wakeups.next().now_or_never().is_none());
+        assert!(session.run_background_turn().unwrap().is_none());
+        assert!(session.drain_background_prompt().is_none());
+        assert!(
+            session
+                .visible_messages()
+                .iter()
+                .all(|m| !format!("{m:?}").contains("mid-turn-signal")),
+            "absorbed background event must stay hidden (is_meta=true)"
+        );
+    });
+}
+
+#[test]
 fn meta_context_is_delivered_and_persisted_without_visible_user_bubbles() {
     use jimu_agent::AgentMessage;
     use jimu_session::{JsonlSessionStore, SessionEntryPayload};

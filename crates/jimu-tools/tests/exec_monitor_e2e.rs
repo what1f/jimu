@@ -53,7 +53,7 @@ mod subprocesses {
     use jimu_ai::ContentPart;
     use jimu_tools::{
         BackgroundEventCallback, BackgroundToolEvent, ExecCommandTool, MonitorConfig,
-        MonitorManager, MonitorStopReason, MonitorTool, ProcessSessionManager, ShellStopReason,
+        MonitorManager, MonitorStopReason, MonitorTool, ProcessSessionManager,
         WorkspaceToolsConfig, WriteStdinTool, format_background_events_xml,
     };
     use std::ffi::CString;
@@ -107,10 +107,11 @@ mod subprocesses {
                     Box::pin(async { vec![("JIMU_TEST_VAR".into(), "provided".into())] })
                 })),
         );
-        let (callback, mut events) = events();
-        let manager = ProcessSessionManager::new(workspace, WakeGate::new(), Some(callback));
+        let wake_gate = WakeGate::new();
+        let manager = ProcessSessionManager::new(workspace, wake_gate.clone());
         let exec = ExecCommandTool::new(manager.clone());
         let stdin = WriteStdinTool::new(manager);
+        let sleep = SleepTool::new(wake_gate);
         let (progress, mut chunks) = mpsc::unbounded_channel();
         let result = exec
             .execute(
@@ -130,7 +131,6 @@ mod subprocesses {
         assert_eq!(text(&result), "unset|provided\nCommand exited with code 7.");
         assert!(result.is_error);
         assert_eq!(text(&chunks.recv().await.unwrap()), "unset|provided");
-        assert!(events.try_recv().is_err());
 
         // Non-TTY stdin is /dev/null (immediate EOF), so interactive reads exit instead of hanging.
         let eof = call(
@@ -151,9 +151,19 @@ mod subprocesses {
         assert!(timeout.is_error);
         assert_eq!(text(&timeout), "Command timed out.");
 
-        let result = call(&exec, json!({"command": "printf done", "background": true}))
-            .await
-            .unwrap();
+        // Explicit background=true is pull-only: it wakes SleepTool on exit and exposes unread
+        // output + exit code via write_stdin.
+        let bg_gate = dir.path().join("bg_output_gate");
+        fifo(&bg_gate);
+        let result = call(
+            &exec,
+            json!({
+                "command": "cat bg_output_gate >/dev/null; printf 'bg-result'",
+                "background": true,
+            }),
+        )
+        .await
+        .unwrap();
         let id = result.details["session_id"].as_u64().unwrap() as u32;
         assert_eq!(result.details["status"], "running");
         let running_text = text(&result);
@@ -166,66 +176,26 @@ mod subprocesses {
                 && running_text.contains(&format!("write_stdin(session_id={id}, kill=true)")),
             "running exec_command output must guide background handling and termination: {running_text}",
         );
-        match events.recv().await.unwrap() {
-            BackgroundToolEvent::ShellExited {
-                session_id,
-                command,
-                exit_code,
-                reason,
-                ..
-            } => {
-                assert_eq!(session_id, id);
-                assert_eq!(command, "printf done");
-                assert_eq!(exit_code, Some(0));
-                assert_eq!(reason, ShellStopReason::Exited);
-            }
-            other => panic!("unexpected event: {other:?}"),
-        }
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let ready_tx = std::sync::Mutex::new(Some(ready_tx));
+        let wait = sleep.execute(
+            "wait-bg".into(),
+            json!({"duration_ms": 10_000, "reason": "waiting"}),
+            CancelToken::new(),
+            Arc::new(move |_| ready_tx.lock().unwrap().take().unwrap().send(()).unwrap()),
+        );
+        let release = async {
+            ready_rx.await.unwrap();
+            fs::write(&bg_gate, "go\n").unwrap();
+        };
+        let (wake, ()) = tokio::join!(wait, release);
+        let wake = wake.unwrap();
+        assert_eq!(wake.details["woken_early"], true);
+        assert_eq!(wake.details["wake_reason"], "Background command finished.");
         let end = call(&stdin, json!({"session_id": id})).await.unwrap();
+        assert_eq!(end.details["status"], "exited");
         assert_eq!(end.details["exit_code"], 0);
-        let initial_prefix = running_text
-            .split(&format!("[session_id: {id}, status: running]"))
-            .next()
-            .unwrap()
-            .trim_end_matches('\n');
-        assert_eq!(format!("{initial_prefix}{}", text(&end)), "done");
-
-        // Background command exiting after returning session_id includes unread output in ShellExited XML.
-        let bg_gate = dir.path().join("bg_output_gate");
-        fifo(&bg_gate);
-        let bg = call(
-            &exec,
-            json!({
-                "command": "cat bg_output_gate >/dev/null; printf 'bg-result'",
-                "background": true,
-            }),
-        )
-        .await
-        .unwrap();
-        let bg_id = bg.details["session_id"].as_u64().unwrap() as u32;
-        fs::write(&bg_gate, "go\n").unwrap();
-        let bg_event = events.recv().await.unwrap();
-        assert_eq!(
-            bg_event,
-            BackgroundToolEvent::ShellExited {
-                session_id: bg_id,
-                command: "cat bg_output_gate >/dev/null; printf 'bg-result'".into(),
-                exit_code: Some(0),
-                reason: ShellStopReason::Exited,
-                output: "bg-result".into(),
-            }
-        );
-        let xml = format_background_events_xml(&[bg_event]);
-        assert!(
-            xml.contains(
-                "<command>cat bg_output_gate &gt;/dev/null; printf &apos;bg-result&apos;</command>"
-            ),
-            "unexpected xml: {xml}",
-        );
-        assert!(
-            xml.contains("<output>\nbg-result\n</output>"),
-            "unexpected xml: {xml}"
-        );
+        assert_eq!(text(&end), "bg-result");
     }
 
     #[tokio::test]
@@ -234,7 +204,7 @@ mod subprocesses {
         let gate = dir.path().join("gate");
         fifo(&gate);
         let workspace = Arc::new(WorkspaceToolsConfig::new(dir.path()));
-        let manager = ProcessSessionManager::new(workspace.clone(), WakeGate::new(), None);
+        let manager = ProcessSessionManager::new(workspace.clone(), WakeGate::new());
         for exec in [
             ExecCommandTool::new(manager),
             ExecCommandTool::one_shot(workspace),
@@ -262,11 +232,9 @@ mod subprocesses {
     #[tokio::test]
     async fn terminal_yields_accepts_input_and_kills() {
         let dir = TempDir::new().unwrap();
-        let (callback, mut events) = events();
         let manager = ProcessSessionManager::with_max_sessions(
             Arc::new(WorkspaceToolsConfig::new(dir.path())),
             WakeGate::new(),
-            Some(callback),
             1,
         );
         let exec = ExecCommandTool::new(manager.clone());
@@ -307,7 +275,6 @@ mod subprocesses {
         .unwrap();
         assert_eq!(timeout.details["status"], "exited");
         assert_eq!(timeout.details["timed_out"], true);
-        assert!(events.try_recv().is_err());
         manager.shutdown().await;
     }
 
@@ -328,11 +295,8 @@ mod subprocesses {
             pipe
         };
 
-        let exec = ExecCommandTool::new(ProcessSessionManager::new(
-            workspace.clone(),
-            gate.clone(),
-            None,
-        ));
+        let exec =
+            ExecCommandTool::new(ProcessSessionManager::new(workspace.clone(), gate.clone()));
         call(&exec, json!({"command": command, "background": true}))
             .await
             .unwrap();
@@ -537,11 +501,7 @@ mod subprocesses {
         let workspace = Arc::new(WorkspaceToolsConfig::new(dir.path()));
         let wake_gate = WakeGate::new();
         let (callback, mut events) = events();
-        let proc_mgr = ProcessSessionManager::new(
-            workspace.clone(),
-            wake_gate.clone(),
-            Some(callback.clone()),
-        );
+        let proc_mgr = ProcessSessionManager::new(workspace.clone(), wake_gate.clone());
         let mon_mgr = MonitorManager::new(workspace, wake_gate.clone(), Some(callback));
         let exec = ExecCommandTool::new(proc_mgr.clone());
         let stdin = WriteStdinTool::new(proc_mgr.clone());
@@ -553,42 +513,42 @@ mod subprocesses {
         assert_eq!(monitor.execution_mode(), ToolExecutionMode::Sequential);
         assert_eq!(sleep_tool.execution_mode(), ToolExecutionMode::Sequential);
 
-        // Background command timeout emits ShellExited(Timeout) AND wakes SleepTool.
+        // Background command timeout wakes SleepTool without emitting a background callback,
+        // and exposes timed_out status via write_stdin.
         let gate = dir.path().join("hold_timeout");
         fifo(&gate);
-        let waiter = tokio::spawn({
-            let sleep_tool = sleep_tool.clone();
-            async move {
-                call(&sleep_tool, json!({"duration_ms": 10_000}))
-                    .await
-                    .unwrap()
-            }
-        });
-        let started = call(
-            &exec,
-            json!({
-                "command": "exec cat hold_timeout",
-                "background": true,
-                "timeout_ms": 50,
-            }),
-        )
-        .await
-        .unwrap();
+        let (ready_tx, ready_rx) = oneshot::channel();
+        let ready_tx = std::sync::Mutex::new(Some(ready_tx));
+        let wait = sleep_tool.execute(
+            "wait-timeout".into(),
+            json!({"duration_ms": 10_000, "reason": "waiting"}),
+            CancelToken::new(),
+            Arc::new(move |_| ready_tx.lock().unwrap().take().unwrap().send(()).unwrap()),
+        );
+        let start = async {
+            ready_rx.await.unwrap();
+            call(
+                &exec,
+                json!({
+                    "command": "exec cat hold_timeout",
+                    "background": true,
+                    "timeout_ms": 50,
+                }),
+            )
+            .await
+            .unwrap()
+        };
+        let (woke, started) = tokio::join!(wait, start);
+        let woke = woke.unwrap();
         let timeout_id = started.details["session_id"].as_u64().unwrap() as u32;
         assert!(text(&started).contains(&format!("[session_id: {timeout_id}, status: running]")));
-        let timed_out_event = events.recv().await.unwrap();
-        assert_eq!(
-            timed_out_event,
-            BackgroundToolEvent::ShellExited {
-                session_id: timeout_id,
-                command: "exec cat hold_timeout".into(),
-                exit_code: None,
-                reason: ShellStopReason::Timeout,
-                output: String::new(),
-            }
-        );
-        let woke = waiter.await.unwrap();
         assert_eq!(woke.details["woken_early"], true);
+        assert_eq!(woke.details["wake_reason"], "Background command timed out.");
+        assert!(events.try_recv().is_err());
+        let timed_out = call(&stdin, json!({"session_id": timeout_id}))
+            .await
+            .unwrap();
+        assert_eq!(timed_out.details["timed_out"], true);
 
         // Non-TTY sessions reject stdin writes but still allow polling and kill.
         let non_tty_fifo = dir.path().join("non_tty_hold");
@@ -697,18 +657,17 @@ mod subprocesses {
     }
 
     #[tokio::test]
-    async fn yielded_commands_do_not_push_callbacks_and_consumed_background_exits_deduplicate() {
+    async fn yielded_and_background_commands_are_pull_only_and_wake_sleep() {
         let dir = TempDir::new().unwrap();
         let workspace = Arc::new(WorkspaceToolsConfig::new(dir.path()));
         let wake_gate = WakeGate::new();
-        let (callback, mut events) = events();
-        let manager = ProcessSessionManager::new(workspace, wake_gate.clone(), Some(callback));
+        let manager = ProcessSessionManager::new(workspace, wake_gate.clone());
         let exec = ExecCommandTool::new(manager.clone());
         let stdin = WriteStdinTool::new(manager.clone());
         let sleep = SleepTool::new(wake_gate);
 
-        // 1. Passively yielded command (background=false) wakes sleep on exit, never emits callback,
-        //    and lets write_stdin poll the final output and exit code.
+        // 1. Passively yielded command (background=false) wakes sleep on exit and lets
+        //    write_stdin poll the final output and exit code.
         let yield_gate = dir.path().join("yield_gate");
         fifo(&yield_gate);
         let yielded = call(
@@ -722,8 +681,8 @@ mod subprocesses {
         .unwrap();
         let yielded_id = yielded.details["session_id"].as_u64().unwrap() as u32;
         assert!(
-            text(&yielded).contains("no exit notification"),
-            "yielded status line should state no exit notification: {}",
+            text(&yielded).contains("Running in the background"),
+            "yielded status line should guide write_stdin polling: {}",
             text(&yielded)
         );
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -742,10 +701,6 @@ mod subprocesses {
         let wake = wake.unwrap();
         assert_eq!(wake.details["woken_early"], true);
         assert_eq!(wake.details["wake_reason"], "Background command finished.");
-        assert!(
-            events.try_recv().is_err(),
-            "passively yielded exit must not emit ShellExited callback"
-        );
         let polled = call(&stdin, json!({"session_id": yielded_id}))
             .await
             .unwrap();
@@ -753,7 +708,7 @@ mod subprocesses {
         assert_eq!(polled.details["exit_code"], 0);
         assert_eq!(text(&polled), "yielded-ok");
 
-        // 2. Passively yielded command hitting hard timeout wakes sleep silently with no callback.
+        // 2. Passively yielded command hitting hard timeout wakes sleep and reports timed_out via write_stdin.
         let timeout_gate = dir.path().join("yield_timeout_gate");
         fifo(&timeout_gate);
         let (ready_tx, ready_rx) = oneshot::channel();
@@ -780,17 +735,12 @@ mod subprocesses {
         let (wake_to, yielded_to) = tokio::join!(wait_timeout, start_timeout);
         let yielded_to_id = yielded_to.details["session_id"].as_u64().unwrap() as u32;
         assert_eq!(wake_to.unwrap().details["woken_early"], true);
-        assert!(
-            events.try_recv().is_err(),
-            "passively yielded timeout must not emit ShellExited callback"
-        );
         let polled_to = call(&stdin, json!({"session_id": yielded_to_id}))
             .await
             .unwrap();
         assert_eq!(polled_to.details["timed_out"], true);
 
-        // 3. Explicit background=true whose exit is already consumed by write_stdin does not
-        //    emit a duplicate ShellExited callback.
+        // 3. Explicit background=true with TTY allows interactive stdin and returns final output cleanly.
         let bg = call(
             &exec,
             json!({
@@ -815,10 +765,6 @@ mod subprocesses {
         assert_eq!(consumed.details["status"], "exited");
         assert_eq!(consumed.details["exit_code"], 0);
         assert!(text(&consumed).contains("done:ok"), "{}", text(&consumed));
-        assert!(
-            events.try_recv().is_err(),
-            "background exit already consumed via write_stdin must not emit duplicate ShellExited"
-        );
 
         manager.shutdown().await;
     }

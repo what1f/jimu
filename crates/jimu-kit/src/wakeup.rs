@@ -183,7 +183,7 @@ impl BackgroundEventSender {
 }
 
 /// A coalescing, runtime-independent inbox for host notifications.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct BackgroundInbox {
     state: Arc<Mutex<InboxState>>,
 }
@@ -227,6 +227,12 @@ impl BackgroundInbox {
 
     pub fn is_paused(&self) -> bool {
         self.state.lock().unwrap_or_else(|e| e.into_inner()).paused
+    }
+
+    /// Whether unpaused notifications are queued and ready to be absorbed into an active turn.
+    pub(crate) fn has_deliverable_pending(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !state.paused && !state.pending.is_empty()
     }
 
     pub(crate) fn is_active(&self) -> bool {
@@ -381,6 +387,25 @@ impl ActivityGuard {
 
     pub(crate) fn aborted(&self) -> bool {
         self.cancel.is_cancelled() || self.state.lock().unwrap_or_else(|e| e.into_inner()).aborted
+    }
+
+    /// Whether unpaused background notifications are queued for mid-turn absorption.
+    pub(crate) fn has_deliverable_pending(&self) -> bool {
+        let state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        !state.paused && !state.pending.is_empty()
+    }
+
+    /// Drain queued background notifications into the active turn if not paused.
+    /// Retained in `self.batch` until `delivered()` is called so aborts or errors re-queue them.
+    pub(crate) fn take_mid_turn_background(&mut self) -> Option<String> {
+        let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
+        if state.paused || state.pending.is_empty() {
+            return None;
+        }
+        let taken = std::mem::take(&mut state.pending);
+        let prompt = format_prompt(&taken);
+        self.batch.extend(taken);
+        Some(prompt)
     }
 
     pub(crate) fn delivered(&mut self) {

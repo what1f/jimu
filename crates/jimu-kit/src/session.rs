@@ -926,6 +926,7 @@ impl KitSession {
             .with_follow_up_mode(config.follow_up_mode)
             .with_rollback_first_turn_on_failure(config.rollback_first_turn_on_failure)
             .with_pause_before_queued_input(true);
+        let inbox = BackgroundInbox::default();
         agent_cfg.middlewares = config.middlewares;
         agent_cfg
             .middlewares
@@ -933,6 +934,11 @@ impl KitSession {
                 Arc::clone(&session),
                 Arc::clone(&auto_compact_guard),
             )));
+        agent_cfg
+            .middlewares
+            .push(Arc::new(MidTurnBackgroundMiddleware {
+                inbox: inbox.clone(),
+            }));
         agent_cfg.api_key = config.api_key.clone();
         agent_cfg.get_api_key = config.get_api_key.clone();
         agent_cfg.temperature = config.temperature;
@@ -962,7 +968,7 @@ impl KitSession {
             instructions: Mutex::new(instructions),
             auto_defer_threshold_bytes: config.auto_defer_threshold_bytes,
             pause_background_on_error: config.pause_background_on_error,
-            inbox: BackgroundInbox::default(),
+            inbox,
             compacting: Arc::new(AtomicBool::new(false)),
             agent_dehydrated: Arc::new(AtomicBool::new(disk_backed)),
             auto_compact_guard,
@@ -2408,12 +2414,14 @@ impl KitRuntime {
         let mut persistence_error: Option<String> = None;
         let mut is_first_segment = true;
         let mut reactive_retry_used_for_step = false;
+        let initial_bg_end_idx = (origin == KitTurnOrigin::Background).then_some(flushed_count);
         let mut next_stream = Some((
             self.agent.prompt_messages_stream(prompt_messages)?,
             flushed_count,
+            initial_bg_end_idx,
         ));
 
-        while let Some((mut agent_stream, skip_ends)) = next_stream.take() {
+        while let Some((mut agent_stream, skip_ends, bg_delivery_end_idx)) = next_stream.take() {
             if activity.aborted() {
                 self.agent.abort_now();
             }
@@ -2471,7 +2479,7 @@ impl KitRuntime {
                                 .append_message(message.clone());
                             match persist_res {
                                 Ok(_) => {
-                                    if seen_ends == skip_ends
+                                    if bg_delivery_end_idx == Some(seen_ends)
                                         && matches!(message, AgentMessage::Llm(Message::User(_)))
                                     {
                                         activity.delivered();
@@ -2554,7 +2562,7 @@ impl KitRuntime {
                 {
                     Ok(Some(_)) if !activity.aborted() => match self.agent.continue_stream() {
                         Ok(s) => {
-                            next_stream = Some((s, 0));
+                            next_stream = Some((s, 0, None));
                             is_first_segment = false;
                             true
                         }
@@ -2601,10 +2609,18 @@ impl KitRuntime {
                 break;
             }
 
-            // 2. Dispatch clean pause reasons: Mid-Turn compaction, Steering, or FollowUp.
+            // 2. Dispatch clean pause reasons: Mid-Turn compaction/background, Steering, or FollowUp.
             match self.agent.last_pause_reason() {
                 Some(PauseReason::Middleware) => {
-                    if !self.auto_compact_guard.circuit_open() {
+                    let needs_compaction = {
+                        let model = self.agent.model();
+                        self.session
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .needs_compaction(&model)
+                    };
+                    let has_bg = activity.has_deliverable_pending();
+                    if !self.auto_compact_guard.circuit_open() && (needs_compaction || !has_bg) {
                         match self
                             .run_compaction_internal(CompactionRunRequest {
                                 trigger: CompactionTrigger::Auto,
@@ -2644,14 +2660,15 @@ impl KitRuntime {
                         break;
                     }
                     // If steering arrived while mid-turn compaction ran, admit it through the
-                    // unified turn pipeline before continuing the model loop.
-                    let steering: Vec<AgentMessage> = self
+                    // unified turn pipeline (and absorb any pending background events alongside).
+                    let mut steering: Vec<AgentMessage> = self
                         .agent
                         .drain_next_steering()
                         .into_iter()
                         .map(QueuedInput::into_steered_agent_message)
                         .collect();
                     if !steering.is_empty() {
+                        let bg_offset = append_mid_turn_background(&mut steering, activity);
                         if let Some((prompt_messages, flushed_count)) = self
                             .prepare_turn_with_compaction(
                                 steering,
@@ -2664,6 +2681,32 @@ impl KitRuntime {
                             next_stream = Some((
                                 self.agent.prompt_messages_stream(prompt_messages)?,
                                 flushed_count,
+                                bg_offset.map(|offset| flushed_count + offset),
+                            ));
+                            is_first_segment = false;
+                            continue;
+                        }
+                        failed = true;
+                        break;
+                    }
+                    // Absorb pending background notifications mid-turn before the next model step
+                    // so events arriving during tool execution do not wait for a separate turn.
+                    if let Some(bg_prompt) = activity.take_mid_turn_background() {
+                        let bg_msg =
+                            Message::User(UserMessage::meta_text(bg_prompt, now_ms())).into();
+                        if let Some((prompt_messages, flushed_count)) = self
+                            .prepare_turn_with_compaction(
+                                vec![bg_msg],
+                                KitTurnOrigin::Background,
+                                activity,
+                                tx,
+                            )
+                            .await?
+                        {
+                            next_stream = Some((
+                                self.agent.prompt_messages_stream(prompt_messages)?,
+                                flushed_count,
+                                Some(flushed_count),
                             ));
                             is_first_segment = false;
                             continue;
@@ -2672,14 +2715,15 @@ impl KitRuntime {
                         break;
                     }
                     if let Ok(s) = self.agent.continue_stream() {
-                        next_stream = Some((s, 0));
+                        next_stream = Some((s, 0, None));
                         is_first_segment = false;
                         continue;
                     }
                 }
                 Some(PauseReason::Steering) => {
-                    let batch = drain_next_queued_batch(&self.agent);
+                    let mut batch = drain_next_queued_batch(&self.agent);
                     if !batch.is_empty() {
+                        let bg_offset = append_mid_turn_background(&mut batch, activity);
                         if let Some((prompt_messages, flushed_count)) = self
                             .prepare_turn_with_compaction(
                                 batch,
@@ -2692,6 +2736,7 @@ impl KitRuntime {
                             next_stream = Some((
                                 self.agent.prompt_messages_stream(prompt_messages)?,
                                 flushed_count,
+                                bg_offset.map(|offset| flushed_count + offset),
                             ));
                             is_first_segment = false;
                             continue;
@@ -2706,14 +2751,15 @@ impl KitRuntime {
                         Some(AgentMessage::Llm(Message::Assistant(_))) | None
                     ) && let Ok(s) = self.agent.continue_stream()
                     {
-                        next_stream = Some((s, 0));
+                        next_stream = Some((s, 0, None));
                         is_first_segment = false;
                         continue;
                     }
                 }
                 Some(PauseReason::FollowUp) => {
-                    let batch = drain_next_queued_batch(&self.agent);
+                    let mut batch = drain_next_queued_batch(&self.agent);
                     if !batch.is_empty() {
+                        let bg_offset = append_mid_turn_background(&mut batch, activity);
                         if let Some((prompt_messages, flushed_count)) = self
                             .prepare_turn_with_compaction(
                                 batch,
@@ -2726,6 +2772,7 @@ impl KitRuntime {
                             next_stream = Some((
                                 self.agent.prompt_messages_stream(prompt_messages)?,
                                 flushed_count,
+                                bg_offset.map(|offset| flushed_count + offset),
                             ));
                             is_first_segment = false;
                             continue;
@@ -2740,8 +2787,9 @@ impl KitRuntime {
             // 3. Fallback for steering/follow-up queued in the exit window: atomically transition
             //    to settling when queues are empty so `try_steer*` never races with loop exit.
             if !activity.try_enter_settling(|| self.agent.has_queued_messages()) {
-                let batch = drain_next_queued_batch(&self.agent);
+                let mut batch = drain_next_queued_batch(&self.agent);
                 if !batch.is_empty() {
+                    let bg_offset = append_mid_turn_background(&mut batch, activity);
                     if let Some((prompt_messages, flushed_count)) = self
                         .prepare_turn_with_compaction(
                             batch,
@@ -2754,6 +2802,7 @@ impl KitRuntime {
                         next_stream = Some((
                             self.agent.prompt_messages_stream(prompt_messages)?,
                             flushed_count,
+                            bg_offset.map(|offset| flushed_count + offset),
                         ));
                         is_first_segment = false;
                         continue;
@@ -3269,4 +3318,45 @@ struct CompactionRunRequest<'a> {
     on_event: Option<&'a (dyn Fn(SessionEvent) + Send + Sync)>,
     error_on_cancel: bool,
     cancel: CancelToken,
+}
+
+/// Pauses multi-step agent loops after tool execution whenever unpaused background notifications
+/// are queued, allowing [`KitSession`] to absorb them into the active turn before the next model
+/// request instead of spawning a trailing background turn after idle.
+struct MidTurnBackgroundMiddleware {
+    inbox: BackgroundInbox,
+}
+
+impl AgentMiddleware for MidTurnBackgroundMiddleware {
+    fn finish_turn<'a>(
+        &'a self,
+        ctx: jimu_agent::FinishTurnCtx<'a>,
+        _cancel: CancelToken,
+    ) -> jimu_ai::BoxFuture<'a, Option<jimu_agent::TurnDecision>> {
+        Box::pin(async move {
+            if matches!(
+                ctx.assistant_message.stop_reason,
+                StopReason::Error | StopReason::Aborted
+            ) {
+                return None;
+            }
+            if self.inbox.has_deliverable_pending() {
+                Some(jimu_agent::TurnDecision::Pause)
+            } else {
+                None
+            }
+        })
+    }
+}
+
+/// Append any pending unpaused background notifications onto `batch` as a trailing meta user
+/// message, returning its index within `batch` when appended.
+fn append_mid_turn_background(
+    batch: &mut Vec<AgentMessage>,
+    activity: &mut ActivityGuard,
+) -> Option<usize> {
+    let bg_prompt = activity.take_mid_turn_background()?;
+    let offset = batch.len();
+    batch.push(Message::User(UserMessage::meta_text(bg_prompt, now_ms())).into());
+    Some(offset)
 }

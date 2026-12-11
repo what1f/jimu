@@ -46,12 +46,11 @@ public struct JimuToolDefinitionOverride: Encodable, Sendable {
     }
 }
 
-/// Output or completion from a background command or monitor.
+/// Output or completion from a background monitor.
 public struct JimuBackgroundEvent: Decodable, Sendable, Equatable {
     public enum Kind: String, Decodable, Sendable {
         case monitorLines = "monitor_lines"
         case monitorExited = "monitor_exited"
-        case shellExited = "shell_exited"
     }
 
     public let type: Kind
@@ -60,17 +59,13 @@ public struct JimuBackgroundEvent: Decodable, Sendable, Equatable {
     public let lines: String?
     public let tailLines: String?
     public let logPath: String?
-    public let sessionID: UInt32?
-    public let command: String?
     public let exitCode: Int32?
     public let reason: String?
-    public let output: String?
 
     private enum CodingKeys: String, CodingKey {
-        case type, id, name, lines, command, reason, output
+        case type, id, name, lines, reason
         case tailLines = "tail_lines"
         case logPath = "log_path"
-        case sessionID = "session_id"
         case exitCode = "exit_code"
     }
 }
