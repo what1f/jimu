@@ -1451,6 +1451,7 @@ impl Shortcuts {
             (Char('z'), M::CONTROL, "Undo (restores cleared draft)"),
             (Esc, M::NONE, "Stop / double-Esc rewind"),
             (Char('c'), M::CONTROL, "Stop / clear / twice to exit"),
+            (Char('b'), M::CONTROL, "Move running command to background"),
             (Char('d'), M::CONTROL, "Exit on empty prompt"),
             (Char('q'), M::CONTROL, "Exit"),
             (BackTab, M::NONE, "Cycle permission mode"),

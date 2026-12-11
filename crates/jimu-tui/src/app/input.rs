@@ -584,6 +584,15 @@ impl TuiApp {
                     self.history.state.toggle_expand_all();
                     return;
                 }
+                K::Char('b') if !alt && !shift => {
+                    if let Some(cap) = self.harness.capabilities().tasks
+                        && !cap.background_foreground().is_empty()
+                    {
+                        self.suppress_question_help = false;
+                        self.show_toast("Moved to background");
+                        return;
+                    }
+                }
                 _ => {}
             }
         }

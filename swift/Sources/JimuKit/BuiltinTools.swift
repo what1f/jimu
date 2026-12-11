@@ -204,6 +204,31 @@ public final class JimuWorkspaceEnvironment: @unchecked Sendable {
         }
         return killed
     }
+
+    /// Moves a running foreground `exec_command` session to the background without terminating it.
+    /// Pass `0` (or call `backgroundForegroundExecSessions()`) to move all running foreground commands.
+    @discardableResult
+    @_alwaysEmitIntoClient
+    public func backgroundExecSession(_ id: UInt32) throws -> Bool {
+        var moved = false
+        var outError: UnsafeMutablePointer<CChar>?
+        let status = jimu_builtin_env_background_exec_session(raw, id, &moved, &outError)
+        let message = outError.map { ptr -> String in
+            defer { jimu_string_free(ptr) }
+            return String(cString: ptr)
+        }
+        guard status == JIMU_OK else {
+            throw JimuError.internalError(message ?? "Failed to background exec session")
+        }
+        return moved
+    }
+
+    /// Moves all running foreground `exec_command` sessions to the background without terminating them.
+    @discardableResult
+    @_alwaysEmitIntoClient
+    public func backgroundForegroundExecSessions() throws -> Bool {
+        try backgroundExecSession(0)
+    }
     #endif
 
     /// Cancels active tools and waits for subprocesses to exit.

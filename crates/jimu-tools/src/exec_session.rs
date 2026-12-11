@@ -309,6 +309,60 @@ impl ProcessSessionManager {
         }
     }
 
+    /// Move a running foreground command (or an actively polled session) to the background without
+    /// terminating it. Returns `true` when the session was signalled to yield immediately.
+    pub fn move_to_background(&self, id: u32) -> bool {
+        let session = {
+            let sessions = self.0.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions.active.get(&id).cloned()
+        };
+        let Some(session) = session else {
+            return false;
+        };
+        let should_signal = {
+            let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
+            if state.exit.is_none() && (!state.backgrounded || state.polling_waiters > 0) {
+                state.backgrounded_by_user = true;
+                true
+            } else {
+                false
+            }
+        };
+        if should_signal {
+            session.background_signal.cancel();
+            session.yield_waiters.notify_waiters();
+        }
+        should_signal
+    }
+
+    /// Move all currently running foreground commands (and actively polled sessions) to the
+    /// background without terminating them. Returns the affected session IDs in ascending order.
+    pub fn background_foreground(&self) -> Vec<u32> {
+        let targets: Vec<Arc<Session>> = {
+            let sessions = self.0.sessions.lock().unwrap_or_else(|e| e.into_inner());
+            sessions
+                .active
+                .values()
+                .filter_map(|session| {
+                    let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
+                    if state.exit.is_none() && (!state.backgrounded || state.polling_waiters > 0) {
+                        state.backgrounded_by_user = true;
+                        Some(Arc::clone(session))
+                    } else {
+                        None
+                    }
+                })
+                .collect()
+        };
+        let mut ids: Vec<u32> = targets.iter().map(|s| s.id).collect();
+        ids.sort_unstable();
+        for session in targets {
+            session.background_signal.cancel();
+            session.yield_waiters.notify_waiters();
+        }
+        ids
+    }
+
     /// Stop and reap the managed commands. This manager will reject new commands.
     pub async fn shutdown(&self) {
         let sessions: Vec<_> = {
@@ -361,12 +415,16 @@ impl ProcessSessionManager {
             started_at_ms: now_unix_ms(),
             tty: args.tty,
             control: child.control.clone(),
+            background_signal: CancelToken::new(),
+            yield_waiters: Notify::new(),
             input: AsyncMutex::new(input),
             changed: Notify::new(),
             state: Mutex::new(SessionState {
                 unread: TailSpilloverBuffer::new(max_bytes, max_lines),
                 has_output: false,
                 backgrounded: args.background,
+                backgrounded_by_user: false,
+                polling_waiters: 0,
                 exit: None,
             }),
             max_output_bytes: max_bytes,
@@ -426,7 +484,7 @@ impl ProcessSessionManager {
         explicit_background: bool,
     ) -> Result<AgentToolResult, String> {
         let mut transitioned_to_background = false;
-        let (unread, exit) = {
+        let (unread, exit, backgrounded_by_user) = {
             let sessions = self.0.sessions.lock().unwrap_or_else(|e| e.into_inner());
             let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
             if state.exit.is_none() && !state.backgrounded {
@@ -443,12 +501,13 @@ impl ProcessSessionManager {
             } else {
                 state.exit
             };
-            (unread, exit)
+            let backgrounded_by_user = std::mem::take(&mut state.backgrounded_by_user);
+            (unread, exit, backgrounded_by_user)
         };
         if transitioned_to_background {
             self.0.notify_changed();
         }
-        Ok(session.render(unread, exit))
+        Ok(session.render(unread, exit, backgrounded_by_user))
     }
 
     fn session(&self, id: u32) -> Result<Arc<Session>, String> {
@@ -488,6 +547,8 @@ struct Session {
     started_at_ms: u64,
     tty: bool,
     control: Arc<ProcessControl>,
+    background_signal: CancelToken,
+    yield_waiters: Notify,
     input: AsyncMutex<Option<ProcessInput>>,
     changed: Notify,
     state: Mutex<SessionState>,
@@ -499,7 +560,26 @@ struct SessionState {
     unread: TailSpilloverBuffer,
     has_output: bool,
     backgrounded: bool,
+    backgrounded_by_user: bool,
+    polling_waiters: usize,
     exit: Option<ProcessExit>,
+}
+
+struct PollingWaiterGuard<'a>(&'a Session);
+
+impl<'a> PollingWaiterGuard<'a> {
+    fn enter(session: &'a Session) -> Self {
+        let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.polling_waiters += 1;
+        Self(session)
+    }
+}
+
+impl Drop for PollingWaiterGuard<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock().unwrap_or_else(|e| e.into_inner());
+        state.polling_waiters = state.polling_waiters.saturating_sub(1);
+    }
 }
 
 impl Session {
@@ -544,7 +624,12 @@ impl Session {
         )
     }
 
-    fn render(&self, unread: TailSpilloverBuffer, exit: Option<ProcessExit>) -> AgentToolResult {
+    fn render(
+        &self,
+        unread: TailSpilloverBuffer,
+        exit: Option<ProcessExit>,
+        backgrounded_by_user: bool,
+    ) -> AgentToolResult {
         let (structured_out, structured_trunc) = unread.structured_prefix();
         let structured_out = structured_out.into_owned();
         let notice = match exit {
@@ -562,10 +647,17 @@ impl Session {
             None => unread.render(self.max_output_bytes),
         };
         let text = if exit.is_none() {
-            let status_line = format!(
-                "[session_id: {}, status: running]\nRunning in the background. Use write_stdin(session_id={}) to poll output or send input, or write_stdin(session_id={}, kill=true) to stop it when no longer needed.",
-                self.id, self.id, self.id
-            );
+            let status_line = if backgrounded_by_user {
+                format!(
+                    "[session_id: {}, status: running]\nMoved to the background by the user; it is still running. Do not immediately wait on or poll it unless needed for the user's next request. Use write_stdin(session_id={}) later to inspect output or send input, or write_stdin(session_id={}, kill=true) to stop it.",
+                    self.id, self.id, self.id
+                )
+            } else {
+                format!(
+                    "[session_id: {}, status: running]\nRunning in the background. Use write_stdin(session_id={}) to poll output or send input, or write_stdin(session_id={}, kill=true) to stop it when no longer needed.",
+                    self.id, self.id, self.id
+                )
+            };
             if output.text.is_empty() {
                 status_line
             } else {
@@ -579,6 +671,9 @@ impl Session {
             Some(exit) => json!({"status": "exited", "exit_code": exit.code()}),
             None => json!({"status": "running", "session_id": self.id}),
         };
+        if exit.is_none() && backgrounded_by_user {
+            details["backgrounded_by_user"] = json!(true);
+        }
         details["cwd"] = json!(self.cwd);
         if output.truncated {
             details["truncated"] = json!(true);
@@ -889,6 +984,7 @@ async fn execute_interactive(
                     session.control.wait_done().await;
                     return Err("Operation aborted".into());
                 }
+                _ = session.background_signal.cancelled() => break,
                 _ = wait_deadline(deadline) => break,
                 Some(chunk) = progress.recv() => {
                     on_update(AgentToolResult::text(chunk));
@@ -1224,7 +1320,7 @@ impl AgentTool for WriteStdinTool {
                         .finished
                         .retain(|(id, _)| *id != args.session_id);
                 }
-                return Ok(session.render(unread, exit));
+                return Ok(session.render(unread, exit, false));
             }
             if !args.chars.is_empty() && !session.tty {
                 #[cfg(unix)]
@@ -1235,6 +1331,9 @@ impl AgentTool for WriteStdinTool {
                 #[cfg(not(unix))]
                 return Err("stdin is closed for this session.".into());
             }
+            let _waiter = PollingWaiterGuard::enter(&session);
+            let yield_wait = session.yield_waiters.notified();
+            tokio::pin!(yield_wait);
             let deadline = deadline_after_ms(args.yield_time_ms.unwrap_or(DEFAULT_STDIN_YIELD_MS));
             if !args.chars.is_empty() {
                 let write = async {
@@ -1259,16 +1358,29 @@ impl AgentTool for WriteStdinTool {
                     _ = wait_deadline(deadline) => {},
                 }
             }
-            tokio::select! {
-                biased;
-                _ = cancel.cancelled() => return Err("Operation aborted".into()),
-                _ = session.wait_for_output(!args.chars.is_empty()) => {},
-                _ = wait_deadline(deadline) => {},
+            if !session
+                .state
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .backgrounded_by_user
+            {
+                tokio::select! {
+                    biased;
+                    _ = cancel.cancelled() => return Err("Operation aborted".into()),
+                    _ = &mut yield_wait => {},
+                    _ = session.wait_for_output(!args.chars.is_empty()) => {},
+                    _ = wait_deadline(deadline) => {},
+                }
             }
-            let (unread, exit) = {
+            let (unread, exit, backgrounded_by_user) = {
                 let mut state = session.state.lock().unwrap_or_else(|e| e.into_inner());
-                (session.take_output(&mut state), state.exit)
+                (
+                    session.take_output(&mut state),
+                    state.exit,
+                    std::mem::take(&mut state.backgrounded_by_user),
+                )
             };
+            drop(_waiter);
             if exit.is_some() {
                 self.manager
                     .0
@@ -1278,7 +1390,7 @@ impl AgentTool for WriteStdinTool {
                     .finished
                     .retain(|(id, _)| *id != args.session_id);
             }
-            Ok(session.render(unread, exit))
+            Ok(session.render(unread, exit, backgrounded_by_user))
         })
     }
 }

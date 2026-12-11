@@ -768,4 +768,92 @@ mod subprocesses {
 
         manager.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn user_can_manually_background_running_foreground_and_polling_commands() {
+        let dir = TempDir::new().unwrap();
+        let workspace = Arc::new(WorkspaceToolsConfig::new(dir.path()));
+        let gate = dir.path().join("manual_bg_gate");
+        fifo(&gate);
+
+        let manager = ProcessSessionManager::new(workspace, WakeGate::new());
+        let exec = ExecCommandTool::new(manager.clone());
+        let stdin = WriteStdinTool::new(manager.clone());
+
+        // 1. Start a foreground command blocked on a FIFO; signal background_foreground() once
+        //    its first chunk arrives so exec_command yields immediately without killing it.
+        let (started_tx, started_rx) = oneshot::channel();
+        let started_tx = std::sync::Mutex::new(Some(started_tx));
+        let fg_call = exec.execute(
+            "manual-bg".into(),
+            json!({
+                "command": "printf 'ready\\n'; cat manual_bg_gate >/dev/null; printf 'finished'",
+                "yield_time_ms": 60_000,
+            }),
+            CancelToken::new(),
+            Arc::new(move |chunk| {
+                if text(&chunk).contains("ready")
+                    && let Some(tx) = started_tx.lock().unwrap().take()
+                {
+                    let _ = tx.send(());
+                }
+            }),
+        );
+        let trigger = async {
+            started_rx.await.unwrap();
+            let running = manager.list_running();
+            assert_eq!(running.len(), 1);
+            assert!(!running[0].backgrounded);
+            manager.background_foreground()
+        };
+        let (fg_res, moved_ids) = tokio::join!(fg_call, trigger);
+        let fg_res = fg_res.unwrap();
+        let id = fg_res.details["session_id"].as_u64().unwrap() as u32;
+        assert_eq!(moved_ids, vec![id]);
+        assert_eq!(fg_res.details["status"], "running");
+        assert_eq!(fg_res.details["backgrounded_by_user"], true);
+        assert!(
+            text(&fg_res).contains("Moved to the background by the user"),
+            "tool result should inform the model of user backgrounding: {}",
+            text(&fg_res)
+        );
+        let running = manager.list_running();
+        assert_eq!(running.len(), 1);
+        assert!(running[0].backgrounded);
+
+        // 2. A blocking write_stdin poll also yields immediately when move_to_background() is called.
+        let poll_handle = tokio::spawn({
+            let stdin = stdin.clone();
+            async move {
+                call(&stdin, json!({"session_id": id, "yield_time_ms": 60_000}))
+                    .await
+                    .unwrap()
+            }
+        });
+        while !manager.move_to_background(id) {
+            tokio::task::yield_now().await;
+        }
+        let interrupted_poll = poll_handle.await.unwrap();
+        assert_eq!(interrupted_poll.details["status"], "running");
+        assert_eq!(interrupted_poll.details["backgrounded_by_user"], true);
+
+        // 3. The command is still alive and finishes cleanly once unblocked.
+        fs::write(&gate, b"go\n").unwrap();
+        let mut final_output = String::new();
+        let mut final_res = call(&stdin, json!({"session_id": id, "yield_time_ms": 60_000}))
+            .await
+            .unwrap();
+        final_output.push_str(text(&final_res));
+        while final_res.details["status"] == "running" {
+            final_res = call(&stdin, json!({"session_id": id, "yield_time_ms": 60_000}))
+                .await
+                .unwrap();
+            final_output.push_str(text(&final_res));
+        }
+        assert_eq!(final_res.details["status"], "exited");
+        assert_eq!(final_res.details["exit_code"], 0);
+        assert!(final_output.contains("finished"), "{final_output:?}");
+
+        manager.shutdown().await;
+    }
 }

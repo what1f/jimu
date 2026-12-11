@@ -5127,3 +5127,123 @@ fn prompt_cmd_a_and_modifier_selection_backspace_delete_e2e() {
 
     ui.stop();
 }
+
+#[test]
+fn ctrl_b_backgrounds_foreground_shell_and_falls_through_when_idle_e2e() {
+    use jimu_tui::harness::{BackgroundTask, TasksCap};
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    let _terminal = UI_TEST
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+
+    struct BgTasksHarness {
+        inner: StandaloneHarness,
+        fg_running: AtomicBool,
+    }
+
+    impl TasksCap for BgTasksHarness {
+        fn list_tasks(&self) -> Vec<BackgroundTask> {
+            let fg = self.fg_running.load(Ordering::SeqCst);
+            vec![BackgroundTask {
+                id: "proc:1".into(),
+                kind: if fg {
+                    "shell".into()
+                } else {
+                    "shell-bg".into()
+                },
+                title: "shell #1".into(),
+                command: "sleep 300".into(),
+            }]
+        }
+
+        fn kill_task(&self, _id: &str) -> bool {
+            false
+        }
+
+        fn background_foreground(&self) -> Vec<String> {
+            if self.fg_running.swap(false, Ordering::SeqCst) {
+                vec!["proc:1".into()]
+            } else {
+                Vec::new()
+            }
+        }
+    }
+
+    impl TuiHarness for BgTasksHarness {
+        fn submit(&self, input: UserInput) -> BoxFuture<'_, Result<(), String>> {
+            let text = input.text;
+            Box::pin(async move {
+                self.inner.submitted.lock().unwrap().push(text.clone());
+                self.inner.emit(TuiEvent::TurnStarted);
+                self.inner.emit(TuiEvent::UserMessage {
+                    id: None,
+                    text,
+                    steered: false,
+                });
+                self.inner.emit(TuiEvent::TurnEnded);
+                Ok(())
+            })
+        }
+        fn steer(&self, input: UserInput) -> BoxFuture<'_, Result<(), String>> {
+            self.inner.steer(input)
+        }
+        fn abort(&self) -> BoxFuture<'_, ()> {
+            self.inner.abort()
+        }
+        fn subscribe(&self) -> BoxEventStream {
+            self.inner.subscribe()
+        }
+        fn capabilities(&self) -> HarnessCapabilities<'_> {
+            HarnessCapabilities {
+                tasks: Some(self),
+                ..Default::default()
+            }
+        }
+    }
+
+    let harness = Arc::new(BgTasksHarness {
+        inner: StandaloneHarness::new(),
+        fg_running: AtomicBool::new(true),
+    });
+    let app = TuiApp::new(
+        harness.clone(),
+        TuiAppConfig {
+            theme_kind: ThemeKind::Dark,
+            directory: None,
+            ..TuiAppConfig::default()
+        },
+    );
+    let mut ui = TestUi::start(app);
+
+    // Trigger transcript view so the running tasks strip renders above the prompt.
+    ui.enter("hi");
+    assert!(
+        ui.screen().contains("ctrl+b background"),
+        "foreground shell must show ctrl+b hint:\n{}",
+        ui.screen()
+    );
+
+    // Ctrl+B moves the foreground shell to background and clears the hint.
+    ui.key(KeyCode::Char('b'), KeyModifiers::CONTROL);
+    assert!(!harness.fg_running.load(Ordering::SeqCst));
+    assert!(
+        !ui.screen().contains("ctrl+b background"),
+        "hint must disappear once backgrounded:\n{}",
+        ui.screen()
+    );
+
+    // With no foreground shell left, Ctrl+B falls through to normal editor cursor-left.
+    for ch in "ab".chars() {
+        ui.key(KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    ui.key(KeyCode::Char('b'), KeyModifiers::CONTROL);
+    ui.key(KeyCode::Char('X'), KeyModifiers::NONE);
+    ui.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(
+        harness.inner.submitted.lock().unwrap().as_slice(),
+        &["hi", "aXb"]
+    );
+
+    ui.stop();
+}

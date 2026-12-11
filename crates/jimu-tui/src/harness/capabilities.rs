@@ -216,6 +216,11 @@ pub trait SessionPickerCap: Send + Sync {
 pub trait TasksCap: Send + Sync {
     fn list_tasks(&self) -> Vec<BackgroundTask>;
     fn kill_task(&self, id: &str) -> bool;
+    /// Move any currently running foreground command(s) to the background without terminating them.
+    /// Returns the moved task IDs (empty when no foreground command is running).
+    fn background_foreground(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// Skills listing and invocation capability (`/skills`, `/<skill-name>`).

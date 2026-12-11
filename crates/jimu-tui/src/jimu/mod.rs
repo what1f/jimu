@@ -1045,6 +1045,17 @@ impl TasksCap for JimuHarness {
         }
         false
     }
+
+    fn background_foreground(&self) -> Vec<String> {
+        self.active_process_manager()
+            .map(|pm| {
+                pm.background_foreground()
+                    .into_iter()
+                    .map(|id| format!("proc:{id}"))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
 }
 
 impl ModelPickerCap for JimuHarness {

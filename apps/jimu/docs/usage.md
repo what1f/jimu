@@ -61,6 +61,7 @@ jimu -p -c "Now write a commit message for those changes"
 | `Esc` | Close active dialog/menu, or interrupt the current response |
 | `Esc` twice (empty input) | Open the Rewind / Branch Tree picker |
 | `Ctrl+C` | Interrupt if running, clear non-empty draft, or press twice to exit |
+| `Ctrl+B` | Move a running shell command to the background (without stopping it) |
 | `Ctrl+D` / `Ctrl+Q` | Exit Jimu (`Ctrl+D` on empty input, `Ctrl+Q` anytime) |
 | `Shift+Tab` | Cycle permission mode (`default` → `acceptEdits` → `plan` → `bypassPermissions`) |
 | `Alt+P` | Open the model picker |

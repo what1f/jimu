@@ -739,13 +739,21 @@ impl TuiApp {
                 } else {
                     theme.muted()
                 };
-                let line = Line::from(vec![
+                let has_fg_shell = bg_tasks.iter().any(|t| t.kind == "shell");
+                let mut spans = vec![
                     ratatui::text::Span::styled(
                         "  ● ",
                         ratatui::style::Style::default().fg(theme.accent_success),
                     ),
                     ratatui::text::Span::styled(summary, text_style),
-                ]);
+                ];
+                if has_fg_shell {
+                    spans.push(ratatui::text::Span::styled(
+                        "   ctrl+b background",
+                        theme.dim(),
+                    ));
+                }
+                let line = Line::from(spans);
                 buf.set_line_safe(strip.x, strip.y, &line, strip.width);
                 self.hits.bg_tasks = Some(strip);
             }

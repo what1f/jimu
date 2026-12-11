@@ -184,6 +184,46 @@ func backgroundWorkspaceTools() async throws {
         #expect(bgPolled.details["exit_code"] == 0)
         #expect(combinedBgOutput.contains("bg done"))
 
+        // Manual backgrounding moves a running foreground command to background without killing it.
+        let fgGate = workspace.appendingPathComponent("fg_manual_bg.fifo")
+        #expect(mkfifo(fgGate.path, 0o600) == 0)
+        let (fgReady, fgReadyCont) = AsyncStream<Void>.makeStream()
+        let fgTask = Task {
+            let fgCtx = JimuToolCallContext(toolCallID: "fg_manual_bg", toolName: exec.name) { update in
+                if update.textOutput.contains("fg-ready") {
+                    fgReadyCont.yield(())
+                }
+            }
+            return try await exec.execute(
+                fgCtx,
+                [
+                    "command": "printf 'fg-ready\\n'; cat fg_manual_bg.fifo >/dev/null; printf 'fg-done'",
+                    "yield_time_ms": 60_000,
+                ]
+            )
+        }
+        var fgReadyIter = fgReady.makeAsyncIterator()
+        _ = await fgReadyIter.next()
+        #expect(try environment.backgroundForegroundExecSessions() == true)
+        let fgMoved = try await fgTask.value
+        #expect(fgMoved.details["status"] == "running")
+        #expect(fgMoved.details["backgrounded_by_user"] == true)
+        #expect(fgMoved.textOutput.contains("Moved to the background by the user"))
+        try "go\n".write(to: fgGate, atomically: false, encoding: .utf8)
+        let fgMovedID = try #require(fgMoved.details["session_id"])
+        var fgFinal = try await stdin.execute(context(for: stdin), [
+            "session_id": fgMovedID, "yield_time_ms": 60_000,
+        ])
+        var fgCombined = fgFinal.textOutput
+        while fgFinal.details["status"] == "running" {
+            fgFinal = try await stdin.execute(context(for: stdin), [
+                "session_id": fgMovedID, "yield_time_ms": 60_000,
+            ])
+            fgCombined += fgFinal.textOutput
+        }
+        #expect(fgFinal.details["exit_code"] == 0)
+        #expect(fgCombined.contains("fg-done"))
+
         // Shutdown must reap a child that still has its TTY stdin open without emitting shell events.
         let pending = try await exec.execute(context(for: exec), [
             "command": "read line", "background": true, "tty": true,

@@ -219,6 +219,15 @@ JimuStatus jimu_builtin_env_kill_exec_session(
     char **out_error
 );
 
+/* Moves a running foreground exec_command session (or all foreground sessions when session_id == 0)
+ * to the background without terminating it (false on iOS). */
+JimuStatus jimu_builtin_env_background_exec_session(
+    JimuBuiltinEnv *env,
+    uint32_t session_id,
+    bool *out_backgrounded,
+    char **out_error
+);
+
 /* Attaches a workspace environment's background tool events directly to a session's
  * wakeup inbox (no-op returning JIMU_OK on iOS) while preserving host callbacks. */
 JimuStatus jimu_builtin_env_attach_session(

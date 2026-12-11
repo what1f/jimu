@@ -805,6 +805,53 @@ pub unsafe extern "C" fn jimu_builtin_env_kill_exec_session(
     })
 }
 
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn jimu_builtin_env_background_exec_session(
+    env: *mut JimuBuiltinEnv,
+    session_id: u32,
+    out_backgrounded: *mut bool,
+    out_error: *mut *mut c_char,
+) -> JimuStatus {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(env) = (unsafe { env.as_ref() }) else {
+            unsafe { write_out_string(out_error, "env is null") };
+            return JimuStatus::ErrInvalidArgument;
+        };
+        #[cfg(not(target_os = "ios"))]
+        let moved = env
+            .0
+            .process_manager
+            .get()
+            .and_then(|slot| slot.downcast_ref::<ProcessSessionManager>())
+            .map(|manager| {
+                if session_id == 0 {
+                    !manager.background_foreground().is_empty()
+                } else {
+                    manager.move_to_background(session_id)
+                }
+            })
+            .unwrap_or(false);
+        #[cfg(target_os = "ios")]
+        let moved = {
+            let _ = (env, session_id);
+            false
+        };
+        if !out_backgrounded.is_null() {
+            unsafe { *out_backgrounded = moved };
+        }
+        JimuStatus::Ok
+    }))
+    .unwrap_or_else(|_| {
+        unsafe {
+            write_out_string(
+                out_error,
+                "panic inside jimu_builtin_env_background_exec_session",
+            )
+        };
+        JimuStatus::ErrInternal
+    })
+}
+
 #[cfg(not(target_os = "ios"))]
 fn background_tool_event_to_notification(event: &BackgroundToolEvent) -> BackgroundNotification {
     let (source_id, kind, summary) = match event {
