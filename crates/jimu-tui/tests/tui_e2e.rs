@@ -4931,3 +4931,199 @@ fn inline_html_tags_stay_inline_without_code_block_background_e2e() {
         bold_line.spans
     );
 }
+
+#[cfg(feature = "jimu")]
+#[test]
+fn resumed_compacted_session_shows_full_branch_history_e2e() {
+    use jimu_tui::harness::{HistoryMessage, NoticeLevel, TuiHarness};
+    use jimu_tui::jimu::JimuHarness;
+
+    let model = jimu_ai::Model::new(
+        "demo-model",
+        "demo",
+        jimu_ai::ApiKind::OpenaiCompletions,
+        "http://127.0.0.1:1/v1",
+    );
+    let session_dir =
+        std::env::temp_dir().join(format!("jimu-tui-compact-resume-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&session_dir);
+    std::fs::create_dir_all(&session_dir).unwrap();
+    let jsonl = session_dir.join("session.jsonl");
+    let store = Arc::new(jimu_session::JsonlSessionStore::new(&jsonl));
+    let mut mgr = jimu_session::SessionManager::open(
+        store.clone(),
+        jimu_session::SessionConfig::new("", Vec::new()),
+    )
+    .unwrap();
+
+    let assistant_msg = |text: &str, ts: u64| {
+        jimu_agent::AgentMessage::Llm(jimu_ai::Message::Assistant(jimu_ai::AssistantMessage {
+            content: vec![jimu_ai::AssistantBlock::Text(jimu_ai::TextContent::plain(
+                text,
+            ))],
+            api: model.api.clone(),
+            provider: model.provider.clone(),
+            model: model.id.clone(),
+            endpoint: None,
+            response_id: None,
+            thinking_level: None,
+            usage: jimu_ai::Usage::default(),
+            stop_reason: jimu_ai::StopReason::Stop,
+            error_message: None,
+            diagnostics: Vec::new(),
+            timestamp: ts,
+            duration_ms: None,
+        }))
+    };
+
+    mgr.append_message(jimu_agent::AgentMessage::Llm(jimu_ai::Message::User(
+        jimu_ai::UserMessage::text("before compaction prompt", 1),
+    )))
+    .unwrap();
+    mgr.append_message(assistant_msg("before compaction reply", 2))
+        .unwrap();
+    let kept = mgr
+        .append_message(jimu_agent::AgentMessage::Llm(jimu_ai::Message::User(
+            jimu_ai::UserMessage::text("kept tail prompt", 3),
+        )))
+        .unwrap();
+    mgr.append_message(assistant_msg("kept tail reply", 4))
+        .unwrap();
+    mgr.commit_compaction(
+        jimu_session::CompactionOutput {
+            summary: "Summary of earlier turns".into(),
+            first_kept_entry_id: kept.id,
+            usage: None,
+        },
+        12_000,
+    )
+    .unwrap();
+    mgr.append_message(jimu_agent::AgentMessage::Llm(jimu_ai::Message::User(
+        jimu_ai::UserMessage::text("after compaction prompt", 5),
+    )))
+    .unwrap();
+    mgr.append_message(assistant_msg("after compaction reply", 6))
+        .unwrap();
+    drop(mgr);
+
+    struct DummyProvider;
+    impl jimu_ai::StreamProvider for DummyProvider {
+        fn stream(
+            &self,
+            _model: &jimu_ai::Model,
+            _context: &jimu_ai::TranscriptContext,
+            _options: jimu_ai::SimpleStreamOptions,
+        ) -> jimu_ai::AssistantEventStream {
+            Box::pin(futures_util::stream::empty())
+        }
+    }
+
+    // Reopen from disk to simulate closing and resuming after compaction.
+    let mut cfg = jimu_kit::KitSessionConfig::new(model);
+    cfg.store = Some(Arc::new(jimu_session::JsonlSessionStore::new(&jsonl)));
+    let session = Arc::new(jimu_kit::KitSession::new(Arc::new(DummyProvider), cfg).unwrap());
+
+    // LLM active window must still exclude pre-compaction turns.
+    let active_users: Vec<String> = session
+        .visible_messages()
+        .into_iter()
+        .filter_map(|m| match m {
+            jimu_agent::AgentMessage::Llm(jimu_ai::Message::User(u)) => Some(
+                u.content
+                    .into_iter()
+                    .filter_map(|p| match p {
+                        jimu_ai::ContentPart::Text(t) => Some(t.text),
+                        _ => None,
+                    })
+                    .collect::<String>(),
+            ),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        active_users,
+        vec!["kept tail prompt", "after compaction prompt"]
+    );
+
+    // TUI initial history must restore the entire active branch plus the compaction notice in order.
+    let harness = Arc::new(JimuHarness::new(session));
+    let history = harness.initial_history();
+    assert_eq!(history.len(), 7, "history={history:?}");
+    assert!(matches!(
+        &history[0],
+        HistoryMessage::User { text, .. } if text == "before compaction prompt"
+    ));
+    assert!(matches!(
+        &history[1],
+        HistoryMessage::Assistant { text, .. } if text == "before compaction reply"
+    ));
+    assert!(matches!(
+        &history[2],
+        HistoryMessage::User { text, .. } if text == "kept tail prompt"
+    ));
+    assert!(matches!(
+        &history[3],
+        HistoryMessage::Assistant { text, .. } if text == "kept tail reply"
+    ));
+    assert!(matches!(
+        &history[4],
+        HistoryMessage::Notice {
+            level: NoticeLevel::Success,
+            message
+        } if message == "Conversation summarized"
+    ));
+    assert!(matches!(
+        &history[5],
+        HistoryMessage::User { text, .. } if text == "after compaction prompt"
+    ));
+    assert!(matches!(
+        &history[6],
+        HistoryMessage::Assistant { text, .. } if text == "after compaction reply"
+    ));
+
+    let _ = std::fs::remove_dir_all(&session_dir);
+}
+
+#[test]
+fn prompt_cmd_a_and_modifier_selection_backspace_delete_e2e() {
+    use crossterm::event::ModifierKeyCode;
+
+    let _guard = UI_TEST.lock().unwrap_or_else(|e| e.into_inner());
+    let harness = Arc::new(ComposerHarness::new());
+    let mut ui = TestUi::start(TuiApp::new(harness.clone(), TuiAppConfig::default()));
+
+    // Type text, press Cmd+A (SUPER+a) regardless of terminal brand, send a bare modifier event,
+    // then press Backspace to delete the entire prompt text.
+    for ch in "select all demo".chars() {
+        ui.key(KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    assert!(ui.screen().contains("select all demo"));
+    ui.key(KeyCode::Char('a'), KeyModifiers::SUPER);
+    ui.key(
+        KeyCode::Modifier(ModifierKeyCode::LeftSuper),
+        KeyModifiers::SUPER,
+    );
+    ui.key(KeyCode::Backspace, KeyModifiers::NONE);
+    assert!(
+        !ui.screen().contains("select all demo"),
+        "Cmd+A + Backspace must delete all prompt text:\n{}",
+        ui.screen()
+    );
+
+    // Shift+Left selection must survive a bare Shift modifier key and delete the selected tail on Backspace.
+    for ch in "hello world".chars() {
+        ui.key(KeyCode::Char(ch), KeyModifiers::NONE);
+    }
+    for _ in 0..5 {
+        ui.key(KeyCode::Left, KeyModifiers::SHIFT);
+    }
+    ui.key(
+        KeyCode::Modifier(ModifierKeyCode::LeftShift),
+        KeyModifiers::SHIFT,
+    );
+    ui.key(KeyCode::Backspace, KeyModifiers::NONE);
+    ui.key(KeyCode::Enter, KeyModifiers::NONE);
+    assert_eq!(harness.submitted.lock().unwrap().as_slice(), &["hello "]);
+
+    ui.stop();
+}

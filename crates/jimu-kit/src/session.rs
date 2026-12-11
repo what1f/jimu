@@ -26,11 +26,11 @@ use jimu_ai::{
 };
 use jimu_codemode::CodemodeSandboxOptions;
 use jimu_session::{
-    AutoCompactionGuard, CompactionConfig, CompactionResult, CompactionStrategy, ContextUsage,
-    MemorySessionStore, MidTurnCompactionMiddleware, SessionConfig, SessionEntry,
-    SessionEntryPayload, SessionEvent, SessionHeader, SessionManager, SessionModelMetadata,
-    SessionStore, SessionTreeNode, SessionUsageSummary, baseline_to_system_message,
-    context_block_to_agent_message, estimate_agent_message_tokens,
+    AutoCompactionGuard, BranchTranscriptItem, CompactionConfig, CompactionResult,
+    CompactionStrategy, ContextUsage, MemorySessionStore, MidTurnCompactionMiddleware,
+    SessionConfig, SessionEntry, SessionEntryPayload, SessionEvent, SessionHeader, SessionManager,
+    SessionModelMetadata, SessionStore, SessionTreeNode, SessionUsageSummary,
+    baseline_to_system_message, context_block_to_agent_message, estimate_agent_message_tokens,
 };
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -1118,6 +1118,16 @@ impl KitSession {
                 .active_window_message_count();
         }
         self.agent.message_count()
+    }
+
+    /// Stream the full display transcript of the active branch (including pre-compaction messages
+    /// and compaction checkpoints) one item at a time without buffering heavyweight payloads in RAM.
+    pub fn visit_branch_transcript(&self, mut on_item: impl FnMut(BranchTranscriptItem)) {
+        let session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+        session.visit_branch_transcript(|item| match item {
+            BranchTranscriptItem::Message(msg) if msg.is_meta() => {}
+            other => on_item(other),
+        });
     }
 
     /// Stream visible active messages one at a time without buffering all heavyweight payloads

@@ -470,6 +470,19 @@ impl ReconstructedContext {
     }
 }
 
+/// One item yielded while streaming the full display transcript of the active branch
+/// (including pre-compaction messages and compaction checkpoints).
+#[allow(clippy::large_enum_variant)]
+#[derive(Debug, Clone)]
+pub enum BranchTranscriptItem {
+    Message(AgentMessage),
+    Compaction {
+        summary: String,
+        tokens_before: u64,
+        timestamp: u64,
+    },
+}
+
 /// Events emitted by [`crate::SessionManager`].
 #[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

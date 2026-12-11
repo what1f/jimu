@@ -8,9 +8,9 @@ use crate::compaction::{
 use crate::error::SessionError;
 use crate::store::{EntryLocation, MemorySessionStore, SessionStore};
 use crate::types::{
-    CURRENT_SESSION_VERSION, CompactionCheckpoint, ModelUsageSummary, ReconstructedContext,
-    SessionEntry, SessionEntryPayload, SessionEvent, SessionHeader, SessionModelMetadata,
-    SessionTreeNode, SessionUsageSummary, baseline_to_system_message,
+    BranchTranscriptItem, CURRENT_SESSION_VERSION, CompactionCheckpoint, ModelUsageSummary,
+    ReconstructedContext, SessionEntry, SessionEntryPayload, SessionEvent, SessionHeader,
+    SessionModelMetadata, SessionTreeNode, SessionUsageSummary, baseline_to_system_message,
     compaction_summary_to_agent_message, context_block_to_agent_message, now_ms,
 };
 use jimu_agent::AgentMessage;
@@ -1128,6 +1128,53 @@ impl SessionManager {
             latest_compaction,
             visible_context_blocks: BTreeMap::new(),
             all_branch_context_blocks,
+        }
+    }
+
+    /// Stream the full display transcript along the active branch from root to leaf, including
+    /// messages recorded before compaction checkpoints and each `Compaction` boundary in
+    /// chronological order. Disk-backed entries are hydrated and dropped per slot so peak memory
+    /// stays O(single message).
+    pub fn visit_branch_transcript(&self, mut on_item: impl FnMut(BranchTranscriptItem)) {
+        for idx in self.active_branch_indices() {
+            let slot = &self.entries[idx];
+            if slot.meta.is_message {
+                let message = if let Some(SessionEntryPayload::Message { message }) = &slot.payload
+                {
+                    message.clone()
+                } else if let SessionEntryPayload::Message { message } =
+                    slot.materialize(self.store.as_ref()).payload
+                {
+                    message
+                } else {
+                    continue;
+                };
+                on_item(BranchTranscriptItem::Message(message));
+            } else if slot.meta.is_compaction {
+                if let Some(SessionEntryPayload::Compaction {
+                    summary,
+                    tokens_before,
+                    ..
+                }) = &slot.payload
+                {
+                    on_item(BranchTranscriptItem::Compaction {
+                        summary: summary.clone(),
+                        tokens_before: *tokens_before,
+                        timestamp: slot.timestamp,
+                    });
+                } else if let SessionEntryPayload::Compaction {
+                    summary,
+                    tokens_before,
+                    ..
+                } = slot.materialize(self.store.as_ref()).payload
+                {
+                    on_item(BranchTranscriptItem::Compaction {
+                        summary,
+                        tokens_before,
+                        timestamp: slot.timestamp,
+                    });
+                }
+            }
         }
     }
 

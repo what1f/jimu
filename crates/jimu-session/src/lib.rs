@@ -22,9 +22,9 @@ pub use store::{
     EntryLocation, IndexedSessionLoad, JsonlSessionStore, MemorySessionStore, SessionStore,
 };
 pub use types::{
-    CURRENT_SESSION_VERSION, CompactionCheckpoint, ModelUsageSummary, ReconstructedContext,
-    SessionEntry, SessionEntryPayload, SessionEvent, SessionHeader, SessionModelMetadata,
-    SessionTreeNode, SessionUsageSummary, baseline_to_system_message,
+    BranchTranscriptItem, CURRENT_SESSION_VERSION, CompactionCheckpoint, ModelUsageSummary,
+    ReconstructedContext, SessionEntry, SessionEntryPayload, SessionEvent, SessionHeader,
+    SessionModelMetadata, SessionTreeNode, SessionUsageSummary, baseline_to_system_message,
     compaction_summary_to_agent_message, context_block_to_agent_message, format_context_block,
     normalize_session_name, prepare_flushed_prompt,
 };

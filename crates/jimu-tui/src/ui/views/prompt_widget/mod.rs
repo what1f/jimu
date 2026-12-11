@@ -108,13 +108,6 @@ pub struct ViewerRequest {
     pub initial_range: Option<std::ops::Range<usize>>,
 }
 
-/// Whether the in-app `Cmd+A` "select all in prompt" handler is supported for the given terminal
-/// brand. Gated to Ghostty only. The rest have in-terminal "Select All" behaviour we don't want to
-/// fight.
-fn cmd_a_select_all_supported(brand: crate::engine::terminal::TerminalName) -> bool {
-    matches!(brand, crate::engine::terminal::TerminalName::Ghostty)
-}
-
 /// Visual configuration for prompt rendering.
 #[derive(Debug, Clone)]
 pub struct PromptStyle {
@@ -640,11 +633,6 @@ pub struct PromptWidget {
 
     /// Compact mode lowers the paste-chip threshold from 4 lines to 2.
     compact: bool,
-
-    /// Whether the in-app Cmd+A handler is enabled (gated to Ghostty). Only Ghostty is supported
-    /// because. It's the only terminal in current use that can forward `Cmd+A`, needing just one
-    /// documented terminal-side step (`keybind = cmd+a=unbind`).
-    cmd_a_select_all_enabled: bool,
 }
 
 /// Prefix display width (`"❯ "` or `"> "`, both 2 columns).
@@ -685,9 +673,6 @@ impl PromptWidget {
             overlay_image: None,
             image_counter: 0,
             compact: false,
-            cmd_a_select_all_enabled: cmd_a_select_all_supported(
-                crate::engine::terminal::terminal_context().brand,
-            ),
         }
     }
 
@@ -1703,10 +1688,8 @@ impl PromptWidget {
             return PromptEvent::Ignored;
         }
 
-        // Cmd+A (macOS, Ghostty only): select all text in the prompt textarea. Gated to Ghostty. Every
-        // other macOS terminal binds `Cmd+A` to its own in-terminal "Select All" by default. We don't want
-        // to compete with that, or surprise users on terminals where the key doesn't even arrive.
-        if self.cmd_a_select_all_enabled && key!('a', SUPER).matches(key) {
+        // Cmd+A: select all text in the prompt textarea whenever the terminal forwards SUPER+a.
+        if key!('a', SUPER).matches(key) {
             let len = self.textarea.text().len();
             if len == 0 {
                 return PromptEvent::Ignored;

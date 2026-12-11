@@ -23,7 +23,9 @@ pub use instructions::{
     InstructionContextState, InstructionDiscoveryConfig, InstructionEntry, WalkBoundary,
 };
 pub use jimu_agent::{QueuedInputKind, QueuedInputSummary};
-pub use jimu_session::{ContextUsage, ModelUsageSummary, SessionUsageSummary};
+pub use jimu_session::{
+    BranchTranscriptItem, ContextUsage, ModelUsageSummary, SessionUsageSummary,
+};
 pub use mcp::{
     JsonRpcErrorObject, JsonRpcId, JsonRpcResponse, MCP_PROTOCOL_VERSION, McpClient, McpError,
     McpInitializeResult, McpServerInfo, McpToolCallResult, McpToolInfo, McpToolRegistrationMode,

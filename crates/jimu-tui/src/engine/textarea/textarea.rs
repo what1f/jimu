@@ -1850,6 +1850,12 @@ impl TextArea {
     }
 
     pub fn input(&mut self, event: KeyEvent) {
+        // Bare modifier presses (e.g. terminals reporting KeyCode::Modifier) must not clear an
+        // active selection or alter cursor state.
+        if matches!(event.code, KeyCode::Modifier(_)) {
+            return;
+        }
+
         // ── Shift+movement extends the selection (browser-style) ──
         // Super+Up/Down never extend (terminals claim Cmd+Up/Down); they fall
         // through to the same plain movement as before this feature.

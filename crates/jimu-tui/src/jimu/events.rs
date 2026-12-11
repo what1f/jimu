@@ -316,6 +316,13 @@ impl HistoryRestorer {
         }
     }
 
+    pub(crate) fn push_compaction(&mut self) {
+        self.out.push(HistoryMessage::Notice {
+            level: NoticeLevel::Success,
+            message: "Conversation summarized".into(),
+        });
+    }
+
     pub(crate) fn finish(mut self) -> Vec<HistoryMessage> {
         for call_id in self.early_order {
             if let Some(r) = self.early_results.remove(&call_id) {

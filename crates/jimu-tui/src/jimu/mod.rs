@@ -22,7 +22,7 @@ use futures_core::Stream;
 use futures_util::{FutureExt, StreamExt};
 use jimu_agent::AgentMessage;
 use jimu_ai::{AssistantBlock, ContentPart, Message, Model, ThinkingLevel};
-use jimu_kit::{KitSession, ModelResolver};
+use jimu_kit::{BranchTranscriptItem, KitSession, ModelResolver};
 use jimu_session::{SessionEntryPayload, SessionModelMetadata, SessionTreeNode};
 use jimu_tools::{MonitorManager, ProcessSessionManager};
 use std::collections::{HashSet, VecDeque};
@@ -549,8 +549,9 @@ impl TuiHarness for JimuHarness {
 
     fn initial_history(&self) -> Vec<HistoryMessage> {
         let mut restorer = HistoryRestorer::default();
-        self.session().visit_visible_messages(|msg| {
-            restorer.push(msg);
+        self.session().visit_branch_transcript(|item| match item {
+            BranchTranscriptItem::Message(msg) => restorer.push(msg),
+            BranchTranscriptItem::Compaction { .. } => restorer.push_compaction(),
         });
         let history = restorer.finish();
         crate::engine::util::reclaim_allocator_memory();
