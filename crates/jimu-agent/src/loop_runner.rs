@@ -16,9 +16,6 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::Poll;
 
-/// [TEMP EVAL PATCH] Max in-turn retries for retryable transport errors.
-const TURN_MAX_RETRIES: u8 = 2;
-
 /// Dynamic API key resolver invoked before each LLM call.
 pub type ApiKeyResolver = Arc<dyn Fn(&str) -> BoxFuture<'static, Option<String>> + Send + Sync>;
 
@@ -358,8 +355,6 @@ pub(crate) async fn agent_loop_with_queues(
 
     let tool_defs: Vec<ToolDefinition> = config.tools.iter().map(|t| t.definition()).collect();
 
-    let mut turn_retries_used: u8 = 0;
-
     'outer: loop {
         let mut has_more_tool_calls = true;
 
@@ -568,21 +563,6 @@ pub(crate) async fn agent_loop_with_queues(
                 }
             };
 
-            // [TEMP EVAL PATCH] Retry transient transport failures (network/timeout/5xx)
-            // before committing the failed assistant message to the transcript.
-            let retryable_failure = assistant_msg.diagnostics.iter().any(|d| {
-                (d.retryable && d.code != "http_429")
-                    || matches!(d.code.as_str(), "incomplete_stream" | "sse_parse_error")
-            });
-            if assistant_msg.stop_reason == StopReason::Error
-                && turn_retries_used < TURN_MAX_RETRIES
-                && !cancel.is_cancelled()
-                && retryable_failure
-            {
-                turn_retries_used += 1;
-                continue;
-            }
-
             // Barrier: commit assistant message to transcript BEFORE before_tool_call / finish_turn
             current_messages.push(AgentMessage::Llm(Message::Assistant(assistant_msg.clone())));
             new_messages.push(AgentMessage::Llm(Message::Assistant(assistant_msg.clone())));
@@ -623,7 +603,6 @@ pub(crate) async fn agent_loop_with_queues(
             }
 
             turns_with_ok_assistant += 1;
-            turn_retries_used = 0;
 
             // Execute tool calls (if any)
             let tool_calls: Vec<ToolCall> =
