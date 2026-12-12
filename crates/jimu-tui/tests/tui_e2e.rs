@@ -4994,6 +4994,7 @@ fn resumed_compacted_session_shows_full_branch_history_e2e() {
             summary: "Summary of earlier turns".into(),
             first_kept_entry_id: kept.id,
             usage: None,
+            details: Default::default(),
         },
         12_000,
     )

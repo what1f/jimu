@@ -5,18 +5,20 @@
 use futures_executor::block_on;
 use jimu_agent::AgentMessage;
 use jimu_ai::{
-    ApiKind, AssistantBlock, AssistantMessage, BoxFuture, Client, ContentPart, ImageContent,
-    Message, Model, ModelCost, SimpleStreamOptions, StopReason, StreamProvider, TextContent,
-    ThinkingLevel, ToolDefinition, Usage, UserMessage,
+    ApiKind, AssistantBlock, AssistantMessage, AssistantMessageEvent, BoxFuture, Client,
+    ContentPart, ImageContent, Message, Model, ModelCost, SimpleStreamOptions, StopReason,
+    StreamProvider, TextContent, ThinkingContent, ThinkingLevel, ToolCall, ToolDefinition,
+    ToolResultMessage, Usage, UserMessage,
 };
 use jimu_schema::{obj_schema, str_schema};
 use jimu_session::{
     CompactionConfig, CompactionInput, CompactionOutput, CompactionStrategy,
-    IMAGE_INPUT_TOKEN_ESTIMATE, JsonlSessionStore, SessionConfig, SessionEntryPayload,
-    SessionError, SessionEvent, SessionManager, compaction_threshold, effective_reserve_tokens,
+    DEFAULT_LARGE_WINDOW_SOFT_THRESHOLD_TOKENS, IMAGE_INPUT_TOKEN_ESTIMATE, JsonlSessionStore,
+    SessionConfig, SessionEntryPayload, SessionError, SessionEvent, SessionManager,
+    compaction_threshold, effective_compaction_threshold, effective_reserve_tokens,
     estimate_context_tokens, should_compact,
 };
-use jimu_testkit::{FauxTransport, assert_prompt_prefix_identical};
+use jimu_testkit::{FauxProvider, FauxTransport, assert_prompt_prefix_identical};
 use std::sync::{Arc, Mutex};
 use tempfile::tempdir;
 
@@ -221,11 +223,33 @@ fn base64_image_exclusion_and_compaction_threshold_math() {
     assert!(!should_compact(166_999, &huge_out_model, &default_cfg));
     assert!(should_compact(167_000, &huge_out_model, &default_cfg));
 
-    // 1M window reserves 33k -> threshold 967k (96.7%).
+    // 400k window stays on hard ceiling (`400k - 33k = 367k`).
+    let four_hundred_k = test_model(400_000, 128_000);
+    assert_eq!(
+        effective_compaction_threshold(&four_hundred_k, &default_cfg),
+        367_000
+    );
+
+    // 1M window defaults to the 367k large-window soft ceiling; `Some(0)` disables the soft ceiling.
     let one_m_model = test_model(1_000_000, 128_000);
     assert_eq!(effective_reserve_tokens(&one_m_model, &default_cfg), 33_000);
-    assert!(!should_compact(966_999, &one_m_model, &default_cfg));
-    assert!(should_compact(967_000, &one_m_model, &default_cfg));
+    assert_eq!(
+        effective_compaction_threshold(&one_m_model, &default_cfg),
+        DEFAULT_LARGE_WINDOW_SOFT_THRESHOLD_TOKENS
+    );
+    assert!(!should_compact(366_999, &one_m_model, &default_cfg));
+    assert!(should_compact(367_000, &one_m_model, &default_cfg));
+
+    let full_1m_cfg = CompactionConfig {
+        threshold_tokens: Some(0),
+        ..Default::default()
+    };
+    assert_eq!(
+        effective_compaction_threshold(&one_m_model, &full_1m_cfg),
+        967_000
+    );
+    assert!(!should_compact(966_999, &one_m_model, &full_1m_cfg));
+    assert!(should_compact(967_000, &one_m_model, &full_1m_cfg));
 
     // Explicit reserve_tokens override is honored verbatim.
     let explicit_cfg = CompactionConfig {
@@ -283,7 +307,7 @@ fn auto_compaction_preserves_prompt_prefix_folds_repeated_and_restores_context()
             compaction_reserve_tokens: Some(200),
             keep_recent_tokens: 0,
             max_summary_chars: 120,
-            custom_instructions: None,
+            ..CompactionConfig::default()
         };
 
         let mut mgr = SessionManager::in_memory(
@@ -436,6 +460,7 @@ fn auto_compaction_preserves_prompt_prefix_folds_repeated_and_restores_context()
                         ),
                         first_kept_entry_id: String::new(),
                         usage: None,
+                        details: input.details,
                     })
                 })
             }
@@ -623,7 +648,7 @@ fn review_regressions_baseline_update_flush_retry_output_tokens_and_oversized_tu
             compaction_reserve_tokens: Some(200),
             keep_recent_tokens: 20,
             max_summary_chars: 1_000,
-            custom_instructions: None,
+            ..CompactionConfig::default()
         }),
     )
     .unwrap();
@@ -871,6 +896,7 @@ fn model_metadata_full_roundtrip_merge_server_tools_and_branch_usage_summary() {
                 cost_total: 0.002,
                 ..Usage::default()
             }),
+            details: Default::default(),
         },
         630,
     )
@@ -950,4 +976,313 @@ fn model_metadata_full_roundtrip_merge_server_tools_and_branch_usage_summary() {
         reopened_again.reconstruct_context().messages.len(),
         messages_before
     );
+}
+
+fn assistant_event(
+    content: Vec<AssistantBlock>,
+    stop_reason: StopReason,
+    error_message: Option<&str>,
+) -> Vec<AssistantMessageEvent> {
+    let msg = AssistantMessage {
+        content,
+        api: ApiKind::OpenaiResponses,
+        provider: "openai".into(),
+        model: "gpt-5.4".into(),
+        endpoint: None,
+        response_id: None,
+        thinking_level: None,
+        usage: Usage::default(),
+        stop_reason,
+        error_message: error_message.map(str::to_owned),
+        diagnostics: Vec::new(),
+        timestamp: 0,
+        duration_ms: None,
+    };
+    match stop_reason {
+        StopReason::Error | StopReason::Aborted => vec![AssistantMessageEvent::Error {
+            reason: stop_reason,
+            error: msg,
+        }],
+        _ => vec![AssistantMessageEvent::Done {
+            reason: stop_reason,
+            message: msg,
+        }],
+    }
+}
+
+#[test]
+fn compaction_v2_assistant_cut_ledger_user_prompts_and_resilient_fallbacks() {
+    block_on(async {
+        let dir = tempdir().unwrap();
+        let jsonl_path = dir.path().join("compaction-v2.jsonl");
+        let store = Arc::new(JsonlSessionStore::new(&jsonl_path));
+        let model = test_model(200_000, 16_384);
+
+        let mut mgr = SessionManager::open(
+            store,
+            SessionConfig::new("System base", resident_tools()).with_compaction(CompactionConfig {
+                keep_recent_tokens: 45,
+                ..CompactionConfig::default()
+            }),
+        )
+        .unwrap();
+
+        // Single-turn long tool chain: 1 User + 3 Assistant(Thinking+ToolCall) + ToolResult steps.
+        mgr.append_message(AgentMessage::Llm(Message::User(UserMessage::text(
+            "Fix auth timeout bug and NEVER touch database migrations",
+            1,
+        ))))
+        .unwrap();
+
+        let make_tool_call = |id: &str, name: &str, path: &str, thinking: &str, ts: u64| {
+            let mut args = serde_json::Map::new();
+            args.insert("path".into(), serde_json::json!(path));
+            AgentMessage::Llm(Message::Assistant(AssistantMessage {
+                content: vec![
+                    AssistantBlock::Thinking(ThinkingContent {
+                        thinking: thinking.into(),
+                        thinking_signature: None,
+                        redacted: false,
+                    }),
+                    AssistantBlock::ToolCall(ToolCall {
+                        id: id.into(),
+                        name: name.into(),
+                        arguments: args,
+                        item_id: None,
+                        thought_signature: None,
+                        namespace: None,
+                        arguments_error: None,
+                    }),
+                ],
+                api: ApiKind::OpenaiResponses,
+                provider: "openai".into(),
+                model: "gpt-5.4".into(),
+                endpoint: None,
+                response_id: None,
+                thinking_level: None,
+                usage: Usage::default(),
+                stop_reason: StopReason::ToolUse,
+                error_message: None,
+                diagnostics: Vec::new(),
+                timestamp: ts,
+                duration_ms: None,
+            }))
+        };
+        let make_tool_result = |id: &str, name: &str, body: &str, ts: u64| {
+            AgentMessage::Llm(Message::ToolResult(ToolResultMessage {
+                tool_call_id: id.into(),
+                tool_name: name.into(),
+                content: vec![ContentPart::Text(TextContent::plain(body))],
+                is_error: false,
+                timestamp: ts,
+            }))
+        };
+
+        mgr.append_message(make_tool_call(
+            "tc_1",
+            "read",
+            "src/auth.rs",
+            "stale thinking 1",
+            2,
+        ))
+        .unwrap();
+        mgr.append_message(make_tool_result("tc_1", "read", &"x".repeat(260), 3))
+            .unwrap();
+        mgr.append_message(make_tool_call(
+            "tc_2",
+            "edit",
+            "src/auth.rs",
+            "stale thinking 2",
+            4,
+        ))
+        .unwrap();
+        mgr.append_message(make_tool_result("tc_2", "edit", &"y".repeat(260), 5))
+            .unwrap();
+        let kept_asst = mgr
+            .append_message(make_tool_call(
+                "tc_3",
+                "read",
+                "src/session.rs",
+                "kept-tail-thinking-should-be-stripped",
+                6,
+            ))
+            .unwrap();
+        mgr.append_message(make_tool_result("tc_3", "read", "ok", 7))
+            .unwrap();
+
+        // 1. Primary path with `<analysis>` scratchpad stripped + Assistant split cut + file ledger.
+        let provider = FauxProvider::new();
+        provider.enqueue_events(assistant_event(
+            vec![AssistantBlock::Text(TextContent::plain(
+                "<analysis>scratchpad thoughts</analysis>\n<summary>\n## Goal\nFix auth timeout\n</summary>",
+            ))],
+            StopReason::Stop,
+            None,
+        ));
+        let res1 = mgr
+            .compact(&provider, &model, SimpleStreamOptions::default())
+            .await
+            .unwrap()
+            .expect("first compaction should commit");
+
+        assert_eq!(res1.first_kept_entry_id, kept_asst.id);
+        assert!(!res1.summary.contains("scratchpad thoughts"));
+        assert!(res1.summary.contains("Fix auth timeout"));
+        // `src/auth.rs` was read then edited -> appears only in `modified_files` (mutually exclusive).
+        assert_eq!(res1.details.modified_files, vec!["src/auth.rs"]);
+        assert!(res1.details.read_files.is_empty());
+        assert_eq!(
+            res1.details.user_messages,
+            vec!["Fix auth timeout bug and NEVER touch database migrations"]
+        );
+        assert_eq!(
+            res1.details.transcript_path.as_deref(),
+            Some(jsonl_path.to_string_lossy().as_ref())
+        );
+
+        let recon = mgr.reconstruct_context();
+        let summary_text = match &recon.messages[1] {
+            AgentMessage::Llm(Message::User(u)) => match &u.content[0] {
+                ContentPart::Text(t) => t.text.clone(),
+                _ => panic!("expected summary text"),
+            },
+            _ => panic!("expected compaction summary message"),
+        };
+        assert!(summary_text.contains("<user-messages>"));
+        assert!(summary_text.contains("<modified-files>\nsrc/auth.rs\n</modified-files>"));
+        assert!(summary_text.contains(&jsonl_path.to_string_lossy().to_string()));
+        assert!(
+            summary_text.contains("most recent verbatim turns retained from before compaction")
+        );
+        // Stale thinking block in the retained Assistant tail is stripped.
+        match &recon.messages[2] {
+            AgentMessage::Llm(Message::Assistant(a)) => {
+                assert!(
+                    a.content
+                        .iter()
+                        .all(|b| !matches!(b, AssistantBlock::Thinking(_)))
+                );
+            }
+            other => panic!("expected retained Assistant tail at index 2, got {other:?}"),
+        }
+
+        // 2. Fallback A (`StopReason::Length`) -> concise retry succeeds on same cached prefix;
+        //    also verifies second compaction accumulates previous ledger + previous kept tail.
+        mgr.append_message(AgentMessage::Llm(Message::User(UserMessage::text(
+            "Also redact passwords from logs",
+            8,
+        ))))
+        .unwrap();
+        mgr.append_message(make_tool_call("tc_4", "write", "src/log.rs", "t4", 9))
+            .unwrap();
+        mgr.append_message(make_tool_result("tc_4", "write", &"z".repeat(260), 10))
+            .unwrap();
+
+        let provider2 = FauxProvider::new();
+        provider2.enqueue_events(assistant_event(
+            vec![AssistantBlock::Text(TextContent::plain(
+                "<analysis>too long...",
+            ))],
+            StopReason::Length,
+            None,
+        ));
+        provider2.enqueue_events(assistant_event(
+            vec![AssistantBlock::Text(TextContent::plain(
+                "<summary>Concise retry summary</summary>",
+            ))],
+            StopReason::Stop,
+            None,
+        ));
+        let res2 = mgr
+            .compact(&provider2, &model, SimpleStreamOptions::default())
+            .await
+            .unwrap()
+            .expect("second compaction should recover from Length");
+        assert_eq!(res2.summary, "Concise retry summary");
+        assert_eq!(provider2.recorded_calls().len(), 2);
+        // Ledger accumulates `src/auth.rs` from compaction #1 and `src/session.rs` from kept tail #1.
+        assert!(res2.details.modified_files.contains(&"src/auth.rs".into()));
+        assert!(res2.details.read_files.contains(&"src/session.rs".into()));
+        assert_eq!(res2.details.user_messages.len(), 2);
+
+        // 3. Fallback B (misbehaved tool call on primary) -> no-tools serialized fallback succeeds.
+        mgr.append_message(AgentMessage::Llm(Message::User(UserMessage::text(
+            "Check metrics",
+            11,
+        ))))
+        .unwrap();
+        let provider3 = FauxProvider::new();
+        provider3.enqueue_events(assistant_event(
+            vec![AssistantBlock::ToolCall(ToolCall {
+                id: "bad_tc".into(),
+                name: "read".into(),
+                arguments: serde_json::Map::new(),
+                item_id: None,
+                thought_signature: None,
+                namespace: None,
+                arguments_error: None,
+            })],
+            StopReason::ToolUse,
+            None,
+        ));
+        provider3.enqueue_events(assistant_event(
+            vec![AssistantBlock::Text(TextContent::plain(
+                "Serialized no-tools summary",
+            ))],
+            StopReason::Stop,
+            None,
+        ));
+        let res3 = mgr
+            .compact(&provider3, &model, SimpleStreamOptions::default())
+            .await
+            .unwrap()
+            .expect("compaction should recover from misbehaved tool call");
+        assert_eq!(res3.summary, "Serialized no-tools summary");
+        let calls3 = provider3.recorded_calls();
+        assert_eq!(calls3.len(), 2);
+        // Second attempt stripped all tool definitions.
+        match &calls3[1].context.messages[0] {
+            Message::System(sys) => assert!(sys.tools_added.is_empty()),
+            other => panic!("expected leading system message, got {other:?}"),
+        }
+
+        // 4. Fallback C (Reactive Overflow with image) -> strips image, drops early turns,
+        //    sets `partial_history_skipped = true`.
+        mgr.append_message(AgentMessage::Llm(Message::User(UserMessage {
+            is_meta: false,
+            steered: false,
+            id: None,
+            content: vec![
+                ContentPart::Text(TextContent::plain("Inspect screenshot")),
+                ContentPart::Image(ImageContent {
+                    data: "AAAA".into(),
+                    mime_type: "image/png".into(),
+                }),
+            ],
+            timestamp: 12,
+        })))
+        .unwrap();
+        let provider4 = FauxProvider::new();
+        provider4.enqueue_events(assistant_event(
+            vec![],
+            StopReason::Error,
+            Some("prompt is too long: maximum context length exceeded"),
+        ));
+        provider4.enqueue_events(assistant_event(
+            vec![AssistantBlock::Text(TextContent::plain(
+                "Overflow recovered summary",
+            ))],
+            StopReason::Stop,
+            None,
+        ));
+        let res4 = mgr
+            .compact(&provider4, &model, SimpleStreamOptions::default())
+            .await
+            .unwrap()
+            .expect("compaction should recover from overflow");
+        assert_eq!(res4.summary, "Overflow recovered summary");
+        assert!(res4.details.partial_history_skipped);
+        let retry_ctx_debug = format!("{:?}", provider4.recorded_calls()[1].context);
+        assert!(retry_ctx_debug.contains("image omitted for compaction"));
+    });
 }

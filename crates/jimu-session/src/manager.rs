@@ -1,8 +1,9 @@
 use crate::compaction::{
     CompactionConfig, CompactionInput, CompactionOutput, CompactionResult, CompactionStrategy,
     ContextTokenEstimate, ContextUsage, DefaultCompactionStrategy, cap_summary_length,
-    compaction_threshold, effective_reserve_tokens, estimate_agent_message_tokens,
-    estimate_context_tokens_for_model, estimate_server_tools_tokens, select_first_kept_entry_id,
+    effective_compaction_threshold, estimate_agent_message_tokens,
+    estimate_agent_message_tokens_without_thinking, estimate_context_tokens_for_model,
+    estimate_server_tools_tokens, extract_compaction_details, select_first_kept_entry_id,
     should_compact,
 };
 use crate::error::SessionError;
@@ -12,6 +13,7 @@ use crate::types::{
     ReconstructedContext, SessionEntry, SessionEntryPayload, SessionEvent, SessionHeader,
     SessionModelMetadata, SessionTreeNode, SessionUsageSummary, baseline_to_system_message,
     compaction_summary_to_agent_message, context_block_to_agent_message, now_ms,
+    strip_thinking_from_message,
 };
 use jimu_agent::AgentMessage;
 use jimu_ai::{
@@ -116,6 +118,8 @@ struct EntryMeta {
     emits_message: bool,
     /// Local token estimate of this entry's LLM-visible message (or baseline/compaction message).
     estimated_tokens: u64,
+    /// Local token estimate after stripping `AssistantBlock::Thinking` (used for kept compaction tails).
+    estimated_tokens_without_thinking: u64,
     /// For non-aborted, non-error assistant messages with reported usage: `(reported, output_tokens)`.
     assistant_anchor: Option<(u64, u64)>,
     /// Usage record on Assistant message or Compaction entry (for `usage_summary`).
@@ -135,13 +139,15 @@ impl EntryMeta {
                 tools,
             } => {
                 let msg = baseline_to_system_message(system_prompt, tools, timestamp);
+                let est = estimate_agent_message_tokens(&msg);
                 Self {
                     is_message: false,
                     is_compaction: false,
                     is_system_baseline: true,
                     is_evictable: false,
                     emits_message: false,
-                    estimated_tokens: estimate_agent_message_tokens(&msg),
+                    estimated_tokens: est,
+                    estimated_tokens_without_thinking: est,
                     assistant_anchor: None,
                     usage: None,
                     model_id: None,
@@ -152,6 +158,7 @@ impl EntryMeta {
             }
             SessionEntryPayload::Message { message } => {
                 let est = estimate_agent_message_tokens(message);
+                let est_no_thinking = estimate_agent_message_tokens_without_thinking(message);
                 let mut assistant_anchor = None;
                 let mut usage = None;
                 let mut model_id = None;
@@ -192,6 +199,7 @@ impl EntryMeta {
                     is_evictable: true,
                     emits_message: true,
                     estimated_tokens: est,
+                    estimated_tokens_without_thinking: est_no_thinking,
                     assistant_anchor,
                     usage,
                     model_id,
@@ -206,6 +214,7 @@ impl EntryMeta {
                 ephemeral,
             } => {
                 let msg = context_block_to_agent_message(name, text, timestamp);
+                let est = estimate_agent_message_tokens(&msg);
                 Self {
                     is_message: false,
                     is_compaction: false,
@@ -214,7 +223,8 @@ impl EntryMeta {
                     // allow evicting ephemeral context blocks (e.g. expanded skill/tool blobs).
                     is_evictable: *ephemeral,
                     emits_message: true,
-                    estimated_tokens: estimate_agent_message_tokens(&msg),
+                    estimated_tokens: est,
+                    estimated_tokens_without_thinking: est,
                     assistant_anchor: None,
                     usage: None,
                     model_id: None,
@@ -227,16 +237,24 @@ impl EntryMeta {
                 summary,
                 first_kept_entry_id,
                 usage,
+                details,
                 ..
             } => {
-                let msg = compaction_summary_to_agent_message(summary, timestamp);
+                let msg = compaction_summary_to_agent_message(
+                    summary,
+                    details,
+                    !first_kept_entry_id.is_empty(),
+                    timestamp,
+                );
+                let est = estimate_agent_message_tokens(&msg);
                 Self {
                     is_message: false,
                     is_compaction: true,
                     is_system_baseline: false,
                     is_evictable: false,
                     emits_message: false,
-                    estimated_tokens: estimate_agent_message_tokens(&msg),
+                    estimated_tokens: est,
+                    estimated_tokens_without_thinking: est,
                     assistant_anchor: None,
                     usage: usage.clone(),
                     model_id: None,
@@ -252,6 +270,7 @@ impl EntryMeta {
                 is_evictable: false,
                 emits_message: false,
                 estimated_tokens: 0,
+                estimated_tokens_without_thinking: 0,
                 assistant_anchor: None,
                 usage: None,
                 model_id: (!model_id.is_empty()).then(|| model_id.clone()),
@@ -267,6 +286,7 @@ impl EntryMeta {
                 is_evictable: false,
                 emits_message: false,
                 estimated_tokens: 0,
+                estimated_tokens_without_thinking: 0,
                 assistant_anchor: None,
                 usage: None,
                 model_id: None,
@@ -281,6 +301,7 @@ impl EntryMeta {
                 is_evictable: true,
                 emits_message: false,
                 estimated_tokens: 0,
+                estimated_tokens_without_thinking: 0,
                 assistant_anchor: None,
                 usage: None,
                 model_id: None,
@@ -549,6 +570,37 @@ impl SessionManager {
         None
     }
 
+    /// Return the latest `Custom` payload matching `custom_type` anywhere along the active branch
+    /// (including entries predating compaction), without hydrating any `Message` payloads.
+    pub fn latest_custom_on_branch(&self, custom_type: &str) -> Option<Value> {
+        for idx in self.active_branch_indices().into_iter().rev() {
+            let slot = &self.entries[idx];
+            if slot.meta.is_message
+                || slot.meta.is_compaction
+                || slot.meta.is_system_baseline
+                || slot.meta.is_model_change
+            {
+                continue;
+            }
+            let owned_payload;
+            let payload = if let Some(p) = &slot.payload {
+                p
+            } else {
+                owned_payload = slot.materialize(self.store.as_ref()).payload;
+                &owned_payload
+            };
+            if let SessionEntryPayload::Custom {
+                custom_type: ct,
+                data,
+            } = payload
+                && ct == custom_type
+            {
+                return Some(data.clone());
+            }
+        }
+        None
+    }
+
     /// Return the latest `SystemBaseline` tool definitions along the active branch without
     /// reconstructing or cloning any `Message` payloads.
     pub fn latest_baseline_tools(&self) -> Vec<ToolDefinition> {
@@ -706,12 +758,20 @@ impl SessionManager {
         evicted
     }
 
+    pub fn transcript_path(&self) -> Option<&std::path::Path> {
+        self.store.transcript_path()
+    }
+
     pub fn compaction_config(&self) -> &CompactionConfig {
         &self.compaction_config
     }
 
     pub fn set_compaction_config(&mut self, config: CompactionConfig) {
         self.compaction_config = config;
+        *self
+            .cached_base_tokens
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = None;
     }
 
     pub fn set_compaction_strategy(&mut self, strategy: Arc<dyn CompactionStrategy>) {
@@ -1107,12 +1167,14 @@ impl SessionManager {
                     first_kept_entry_id,
                     tokens_before,
                     usage,
+                    details,
                 }) => Some(CompactionCheckpoint {
                     entry_id: comp_slot.id.clone(),
                     summary: summary.clone(),
                     first_kept_entry_id: first_kept_entry_id.clone(),
                     tokens_before: *tokens_before,
                     usage: usage.clone(),
+                    details: details.clone(),
                 }),
                 _ => None,
             }
@@ -1200,13 +1262,22 @@ impl SessionManager {
             baseline_timestamp,
         ));
 
-        let emit_slot = |slot: &EntrySlot, on_message: &mut dyn FnMut(AgentMessage)| {
+        let emit_slot = |slot: &EntrySlot,
+                         strip_thinking: bool,
+                         on_message: &mut dyn FnMut(AgentMessage)| {
             if !slot.meta.emits_message {
                 return;
             }
             if let Some(payload) = &slot.payload {
                 match payload {
-                    SessionEntryPayload::Message { message } => on_message(message.clone()),
+                    SessionEntryPayload::Message { message } => {
+                        let msg = if strip_thinking {
+                            strip_thinking_from_message(message.clone())
+                        } else {
+                            message.clone()
+                        };
+                        on_message(msg);
+                    }
                     SessionEntryPayload::ContextBlock { name, text, .. } => {
                         on_message(context_block_to_agent_message(name, text, slot.timestamp));
                     }
@@ -1214,7 +1285,14 @@ impl SessionManager {
                 }
             } else {
                 match slot.materialize(self.store.as_ref()).payload {
-                    SessionEntryPayload::Message { message } => on_message(message),
+                    SessionEntryPayload::Message { message } => {
+                        let msg = if strip_thinking {
+                            strip_thinking_from_message(message)
+                        } else {
+                            message
+                        };
+                        on_message(msg);
+                    }
                     SessionEntryPayload::ContextBlock { name, text, .. } => {
                         on_message(context_block_to_agent_message(&name, &text, slot.timestamp));
                     }
@@ -1228,29 +1306,34 @@ impl SessionManager {
             if let Some(SessionEntryPayload::Compaction {
                 summary,
                 first_kept_entry_id,
+                details,
                 ..
             }) = &comp_slot.payload
             {
+                let has_kept = !first_kept_entry_id.is_empty();
                 on_message(compaction_summary_to_agent_message(
                     summary,
+                    details,
+                    has_kept,
                     comp_slot.timestamp,
                 ));
-                if !first_kept_entry_id.is_empty()
+                if has_kept
                     && let Some(kept_start) = branch_indices[..comp_pos]
                         .iter()
                         .position(|&idx| self.entries[idx].id == *first_kept_entry_id)
                 {
+                    let strip = self.compaction_config.strip_kept_thinking;
                     for &idx in &branch_indices[kept_start..comp_pos] {
-                        emit_slot(&self.entries[idx], &mut on_message);
+                        emit_slot(&self.entries[idx], strip, &mut on_message);
                     }
                 }
             }
             for &idx in &branch_indices[comp_pos + 1..] {
-                emit_slot(&self.entries[idx], &mut on_message);
+                emit_slot(&self.entries[idx], false, &mut on_message);
             }
         } else {
             for &idx in &branch_indices {
-                emit_slot(&self.entries[idx], &mut on_message);
+                emit_slot(&self.entries[idx], false, &mut on_message);
             }
         }
     }
@@ -1377,6 +1460,7 @@ impl SessionManager {
         let push_slot_message =
             |slot: &EntrySlot,
              store: &dyn SessionStore,
+             strip_thinking: bool,
              messages: &mut Vec<AgentMessage>,
              visible_ctx: &mut BTreeMap<String, String>| {
                 if !slot.meta.emits_message {
@@ -1385,7 +1469,12 @@ impl SessionManager {
                 if let Some(payload) = &slot.payload {
                     match payload {
                         SessionEntryPayload::Message { message } => {
-                            messages.push(message.clone());
+                            let msg = if strip_thinking {
+                                strip_thinking_from_message(message.clone())
+                            } else {
+                                message.clone()
+                            };
+                            messages.push(msg);
                         }
                         SessionEntryPayload::ContextBlock {
                             name,
@@ -1411,7 +1500,12 @@ impl SessionManager {
                 } else {
                     match slot.materialize(store).payload {
                         SessionEntryPayload::Message { message } => {
-                            messages.push(message);
+                            let msg = if strip_thinking {
+                                strip_thinking_from_message(message)
+                            } else {
+                                message
+                            };
+                            messages.push(msg);
                         }
                         SessionEntryPayload::ContextBlock {
                             name,
@@ -1444,30 +1538,37 @@ impl SessionManager {
                 first_kept_entry_id,
                 tokens_before,
                 usage,
+                details,
             }) = &comp_slot.payload
             {
+                let has_kept = !first_kept_entry_id.is_empty();
                 latest_compaction = Some(CompactionCheckpoint {
                     entry_id: comp_slot.id.clone(),
                     summary: summary.clone(),
                     first_kept_entry_id: first_kept_entry_id.clone(),
                     tokens_before: *tokens_before,
                     usage: usage.clone(),
+                    details: details.clone(),
                 });
                 messages.push(compaction_summary_to_agent_message(
                     summary,
+                    details,
+                    has_kept,
                     comp_slot.timestamp,
                 ));
 
                 // Replay kept tail prior to compaction (if first_kept_entry_id resolves before comp_pos).
-                if !first_kept_entry_id.is_empty()
+                if has_kept
                     && let Some(kept_start) = branch_indices[..comp_pos]
                         .iter()
                         .position(|&idx| self.entries[idx].id == *first_kept_entry_id)
                 {
+                    let strip = self.compaction_config.strip_kept_thinking;
                     for &idx in &branch_indices[kept_start..comp_pos] {
                         push_slot_message(
                             &self.entries[idx],
                             self.store.as_ref(),
+                            strip,
                             &mut messages,
                             &mut visible_context_blocks,
                         );
@@ -1480,6 +1581,7 @@ impl SessionManager {
                 push_slot_message(
                     &self.entries[idx],
                     self.store.as_ref(),
+                    false,
                     &mut messages,
                     &mut visible_context_blocks,
                 );
@@ -1489,6 +1591,7 @@ impl SessionManager {
                 push_slot_message(
                     &self.entries[idx],
                     self.store.as_ref(),
+                    false,
                     &mut messages,
                     &mut visible_context_blocks,
                 );
@@ -1573,10 +1676,16 @@ impl SessionManager {
                     .iter()
                     .position(|&idx| self.entries[idx].id == first_kept)
             {
+                let strip = self.compaction_config.strip_kept_thinking;
                 for &idx in &branch[kept_start..comp_pos] {
                     let meta = &self.entries[idx].meta;
                     if meta.emits_message {
-                        active_items.push((meta.estimated_tokens, meta.assistant_anchor));
+                        let toks = if strip {
+                            meta.estimated_tokens_without_thinking
+                        } else {
+                            meta.estimated_tokens
+                        };
+                        active_items.push((toks, meta.assistant_anchor));
                     }
                 }
             }
@@ -1783,10 +1892,10 @@ impl SessionManager {
             Some(0)
         };
         let percent = tokens.map(|t| (t as f64 / f64::from(model.context_window)) * 100.0);
-        let threshold = self.compaction_config.enabled.then(|| {
-            let reserve = effective_reserve_tokens(model, &self.compaction_config);
-            compaction_threshold(model.context_window, reserve)
-        });
+        let threshold = self
+            .compaction_config
+            .enabled
+            .then(|| effective_compaction_threshold(model, &self.compaction_config));
         Some(ContextUsage {
             tokens,
             estimated_tokens: est.total_tokens,
@@ -1871,6 +1980,23 @@ impl SessionManager {
             .latest_compaction
             .as_ref()
             .map(|c| c.summary.clone());
+        let previous_details = reconstructed.latest_compaction.as_ref().map(|c| &c.details);
+        let transcript_path = self
+            .compaction_config
+            .include_transcript_path
+            .then(|| {
+                self.store
+                    .transcript_path()
+                    .map(|p| p.display().to_string())
+            })
+            .flatten();
+        let details = extract_compaction_details(
+            &branch,
+            &first_kept_entry_id,
+            previous_details,
+            model.context_window,
+            transcript_path,
+        );
 
         let transcript = reconstructed.to_transcript_context();
 
@@ -1880,6 +2006,7 @@ impl SessionManager {
                 transcript,
                 branch_entries: branch,
                 previous_summary,
+                details,
                 first_kept_entry_id,
                 tokens_before,
                 config: self.compaction_config.clone(),
@@ -1920,6 +2047,7 @@ impl SessionManager {
             first_kept_entry_id: output.first_kept_entry_id.clone(),
             tokens_before,
             usage: output.usage.clone(),
+            details: output.details.clone(),
         })?;
 
         // Mark compacted-away named context blocks for automatic restoration before next turn.
@@ -1940,6 +2068,7 @@ impl SessionManager {
             first_kept_entry_id: output.first_kept_entry_id,
             tokens_before,
             usage: output.usage,
+            details: output.details,
         })
     }
 

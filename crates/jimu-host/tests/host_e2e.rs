@@ -5,11 +5,11 @@ use jimu_ai::{
     HttpTransport, Model, ServerToolApproval, StopReason, TextContent, ToolCall, Usage,
 };
 use jimu_host::{
-    ApprovalBroker, ApprovalDecision, HostSession, HostSessionConfig, PLAN_MODE_DENIAL_MESSAGE,
-    PermissionMode, ResolvedEnv, ToolApprovalRequest, ToolSelection, UnifiedApprovalMiddleware,
-    scan_session_records,
+    ApprovalBroker, ApprovalDecision, HooksConfig, HostSession, HostSessionConfig,
+    PLAN_MODE_DENIAL_MESSAGE, PermissionMode, ResolvedEnv, ToolApprovalRequest, ToolSelection,
+    UnifiedApprovalMiddleware, scan_session_records,
 };
-use jimu_kit::KitSessionConfig;
+use jimu_kit::{KitSessionConfig, SkillDiscoveryConfig};
 use jimu_session::JsonlSessionStore;
 use jimu_testkit::{FauxProvider, FauxTransport};
 use serde_json::{Map, Value, json};
@@ -211,6 +211,7 @@ async fn unified_approval_pipeline_and_plan_mode_e2e() {
             web_fetch: None,
             wrap_tool: None,
             has_mcp: false,
+            restore_files_after_compaction: true,
         },
     )
     .unwrap();
@@ -319,6 +320,7 @@ async fn host_session_rename_and_lifecycle_e2e() {
             web_fetch: None,
             wrap_tool: None,
             has_mcp: false,
+            restore_files_after_compaction: true,
         },
     )
     .unwrap();
@@ -341,4 +343,128 @@ async fn host_session_rename_and_lifecycle_e2e() {
     assert_eq!(records[0].title.as_deref(), Some("Sprint 42"));
 
     host_session.shutdown("exit", CancelToken::new()).await;
+}
+
+#[tokio::test]
+async fn post_compact_restoration_skills_files_and_hook_timing_e2e() {
+    let dir = tempfile::tempdir().unwrap();
+    let ws = dir.path().join("workspace");
+    let skill_dir = ws.join(".agents/skills/deploy-check");
+    std::fs::create_dir_all(&skill_dir).unwrap();
+    std::fs::write(
+        skill_dir.join("SKILL.md"),
+        "---\nname: deploy-check\ndescription: Pre-deploy verification checklist\n---\nAlways run cargo clippy before deploying.\n",
+    )
+    .unwrap();
+    std::fs::write(ws.join("notes.txt"), "initial-notes-content\n").unwrap();
+    let transcript = dir.path().join("session.jsonl");
+
+    let provider = Arc::new(FauxProvider::new());
+    provider.enqueue_events(tool_call_events(
+        "tc_w1",
+        "write",
+        json!({"path": "edited.rs", "content": "pub fn answer() -> u32 { 42 }\n"}),
+    ));
+    provider.enqueue_events(tool_call_events(
+        "tc_r1",
+        "read",
+        json!({"path": "notes.txt"}),
+    ));
+    provider.enqueue_events(text_events("Done writing edited.rs and reading notes.txt."));
+    provider.enqueue_events(text_events(
+        "<analysis>checking</analysis>\n<summary>## Goal\nDeploy check completed.</summary>",
+    ));
+    provider.enqueue_events(text_events("Continuing with restored state."));
+
+    let transport: Arc<dyn HttpTransport> = Arc::new(FauxTransport::new());
+    let env = ResolvedEnv::default();
+    let tools = ToolSelection::default();
+    let cmd_tools = BTreeMap::new();
+    let hooks: HooksConfig = serde_json::from_value(json!({
+        "PostCompact": [{
+            "hooks": [{
+                "type": "command",
+                "command": "printf 'HOOK_RESTORED_NOTE'"
+            }]
+        }]
+    }))
+    .unwrap();
+
+    let mut opts = KitSessionConfig::new(test_model());
+    opts.store = Some(Arc::new(JsonlSessionStore::new(&transcript)));
+    opts.compaction.keep_recent_tokens = 0;
+    opts.skill_discovery = SkillDiscoveryConfig {
+        cwd: Some(ws.clone()),
+        ..SkillDiscoveryConfig::default()
+    };
+
+    let host_session = HostSession::open(
+        provider.clone(),
+        opts,
+        HostSessionConfig {
+            cwd: &ws,
+            env: &env,
+            transport: &transport,
+            tools: &tools,
+            command_tools: &cmd_tools,
+            hooks: Some(&hooks),
+            initial_permission_mode: PermissionMode::BypassPermissions,
+            transcript_path: Some(transcript.clone()),
+            provider_store: None,
+            mcp_hub: None,
+            approval: None,
+            hook_runtime: None,
+            web_fetch: None,
+            wrap_tool: None,
+            has_mcp: false,
+            restore_files_after_compaction: true,
+        },
+    )
+    .unwrap();
+
+    let mut s1 = host_session
+        .kit()
+        .prompt_stream("/deploy-check update edited.rs")
+        .unwrap();
+    while s1.next().await.is_some() {}
+
+    let compact_res = host_session
+        .kit()
+        .compact()
+        .await
+        .unwrap()
+        .expect("manual compaction should run");
+    assert_eq!(compact_res.details.modified_files, vec!["edited.rs"]);
+    assert_eq!(compact_res.details.read_files, vec!["notes.txt"]);
+
+    // Summary immediately carries the transcript path lookup hint right after compaction.
+    let immediate_debug = format!("{:?}", host_session.kit().messages());
+    assert!(
+        immediate_debug.contains(&transcript.to_string_lossy().to_string()),
+        "transcript path lookup hint must be included in compaction summary"
+    );
+
+    // Next turn immediately receives all restored working-state blocks (invoked skill body,
+    // recently modified + read workspace files, PostCompact hook context) in the outbound request.
+    let mut s2 = host_session.kit().prompt_stream("continue").unwrap();
+    while s2.next().await.is_some() {}
+    let last_call = provider.recorded_calls().pop().unwrap();
+    let outbound = format!("{:?}", last_call.context);
+    assert!(
+        outbound.contains("Always run cargo clippy before deploying."),
+        "invoked skill body must be restored into the next model call"
+    );
+    assert!(
+        outbound.contains("pub fn answer() -> u32 { 42 }"),
+        "modified file content must be restored into the next model call"
+    );
+    assert!(
+        outbound.contains("initial-notes-content"),
+        "read file content must be restored into the next model call"
+    );
+    assert!(
+        outbound.contains("HOOK_RESTORED_NOTE"),
+        "PostCompact hook context must be flushed into the next model call"
+    );
+    assert!(outbound.contains(&transcript.to_string_lossy().to_string()));
 }

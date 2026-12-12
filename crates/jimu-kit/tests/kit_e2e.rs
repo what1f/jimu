@@ -1374,6 +1374,7 @@ fn review_regressions_baseline_sync_compaction_guard_unpolled_stream_mcp_and_ski
                         summary: "Compacted summary".into(),
                         first_kept_entry_id: input.first_kept_entry_id,
                         usage: None,
+                        details: input.details,
                     })
                 })
             }

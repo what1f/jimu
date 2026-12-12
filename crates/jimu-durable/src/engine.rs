@@ -642,6 +642,7 @@ impl DurableEngine {
                 first_kept_entry_id: output.first_kept_entry_id.clone(),
                 tokens_before,
                 usage: output.usage.clone(),
+                details: output.details.clone(),
             },
         };
         let restored = restored_context_entries_after_compaction(
@@ -676,6 +677,7 @@ impl DurableEngine {
             first_kept_entry_id: output.first_kept_entry_id,
             tokens_before,
             usage: output.usage,
+            details: output.details,
         }))
     }
 
@@ -998,6 +1000,7 @@ impl DurableEngine {
                         first_kept_entry_id: output.first_kept_entry_id.clone(),
                         tokens_before,
                         usage: output.usage,
+                        details: output.details,
                     },
                 };
                 let restored = restored_context_entries_after_compaction(

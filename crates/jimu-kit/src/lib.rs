@@ -2,6 +2,8 @@
 
 mod bm25;
 mod codemode;
+#[cfg(not(target_arch = "wasm32"))]
+mod compaction_files;
 mod deferred;
 mod error;
 mod instructions;
@@ -14,6 +16,11 @@ mod skills;
 mod wakeup;
 
 pub use codemode::{CODEMODE_EXEC_TOOL_NAME, CodemodeExecTool};
+#[cfg(not(target_arch = "wasm32"))]
+pub use compaction_files::{
+    POST_COMPACT_FILES_CONTEXT_NAME, POST_COMPACT_FILES_MAX_POOL_TOKENS, POST_COMPACT_MAX_FILES,
+    POST_COMPACT_SINGLE_FILE_MAX_TOKENS, WorkspaceFileRestorer,
+};
 pub use deferred::{
     CALL_TOOL_NAME, CallToolGateway, DeferredToolRegistry, TOOL_SEARCH_NAME, ToolSearchTool,
 };
@@ -24,7 +31,7 @@ pub use instructions::{
 };
 pub use jimu_agent::{QueuedInputKind, QueuedInputSummary};
 pub use jimu_session::{
-    BranchTranscriptItem, ContextUsage, ModelUsageSummary, SessionUsageSummary,
+    BranchTranscriptItem, CompactionDetails, ContextUsage, ModelUsageSummary, SessionUsageSummary,
 };
 pub use mcp::{
     JsonRpcErrorObject, JsonRpcId, JsonRpcResponse, MCP_PROTOCOL_VERSION, McpClient, McpError,
@@ -36,10 +43,13 @@ pub use mcp::{StdioMcpConfig, StdioMcpTransport};
 pub use session::{
     AfterCompactionCtx, AfterCompactionResult, BeforeCompactionCtx, BeforeCompactionResult,
     BeforePromptCtx, BeforePromptResult, CompactionTrigger, KitEvent, KitEventStream, KitSession,
-    KitSessionConfig, KitToolRegistrationMode, KitToolSpec, ModelResolver, SessionLifecycleHook,
-    ToolSchemaBudget,
+    KitSessionConfig, KitToolRegistrationMode, KitToolSpec, ModelResolver, PostCompactRestoreCtx,
+    PostCompactRestorer, RestoredContextBlock, SessionLifecycleHook, ToolSchemaBudget,
 };
-pub use skill_context::{SKILLS_CONTEXT_NAME, SkillContextState};
+pub use skill_context::{
+    POST_COMPACT_SKILL_SINGLE_MAX_TOKENS, POST_COMPACT_SKILLS_CONTEXT_NAME,
+    POST_COMPACT_SKILLS_MAX_POOL_TOKENS, SKILLS_CONTEXT_NAME, SkillContextState,
+};
 #[cfg(all(feature = "watch", not(any(target_arch = "wasm32", target_os = "ios"))))]
 pub use skill_watcher::SkillWatcher;
 #[cfg(not(target_arch = "wasm32"))]

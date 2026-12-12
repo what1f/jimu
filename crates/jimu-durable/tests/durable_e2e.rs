@@ -642,7 +642,7 @@ fn durable_compaction_and_cas_documents() {
                 compaction_reserve_tokens: Some(80),
                 keep_recent_tokens: 40,
                 max_summary_chars: 2_000,
-                custom_instructions: None,
+                ..CompactionConfig::default()
             });
         engine.subscribe(move |ev| {
             if matches!(ev, DurableEvent::Compacted { .. }) {

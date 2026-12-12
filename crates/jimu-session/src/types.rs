@@ -1,7 +1,7 @@
 use jimu_agent::AgentMessage;
 use jimu_ai::{
-    ApiKind, Message, Model, ModelCompat, ModelCost, SystemMessage, ThinkingLevel, ToolDefinition,
-    TranscriptContext, Usage, UserMessage,
+    ApiKind, AssistantBlock, Message, Model, ModelCompat, ModelCost, SystemMessage, ThinkingLevel,
+    ToolDefinition, TranscriptContext, Usage, UserMessage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
@@ -340,6 +340,8 @@ pub enum SessionEntryPayload {
         tokens_before: u64,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         usage: Option<Usage>,
+        #[serde(default, skip_serializing_if = "CompactionDetails::is_empty")]
+        details: CompactionDetails,
     },
     /// Display name assigned to the session (not sent to the LLM).
     SessionInfo { name: String },
@@ -437,6 +439,36 @@ pub struct SessionTreeNode {
     pub children: Vec<SessionTreeNode>,
 }
 
+/// Deterministic metadata accumulated across compaction checkpoints.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompactionDetails {
+    /// Unique file paths read (and not modified) across compacted turns, ordered oldest -> newest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub read_files: Vec<String>,
+    /// Unique file paths written or edited across compacted turns, ordered oldest -> newest.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub modified_files: Vec<String>,
+    /// Verbatim non-meta user prompts from compacted turns, accumulated within budget.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub user_messages: Vec<String>,
+    /// Set when reactive overflow recovery had to drop early turns before summarizing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub partial_history_skipped: bool,
+    /// Optional on-disk transcript log path for on-demand lookup via file-reading tools.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub transcript_path: Option<String>,
+}
+
+impl CompactionDetails {
+    pub fn is_empty(&self) -> bool {
+        self.read_files.is_empty()
+            && self.modified_files.is_empty()
+            && self.user_messages.is_empty()
+            && !self.partial_history_skipped
+            && self.transcript_path.is_none()
+    }
+}
+
 /// Metadata for the latest compaction checkpoint active on a reconstructed branch.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CompactionCheckpoint {
@@ -445,6 +477,8 @@ pub struct CompactionCheckpoint {
     pub first_kept_entry_id: String,
     pub tokens_before: u64,
     pub usage: Option<Usage>,
+    #[serde(default, skip_serializing_if = "CompactionDetails::is_empty")]
+    pub details: CompactionDetails,
 }
 
 /// Result of walking root -> active leaf and replaying compaction + baseline invariants.
@@ -532,13 +566,77 @@ pub fn context_block_to_agent_message(name: &str, text: &str, timestamp: u64) ->
 }
 
 /// Render a `Compaction` summary checkpoint as a user message for the LLM transcript.
-pub fn compaction_summary_to_agent_message(summary: &str, timestamp: u64) -> AgentMessage {
-    AgentMessage::Llm(Message::User(UserMessage::meta_text(
-        format!(
-            "<compaction-summary>\nThe following is a checkpoint summary of earlier turns in this conversation:\n\n{summary}\n</compaction-summary>"
-        ),
-        timestamp,
-    )))
+pub fn compaction_summary_to_agent_message(
+    summary: &str,
+    details: &CompactionDetails,
+    has_kept_tail: bool,
+    timestamp: u64,
+) -> AgentMessage {
+    let mut body = String::with_capacity(summary.len() + 512);
+    body.push_str("<compaction-summary>\nThe following is a checkpoint summary of earlier turns in this conversation:\n\n");
+    body.push_str(summary);
+
+    if details.partial_history_skipped {
+        body.push_str(
+            "\n\nNote: Some earlier turns were skipped due to context overflow. Do not guess omitted details; read the relevant files or ask the user if needed.",
+        );
+    }
+
+    if !details.user_messages.is_empty() {
+        body.push_str("\n\n<user-messages>\n");
+        for (idx, msg) in details.user_messages.iter().enumerate() {
+            if idx > 0 {
+                body.push('\n');
+            }
+            body.push_str(&format!("{}. {msg}", idx + 1));
+        }
+        body.push_str("\n</user-messages>");
+    }
+
+    if !details.modified_files.is_empty() {
+        body.push_str("\n\n<modified-files>\n");
+        body.push_str(&details.modified_files.join("\n"));
+        body.push_str("\n</modified-files>");
+    }
+
+    if !details.read_files.is_empty() {
+        body.push_str("\n\n<read-files>\n");
+        body.push_str(&details.read_files.join("\n"));
+        body.push_str("\n</read-files>");
+    }
+
+    if let Some(path) = details.transcript_path.as_deref().filter(|p| !p.is_empty()) {
+        body.push_str("\n\nFull pre-compaction transcript log (read on demand if exact earlier details are needed): ");
+        body.push_str(path);
+    }
+
+    if has_kept_tail {
+        body.push_str(
+            "\n\nThe messages immediately following this summary are the most recent verbatim turns retained from before compaction. Continue directly from that live state without repeating already completed actions.",
+        );
+    }
+
+    body.push_str("\n</compaction-summary>");
+    AgentMessage::Llm(Message::User(UserMessage::meta_text(body, timestamp)))
+}
+
+/// Strip stale `AssistantBlock::Thinking` blocks from a retained pre-compaction message when
+/// other assistant blocks are present.
+pub fn strip_thinking_from_message(msg: AgentMessage) -> AgentMessage {
+    match msg {
+        AgentMessage::Llm(Message::Assistant(mut a)) => {
+            let has_non_thinking = a
+                .content
+                .iter()
+                .any(|b| !matches!(b, AssistantBlock::Thinking(_)));
+            if has_non_thinking {
+                a.content
+                    .retain(|b| !matches!(b, AssistantBlock::Thinking(_)));
+            }
+            AgentMessage::Llm(Message::Assistant(a))
+        }
+        other => other,
+    }
 }
 
 /// Build the leading `Message::System` from a `SystemBaseline`.

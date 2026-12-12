@@ -9,6 +9,7 @@ use super::{
 };
 use jimu_ai::ThinkingLevel;
 use jimu_kit::{InstructionDiscoveryConfig, WalkBoundary};
+use jimu_session::CompactionConfig;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use std::{
@@ -28,6 +29,38 @@ pub struct StatusLineConfig {
     /// Optional per-run execution timeout in milliseconds (defaults to 1500ms).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub timeout_ms: Option<u64>,
+}
+
+fn parse_env_bool(raw: &str) -> Option<bool> {
+    if raw.eq_ignore_ascii_case("true")
+        || raw == "1"
+        || raw.eq_ignore_ascii_case("yes")
+        || raw.eq_ignore_ascii_case("on")
+    {
+        Some(true)
+    } else if raw.eq_ignore_ascii_case("false")
+        || raw == "0"
+        || raw.eq_ignore_ascii_case("no")
+        || raw.eq_ignore_ascii_case("off")
+    {
+        Some(false)
+    } else {
+        None
+    }
+}
+
+fn parse_compact_threshold_value(v: &Value) -> Result<Option<u64>, String> {
+    if v.is_null() {
+        return Ok(None);
+    }
+    if let Some(s) = v.as_str() {
+        let trimmed = s.trim();
+        if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+            return Ok(Some(0));
+        }
+        return Err("expected a nonnegative integer, 'off', or null".to_owned());
+    }
+    decode::<u64>(v).map(Some)
 }
 
 pub fn parse_walk_boundary(value: &str) -> Result<WalkBoundary, String> {
@@ -64,6 +97,9 @@ pub struct ResolvedConfig {
     pub initial_mode: String,
     pub system_prompt: Option<String>,
     pub compact_tokens: Option<u32>,
+    pub compact_threshold_tokens: Option<u64>,
+    pub compact_keep_recent_tokens: Option<u64>,
+    pub compact_restore_files: bool,
     pub instructions: InstructionDiscoveryConfig,
     pub instructions_disabled: bool,
     pub skill_dirs: Vec<PathBuf>,
@@ -90,6 +126,9 @@ impl Default for ResolvedConfig {
             initial_mode: "default".into(),
             system_prompt: None,
             compact_tokens: None,
+            compact_threshold_tokens: None,
+            compact_keep_recent_tokens: None,
+            compact_restore_files: true,
             instructions: Default::default(),
             instructions_disabled: false,
             skill_dirs: Vec::new(),
@@ -190,11 +229,76 @@ impl ConfigLoader {
                 cfg.warnings.push(e);
             }
         }
+        cfg.apply_compaction_env_overrides();
         cfg
     }
 }
 
 impl ResolvedConfig {
+    /// Build the effective [`CompactionConfig`] resolved from defaults, `settings.json`,
+    /// CLI flags, and `JIMU_COMPACT_*` environment overrides.
+    pub fn compaction_config(&self) -> CompactionConfig {
+        let mut config = CompactionConfig {
+            compaction_reserve_tokens: self.compact_tokens,
+            threshold_tokens: self.compact_threshold_tokens,
+            ..CompactionConfig::default()
+        };
+        if let Some(keep) = self.compact_keep_recent_tokens {
+            config.keep_recent_tokens = keep;
+        }
+        config
+    }
+
+    fn apply_compaction_env_overrides(&mut self) {
+        if let Some(raw) = self.env.get("JIMU_COMPACT_RESERVE_TOKENS") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                match trimmed.parse::<u32>() {
+                    Ok(n) => self.compact_tokens = Some(n),
+                    Err(_) => self.warnings.push(format!(
+                        "JIMU_COMPACT_RESERVE_TOKENS: invalid integer '{trimmed}'"
+                    )),
+                }
+            }
+        }
+        if let Some(raw) = self.env.get("JIMU_COMPACT_THRESHOLD_TOKENS") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                if trimmed.eq_ignore_ascii_case("off") || trimmed.eq_ignore_ascii_case("none") {
+                    self.compact_threshold_tokens = Some(0);
+                } else {
+                    match trimmed.parse::<u64>() {
+                        Ok(n) => self.compact_threshold_tokens = Some(n),
+                        Err(_) => self.warnings.push(format!(
+                            "JIMU_COMPACT_THRESHOLD_TOKENS: use an integer or 'off' (got '{trimmed}')"
+                        )),
+                    }
+                }
+            }
+        }
+        if let Some(raw) = self.env.get("JIMU_COMPACT_KEEP_RECENT_TOKENS") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                match trimmed.parse::<u64>() {
+                    Ok(n) => self.compact_keep_recent_tokens = Some(n),
+                    Err(_) => self.warnings.push(format!(
+                        "JIMU_COMPACT_KEEP_RECENT_TOKENS: invalid integer '{trimmed}'"
+                    )),
+                }
+            }
+        }
+        if let Some(raw) = self.env.get("JIMU_COMPACT_RESTORE_FILES") {
+            let trimmed = raw.trim();
+            if !trimmed.is_empty() {
+                match parse_env_bool(trimmed) {
+                    Some(flag) => self.compact_restore_files = flag,
+                    None => self.warnings.push(format!(
+                        "JIMU_COMPACT_RESTORE_FILES: use true/false or 1/0 (got '{trimmed}')"
+                    )),
+                }
+            }
+        }
+    }
     fn read_file(&mut self, path: &Path, project: bool, required: bool) {
         match fs::read_to_string(path) {
             Ok(raw) => self.read_json(
@@ -353,6 +457,11 @@ impl ResolvedConfig {
                 self.initial_mode = parsed.as_str().to_owned();
             }
             "compaction.reserve_tokens" => self.compact_tokens = decode(v)?,
+            "compaction.threshold_tokens" => {
+                self.compact_threshold_tokens = parse_compact_threshold_value(v)?;
+            }
+            "compaction.keep_recent_tokens" => self.compact_keep_recent_tokens = decode(v)?,
+            "compaction.restore_files" => self.compact_restore_files = decode(v)?,
             "instructions.enabled" => self.instructions_disabled = !decode::<bool>(v)?,
             "instructions.max_bytes" => self.instructions.max_bytes = decode(v)?,
             "instructions.include_user" => self.instructions.include_user_instructions = decode(v)?,

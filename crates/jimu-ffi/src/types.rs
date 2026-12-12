@@ -136,10 +136,18 @@ pub struct FfiCompactionConfig {
     pub enabled: bool,
     #[serde(default)]
     pub compaction_reserve_tokens: Option<u32>,
+    #[serde(default)]
+    pub threshold_tokens: Option<u64>,
     #[serde(default = "default_keep_recent_tokens")]
     pub keep_recent_tokens: u64,
     #[serde(default = "default_max_summary_chars")]
     pub max_summary_chars: usize,
+    #[serde(default = "default_true")]
+    pub strip_kept_thinking: bool,
+    #[serde(default = "default_true")]
+    pub include_transcript_path: bool,
+    #[serde(default = "default_true")]
+    pub restore_files: bool,
     #[serde(default)]
     pub custom_instructions: Option<String>,
 }
@@ -161,8 +169,11 @@ impl From<FfiCompactionConfig> for CompactionConfig {
         Self {
             enabled: c.enabled,
             compaction_reserve_tokens: c.compaction_reserve_tokens,
+            threshold_tokens: c.threshold_tokens,
             keep_recent_tokens: c.keep_recent_tokens,
             max_summary_chars: c.max_summary_chars,
+            strip_kept_thinking: c.strip_kept_thinking,
+            include_transcript_path: c.include_transcript_path,
             custom_instructions: c.custom_instructions,
         }
     }

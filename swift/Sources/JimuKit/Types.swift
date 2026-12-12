@@ -243,29 +243,45 @@ public struct JimuModel: Sendable, Equatable, Codable {
 public struct JimuCompactionConfig: Codable, Sendable, Equatable {
     public var enabled: Bool
     public var reserveTokens: UInt32?
+    public var thresholdTokens: UInt64?
     public var keepRecentTokens: UInt64
     public var maxSummaryChars: Int
+    public var stripKeptThinking: Bool
+    public var includeTranscriptPath: Bool
+    public var restoreFiles: Bool
     public var customInstructions: String?
 
     public init(
         enabled: Bool = true,
         reserveTokens: UInt32? = nil,
+        thresholdTokens: UInt64? = nil,
         keepRecentTokens: UInt64 = 20_000,
         maxSummaryChars: Int = 24_000,
+        stripKeptThinking: Bool = true,
+        includeTranscriptPath: Bool = true,
+        restoreFiles: Bool = true,
         customInstructions: String? = nil
     ) {
         self.enabled = enabled
         self.reserveTokens = reserveTokens
+        self.thresholdTokens = thresholdTokens
         self.keepRecentTokens = keepRecentTokens
         self.maxSummaryChars = maxSummaryChars
+        self.stripKeptThinking = stripKeptThinking
+        self.includeTranscriptPath = includeTranscriptPath
+        self.restoreFiles = restoreFiles
         self.customInstructions = customInstructions
     }
 
     enum CodingKeys: String, CodingKey {
         case enabled
         case reserveTokens = "compaction_reserve_tokens"
+        case thresholdTokens = "threshold_tokens"
         case keepRecentTokens = "keep_recent_tokens"
         case maxSummaryChars = "max_summary_chars"
+        case stripKeptThinking = "strip_kept_thinking"
+        case includeTranscriptPath = "include_transcript_path"
+        case restoreFiles = "restore_files"
         case customInstructions = "custom_instructions"
     }
 }

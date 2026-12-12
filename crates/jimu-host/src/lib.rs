@@ -15,6 +15,7 @@
 
 pub mod approval;
 pub mod command_tools;
+pub mod compaction;
 pub mod env;
 pub mod hooks;
 pub mod mcp;
@@ -29,6 +30,10 @@ pub use approval::{
     UnifiedApprovalMiddleware,
 };
 pub use command_tools::{CommandToolConfig, build_command_tools, validate_command_tool};
+pub use compaction::{
+    POST_COMPACT_FILES_CONTEXT_NAME, POST_COMPACT_FILES_MAX_POOL_TOKENS, POST_COMPACT_MAX_FILES,
+    POST_COMPACT_SINGLE_FILE_MAX_TOKENS, WorkspaceFileRestorer,
+};
 pub use env::{ProxySettings, ResolvedEnv};
 pub use hooks::{
     HookHandlerConfig, HookMatcherGroup, HookPermissionOverride, HookPermissionOverrides,

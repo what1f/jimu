@@ -18,7 +18,7 @@ use jimu_kit::BackgroundEventSender;
 use jimu_kit::{
     BackgroundNotification, CALL_TOOL_NAME, CODEMODE_EXEC_TOOL_NAME, KitError, KitEvent,
     KitEventStream, KitSession, KitSessionConfig, KitToolSpec, SkillDiscoveryConfig,
-    TOOL_SEARCH_NAME,
+    TOOL_SEARCH_NAME, WorkspaceFileRestorer,
 };
 use jimu_session::{
     JsonlSessionStore, MemorySessionStore, SessionEntry, SessionError, SessionEvent, SessionStore,
@@ -128,14 +128,28 @@ impl FfiSession {
             [TOOL_SEARCH_NAME, CALL_TOOL_NAME, CODEMODE_EXEC_TOOL_NAME].contains(&name)
         };
 
+        let has_read_tool = config.tools.iter().any(|spec| spec.name == "read");
+        let restore_files = config.compaction.as_ref().is_none_or(|c| c.restore_files);
+        let mut compaction: jimu_session::CompactionConfig =
+            config.compaction.map(Into::into).unwrap_or_default();
+        if !has_read_tool {
+            compaction.include_transcript_path = false;
+        }
+
         let mut kit_cfg = KitSessionConfig::new(config.model)
             .with_system_prompt(config.system_prompt)
             .with_skill_discovery(skill_discovery)
             .with_auto_reload_skills(config.auto_reload_skills)
             .with_codemode(config.enable_codemode)
             .with_store(store)
-            .with_compaction(config.compaction.map(Into::into).unwrap_or_default())
+            .with_compaction(compaction)
             .with_rollback_first_turn_on_failure(config.rollback_first_turn_on_failure);
+        if has_read_tool
+            && restore_files
+            && let Some(cwd) = config.cwd.as_deref().filter(|cwd| !cwd.is_empty())
+        {
+            kit_cfg = kit_cfg.with_post_compact_restorer(Arc::new(WorkspaceFileRestorer::new(cwd)));
+        }
         kit_cfg.thinking_level = config.thinking_level;
         kit_cfg.fast = config.fast;
         kit_cfg.api_key = config.api_key;

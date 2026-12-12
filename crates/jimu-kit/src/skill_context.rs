@@ -8,7 +8,15 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashSet};
 
 pub const SKILLS_CONTEXT_NAME: &str = "skills";
+pub const POST_COMPACT_SKILLS_CONTEXT_NAME: &str = "post_compact_skills";
 const SKILL_STATE_ENTRY: &str = "kit.known_skills";
+const INVOKED_SKILLS_ENTRY: &str = "kit.invoked_skills";
+
+/// Maximum tokens restored per explicitly invoked skill body after compaction.
+pub const POST_COMPACT_SKILL_SINGLE_MAX_TOKENS: u64 = 5_000;
+
+/// Maximum cumulative token pool for restored invoked skill bodies after compaction.
+pub const POST_COMPACT_SKILLS_MAX_POOL_TOKENS: u64 = 25_000;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 struct KnownSkillLocation {
@@ -16,11 +24,14 @@ struct KnownSkillLocation {
     canonical_path: String,
 }
 
-/// Records which skills (`name -> location`) the active branch has already presented to the model.
+/// Records which skills (`name -> location`) the active branch has already presented to the model,
+/// plus the MRU list of skills explicitly invoked on this branch (for post-compaction restoration).
 #[derive(Default)]
 pub struct SkillContextState {
     entries: Option<BTreeMap<String, KnownSkillLocation>>,
     persisted_entries: Option<BTreeMap<String, KnownSkillLocation>>,
+    invoked_skills: Vec<String>,
+    persisted_invoked: Vec<String>,
     pending_mention: Option<String>,
     has_named_context: bool,
 }
@@ -35,9 +46,15 @@ impl SkillContextState {
             .and_then(|data| {
                 serde_json::from_value::<BTreeMap<String, KnownSkillLocation>>(data).ok()
             });
+        let invoked_skills = session
+            .latest_custom_on_branch(INVOKED_SKILLS_ENTRY)
+            .and_then(|data| serde_json::from_value::<Vec<String>>(data).ok())
+            .unwrap_or_default();
         Self {
             persisted_entries: entries.clone(),
             entries,
+            persisted_invoked: invoked_skills.clone(),
+            invoked_skills,
             pending_mention: None,
             has_named_context,
         }
@@ -52,8 +69,17 @@ impl SkillContextState {
     /// against already-expanded skills and expanded with empty arguments. Disk read errors fall
     /// back to `<skill_mention name="..." location="..." error="..." />`.
     pub fn render_explicit_skills(skills: &SkillCatalog, texts: &[&str]) -> Option<String> {
+        Self::render_explicit_skills_with_names(skills, texts).0
+    }
+
+    /// Like [`Self::render_explicit_skills`], also returning the ordered list of invoked skill names.
+    pub fn render_explicit_skills_with_names(
+        skills: &SkillCatalog,
+        texts: &[&str],
+    ) -> (Option<String>, Vec<String>) {
         let mut seen_leading: HashSet<(String, String)> = HashSet::new();
         let mut seen_names: HashSet<String> = HashSet::new();
+        let mut invoked_names: Vec<String> = Vec::new();
         let mut blocks: Vec<String> = Vec::new();
 
         for text in texts {
@@ -62,7 +88,9 @@ impl SkillContextState {
                 if seen_leading.insert(key) {
                     blocks.push(render_skill_block(skill, args));
                 }
-                seen_names.insert(skill.name.clone());
+                if seen_names.insert(skill.name.clone()) {
+                    invoked_names.push(skill.name.clone());
+                }
                 args
             } else {
                 *text
@@ -71,11 +99,87 @@ impl SkillContextState {
             for skill in skills.resolve_explicit_mentions(remaining) {
                 if seen_names.insert(skill.name.clone()) {
                     blocks.push(render_skill_block(&skill, ""));
+                    invoked_names.push(skill.name.clone());
                 }
             }
         }
 
-        (!blocks.is_empty()).then(|| blocks.join("\n\n"))
+        let xml = (!blocks.is_empty()).then(|| blocks.join("\n\n"));
+        (xml, invoked_names)
+    }
+
+    /// Record explicitly invoked skill names in MRU order (most recently invoked at the back).
+    pub fn record_invoked_skills(&mut self, names: &[String]) {
+        for name in names {
+            if let Some(pos) = self.invoked_skills.iter().position(|n| n == name) {
+                self.invoked_skills.remove(pos);
+            }
+            self.invoked_skills.push(name.clone());
+        }
+    }
+
+    /// Render a post-compaction restoration block containing bodies of explicitly invoked skills
+    /// (newest-first, capped at `5_000` tokens per skill and `min(25_000, context_window / 8)` total).
+    pub fn render_post_compact_invoked_skills(
+        &self,
+        skills: &SkillCatalog,
+        context_window: u32,
+    ) -> Option<String> {
+        if self.invoked_skills.is_empty() {
+            return None;
+        }
+        let pool_tokens = if context_window == 0 {
+            POST_COMPACT_SKILLS_MAX_POOL_TOKENS
+        } else {
+            (u64::from(context_window) / 8).min(POST_COMPACT_SKILLS_MAX_POOL_TOKENS)
+        };
+        if pool_tokens == 0 {
+            return None;
+        }
+
+        let mut remaining = pool_tokens;
+        let mut blocks: Vec<String> = Vec::new();
+        let mut omitted: Vec<String> = Vec::new();
+
+        for name in self.invoked_skills.iter().rev() {
+            let Some(skill) = skills.get(name) else {
+                continue;
+            };
+            let path_display = skill.file_path.to_string_lossy();
+            if remaining == 0 {
+                omitted.push(format!("{} ({})", skill.name, path_display));
+                continue;
+            }
+            let rendered = render_skill_block(skill, "");
+            let cap_tokens = POST_COMPACT_SKILL_SINGLE_MAX_TOKENS.min(remaining);
+            let cap_bytes = (cap_tokens as usize).saturating_mul(4);
+            let final_block = if rendered.len() <= cap_bytes {
+                rendered
+            } else {
+                let suffix = format!("\n[...truncated, full skill at {path_display}]");
+                truncate_utf8_with_suffix(&rendered, cap_bytes, &suffix)
+            };
+            let used = (final_block.len() as u64).div_ceil(4).max(1);
+            remaining = remaining.saturating_sub(used);
+            blocks.push(final_block);
+        }
+
+        if blocks.is_empty() && omitted.is_empty() {
+            return None;
+        }
+
+        let mut out = String::from(
+            "The following skills were explicitly invoked earlier in this session and are restored after compaction:\n\n",
+        );
+        out.push_str(&blocks.join("\n\n"));
+        if !omitted.is_empty() {
+            if !blocks.is_empty() {
+                out.push_str("\n\n");
+            }
+            out.push_str("Earlier invoked skills (body omitted due to budget; read on demand): ");
+            out.push_str(&omitted.join(", "));
+        }
+        Some(out)
     }
 
     /// Estimate token cost of the skill catalog/diff and explicit skill expansions that would be
@@ -119,10 +223,13 @@ impl SkillContextState {
         skills: &SkillCatalog,
         content: Option<&[ContentPart]>,
     ) -> Result<Vec<SessionEntry>, SessionError> {
-        let expansion = content.and_then(|parts| {
-            let text = extract_text_from_parts(parts);
-            Self::render_explicit_skills(skills, &[text.as_str()])
-        });
+        let (expansion, invoked) = content
+            .map(|parts| {
+                let text = extract_text_from_parts(parts);
+                Self::render_explicit_skills_with_names(skills, &[text.as_str()])
+            })
+            .unwrap_or((None, Vec::new()));
+        self.record_invoked_skills(&invoked);
         self.flush_for_prompt_with_expansion(session, skills, expansion.as_deref())
     }
 
@@ -151,6 +258,11 @@ impl SkillContextState {
             session.append_custom(SKILL_STATE_ENTRY, data)?;
             self.persisted_entries = Some(current);
         }
+        if self.persisted_invoked != self.invoked_skills {
+            let data = serde_json::to_value(&self.invoked_skills)?;
+            session.append_custom(INVOKED_SKILLS_ENTRY, data)?;
+            self.persisted_invoked = self.invoked_skills.clone();
+        }
 
         Ok(flushed)
     }
@@ -171,6 +283,27 @@ impl SkillContextState {
         self.persisted_entries = None;
         self.pending_mention = None;
     }
+}
+
+fn truncate_utf8_with_suffix(text: &str, max_bytes: usize, suffix: &str) -> String {
+    if text.len() <= max_bytes {
+        return text.to_string();
+    }
+    if max_bytes <= suffix.len() {
+        let mut end = max_bytes.min(text.len());
+        while end > 0 && !text.is_char_boundary(end) {
+            end -= 1;
+        }
+        return text[..end].to_string();
+    }
+    let mut end = max_bytes - suffix.len();
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut out = String::with_capacity(end + suffix.len());
+    out.push_str(&text[..end]);
+    out.push_str(suffix);
+    out
 }
 
 fn extract_text_from_parts(content: &[ContentPart]) -> String {

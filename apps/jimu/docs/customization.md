@@ -23,7 +23,7 @@ On first use of project or local settings, the TUI asks whether to trust the dir
 | `tools` | Array of tool names and edits, described below |
 | `command_tools` | Declarative one-shot shell tools keyed by name (`null` removes an earlier entry) |
 | `hooks` | Claude Code-compatible lifecycle hooks across 12 single-session events (`SessionStart`, `SessionEnd`, `UserPromptSubmit`, `PreToolUse`, `PostToolUse`, `PostToolUseFailure`, `PermissionRequest`, `PreCompact`, `PostCompact`, `Stop`, `StopFailure`, `Notification`; `null` clears earlier hooks) |
-| `compaction` | `reserve_tokens` sets the output reserve |
+| `compaction` | `reserve_tokens` (window head reserve), `threshold_tokens` (soft trigger ceiling; default `367000` for `>400k` windows, `"off"` or `0` to disable), `keep_recent_tokens` (default `20000`), and `restore_files` (default `true`). Also overridable via `JIMU_COMPACT_{RESERVE_TOKENS,THRESHOLD_TOKENS,KEEP_RECENT_TOKENS,RESTORE_FILES}` in `env` or process environment |
 | `instructions` | `enabled`, `include_user`, `walk_boundary`, `max_bytes` (integer or `null` for unlimited), and `files` |
 | `skills` | `walk_boundary` and `dirs` |
 | `mcp_servers` | Servers keyed by name. A later entry replaces the server. Use `null` to remove it. |

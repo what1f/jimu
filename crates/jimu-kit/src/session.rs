@@ -26,11 +26,12 @@ use jimu_ai::{
 };
 use jimu_codemode::CodemodeSandboxOptions;
 use jimu_session::{
-    AutoCompactionGuard, BranchTranscriptItem, CompactionConfig, CompactionResult,
-    CompactionStrategy, ContextUsage, MemorySessionStore, MidTurnCompactionMiddleware,
-    SessionConfig, SessionEntry, SessionEntryPayload, SessionEvent, SessionHeader, SessionManager,
-    SessionModelMetadata, SessionStore, SessionTreeNode, SessionUsageSummary,
-    baseline_to_system_message, context_block_to_agent_message, estimate_agent_message_tokens,
+    AutoCompactionGuard, BranchTranscriptItem, CompactionConfig, CompactionDetails,
+    CompactionResult, CompactionStrategy, ContextUsage, MemorySessionStore,
+    MidTurnCompactionMiddleware, SessionConfig, SessionEntry, SessionEntryPayload, SessionEvent,
+    SessionHeader, SessionManager, SessionModelMetadata, SessionStore, SessionTreeNode,
+    SessionUsageSummary, baseline_to_system_message, context_block_to_agent_message,
+    estimate_agent_message_tokens,
 };
 use serde_json::{Map, Value};
 use std::collections::{HashMap, HashSet};
@@ -43,7 +44,9 @@ use std::task::{Context, Poll};
 #[cfg(not(all(target_arch = "wasm32", target_os = "unknown")))]
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::skill_context::{SKILLS_CONTEXT_NAME, SkillContextState};
+use crate::skill_context::{
+    POST_COMPACT_SKILLS_CONTEXT_NAME, SKILLS_CONTEXT_NAME, SkillContextState,
+};
 const DEFAULT_AUTO_DEFER_BYTES: usize = 8192;
 const DEFERRED_TOOLS_CONTEXT_NAME: &str = "deferred_tools";
 
@@ -189,6 +192,7 @@ pub struct KitSessionConfig {
     pub follow_up_mode: QueueMode,
     pub middlewares: Vec<Arc<dyn AgentMiddleware>>,
     pub lifecycle_hooks: Vec<Arc<dyn SessionLifecycleHook>>,
+    pub post_compact_restorers: Vec<Arc<dyn PostCompactRestorer>>,
     pub api_key: Option<String>,
     pub get_api_key: Option<ApiKeyResolver>,
     pub temperature: Option<f64>,
@@ -234,6 +238,7 @@ impl KitSessionConfig {
             follow_up_mode: QueueMode::OneAtATime,
             middlewares: Vec::new(),
             lifecycle_hooks: Vec::new(),
+            post_compact_restorers: Vec::new(),
             api_key: None,
             get_api_key: None,
             temperature: None,
@@ -320,6 +325,11 @@ impl KitSessionConfig {
 
     pub fn with_lifecycle_hook(mut self, hook: Arc<dyn SessionLifecycleHook>) -> Self {
         self.lifecycle_hooks.push(hook);
+        self
+    }
+
+    pub fn with_post_compact_restorer(mut self, restorer: Arc<dyn PostCompactRestorer>) -> Self {
+        self.post_compact_restorers.push(restorer);
         self
     }
 }
@@ -410,6 +420,34 @@ pub trait SessionLifecycleHook: Send + Sync {
     ) -> BoxFuture<'a, Option<AfterCompactionResult>> {
         Box::pin(async { None })
     }
+}
+
+/// Context passed to [`PostCompactRestorer::restore`] immediately after compaction commits and
+/// before restored context is flushed into the active agent transcript.
+pub struct PostCompactRestoreCtx<'a> {
+    pub session_id: &'a str,
+    pub trigger: CompactionTrigger,
+    pub model: &'a Model,
+    pub summary: &'a str,
+    pub first_kept_entry_id: &'a str,
+    pub details: &'a CompactionDetails,
+}
+
+/// Named ephemeral context block emitted by a [`PostCompactRestorer`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoredContextBlock {
+    pub name: String,
+    pub text: String,
+}
+
+/// Pluggable post-compaction working-state restorer (for example, re-injecting recently modified
+/// workspace files within a bounded token pool).
+pub trait PostCompactRestorer: Send + Sync {
+    fn restore<'a>(
+        &'a self,
+        ctx: PostCompactRestoreCtx<'a>,
+        cancel: CancelToken,
+    ) -> BoxFuture<'a, Option<RestoredContextBlock>>;
 }
 
 /// Unified stream events yielded by [`KitSession::prompt_stream`].
@@ -607,6 +645,7 @@ pub struct KitSession {
     headers: Vec<(String, Option<String>)>,
     metadata: Map<String, Value>,
     lifecycle_hooks: Vec<Arc<dyn SessionLifecycleHook>>,
+    post_compact_restorers: Vec<Arc<dyn PostCompactRestorer>>,
 }
 
 #[derive(Clone)]
@@ -628,6 +667,7 @@ struct KitRuntime {
     headers: Vec<(String, Option<String>)>,
     metadata: Map<String, Value>,
     lifecycle_hooks: Vec<Arc<dyn SessionLifecycleHook>>,
+    post_compact_restorers: Vec<Arc<dyn PostCompactRestorer>>,
 }
 
 struct CompactingFlagGuard(Arc<AtomicBool>);
@@ -983,6 +1023,7 @@ impl KitSession {
             headers: config.headers,
             metadata: config.metadata,
             lifecycle_hooks: config.lifecycle_hooks,
+            post_compact_restorers: config.post_compact_restorers,
         })
     }
 
@@ -2233,6 +2274,7 @@ impl KitSession {
             headers: self.headers.clone(),
             metadata: self.metadata.clone(),
             lifecycle_hooks: self.lifecycle_hooks.clone(),
+            post_compact_restorers: self.post_compact_restorers.clone(),
         }
     }
 
@@ -2899,11 +2941,11 @@ impl KitRuntime {
         }
 
         let text_refs: Vec<&str> = incoming_texts.iter().map(String::as_str).collect();
-        let skill_expansion = if text_refs.is_empty() {
-            None
+        let (skill_expansion, invoked_skill_names) = if text_refs.is_empty() {
+            (None, Vec::new())
         } else {
             let skills = self.skills.lock().unwrap_or_else(|e| e.into_inner());
-            SkillContextState::render_explicit_skills(&skills, &text_refs)
+            SkillContextState::render_explicit_skills_with_names(&skills, &text_refs)
         };
 
         let batch_tokens = batch
@@ -2948,6 +2990,13 @@ impl KitRuntime {
         }
 
         self.ensure_agent_hydrated()?;
+
+        if !invoked_skill_names.is_empty() {
+            self.known_skills
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .record_invoked_skills(&invoked_skill_names);
+        }
 
         let (mut prompt_messages, flushed_events) =
             self.flush_context_with_events(skill_expansion.as_deref())?;
@@ -3234,10 +3283,80 @@ impl KitRuntime {
         if self.auto_reload_skills {
             self.reload_skills();
         }
-        self.known_skills
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .reset_after_compaction();
+        let restored_skills_block = {
+            let skills = self.skills.lock().unwrap_or_else(|e| e.into_inner());
+            let mut known = self.known_skills.lock().unwrap_or_else(|e| e.into_inner());
+            known.reset_after_compaction();
+            known.render_post_compact_invoked_skills(&skills, model.context_window)
+        };
+
+        // Queue deterministic post-compaction restorations BEFORE flushing and replacing `Agent`
+        // messages so mid-turn continuation sees them on the very next model step.
+        if let Some(skills_text) = restored_skills_block {
+            self.session
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .append_named_context(POST_COMPACT_SKILLS_CONTEXT_NAME, skills_text);
+        }
+
+        let session_id = self.session_id();
+        if !self.post_compact_restorers.is_empty() {
+            let mut restored_blocks: Vec<RestoredContextBlock> = Vec::new();
+            for restorer in &self.post_compact_restorers {
+                if let Some(block) = restorer
+                    .restore(
+                        PostCompactRestoreCtx {
+                            session_id: &session_id,
+                            trigger,
+                            model: &model,
+                            summary: &result.summary,
+                            first_kept_entry_id: &result.first_kept_entry_id,
+                            details: &result.details,
+                        },
+                        cancel.clone(),
+                    )
+                    .await
+                    && !block.text.trim().is_empty()
+                {
+                    restored_blocks.push(block);
+                }
+            }
+            if !restored_blocks.is_empty() {
+                let mut session = self.session.lock().unwrap_or_else(|e| e.into_inner());
+                for block in restored_blocks {
+                    session.append_named_context(block.name, block.text);
+                }
+            }
+        }
+
+        if !self.lifecycle_hooks.is_empty() {
+            let mut post_contexts: Vec<String> = Vec::new();
+            for hook in &self.lifecycle_hooks {
+                if let Some(res) = hook
+                    .after_compaction(
+                        AfterCompactionCtx {
+                            session_id: &session_id,
+                            trigger,
+                            tokens_before: result.tokens_before,
+                            summary: &result.summary,
+                            first_kept_entry_id: &result.first_kept_entry_id,
+                        },
+                        cancel.clone(),
+                    )
+                    .await
+                    && let Some(ctx) = res.additional_context
+                    && !ctx.trim().is_empty()
+                {
+                    post_contexts.push(ctx);
+                }
+            }
+            if !post_contexts.is_empty() {
+                self.session
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .append_named_context("post_compact_hook", post_contexts.join("\n\n"));
+            }
+        }
 
         if flush_restored_context {
             let (_, flushed_events) = self.flush_context_with_events(None)?;
@@ -3271,37 +3390,6 @@ impl KitRuntime {
         }
         if let Some(cb) = on_event {
             cb(end_event);
-        }
-
-        if !self.lifecycle_hooks.is_empty() {
-            let session_id = self.session_id();
-            let mut post_contexts: Vec<String> = Vec::new();
-            for hook in &self.lifecycle_hooks {
-                if let Some(res) = hook
-                    .after_compaction(
-                        AfterCompactionCtx {
-                            session_id: &session_id,
-                            trigger,
-                            tokens_before: result.tokens_before,
-                            summary: &result.summary,
-                            first_kept_entry_id: &result.first_kept_entry_id,
-                        },
-                        cancel.clone(),
-                    )
-                    .await
-                    && let Some(ctx) = res.additional_context
-                    && !ctx.trim().is_empty()
-                {
-                    post_contexts.push(ctx);
-                }
-            }
-            if !post_contexts.is_empty() {
-                let _ = self
-                    .session
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .set_context("post_compact_hook", post_contexts.join("\n\n"));
-            }
         }
 
         Ok(Some(result))

@@ -414,10 +414,7 @@ impl RpcRuntime {
             .startup_model()
             .unwrap_or_else(|| workspace.provider_store.unconfigured_placeholder_model());
 
-        let mut compaction = CompactionConfig::default();
-        if let Some(reserve) = host.compact_tokens {
-            compaction.compaction_reserve_tokens = Some(reserve);
-        }
+        let compaction = host.compaction_config();
 
         let approval = Arc::new(RpcApprovalController::new(
             &host.initial_mode,
@@ -1516,7 +1513,7 @@ impl RpcRuntime {
             .clone();
 
         let (current_model, current_thinking, current_fast) = if changed_project {
-            compaction.compaction_reserve_tokens = workspace.host.compact_tokens;
+            compaction = workspace.host.compaction_config();
             let model = workspace
                 .provider_store
                 .startup_model()

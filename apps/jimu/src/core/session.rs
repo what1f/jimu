@@ -27,6 +27,7 @@ use jimu_ai::{
     ApiKind, BoxFuture, CancelToken, HttpRequest, HttpStreamResponse, HttpTransport, Model,
     StreamProvider, ThinkingLevel, TransportError,
 };
+use jimu_host::WorkspaceFileRestorer;
 use jimu_http::{ProxyConfig, ReqwestTransport};
 use jimu_kit::{
     BackgroundEventSender, InstructionDiscoveryConfig, KitSession, KitSessionConfig, KitToolSpec,
@@ -307,7 +308,7 @@ impl HostConfig {
         options.thinking_level = self.thinking;
         options.fast = self.fast;
         options.steering_mode = jimu_agent::QueueMode::All;
-        options.compaction.compaction_reserve_tokens = self.compact_tokens;
+        options.compaction = self.compaction_config();
         options
     }
 
@@ -384,6 +385,13 @@ impl HostConfig {
                 .insert(0, hooks.clone() as Arc<dyn AgentMiddleware>);
             opts.lifecycle_hooks
                 .insert(0, hooks.clone() as Arc<dyn jimu_kit::SessionLifecycleHook>);
+        }
+        if !self.tools.is_enabled("read") {
+            opts.compaction.include_transcript_path = false;
+        } else if self.compact_restore_files {
+            opts = opts.with_post_compact_restorer(Arc::new(WorkspaceFileRestorer::new(
+                cwd.to_path_buf(),
+            )));
         }
 
         opts.enable_deferred_gateway = should_enable_deferred_gateway(

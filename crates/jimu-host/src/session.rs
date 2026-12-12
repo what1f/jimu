@@ -3,6 +3,7 @@
 use crate::{
     approval::UnifiedApprovalMiddleware,
     command_tools::{CommandToolConfig, build_command_tools},
+    compaction::WorkspaceFileRestorer,
     env::ResolvedEnv,
     hooks::{HookRuntime, HooksConfig},
     mcp::McpHub,
@@ -640,6 +641,7 @@ pub struct HostSessionConfig<'a> {
     pub web_fetch: Option<Arc<WebFetchTool>>,
     pub wrap_tool: Option<&'a ToolWrapper<'a>>,
     pub has_mcp: bool,
+    pub restore_files_after_compaction: bool,
 }
 
 /// High-level brand-neutral host session bundling [`KitSession`], managed workspace tools,
@@ -725,6 +727,13 @@ impl HostSession {
         }
         if let Some(approval) = cfg.approval {
             opts.middlewares.push(approval as Arc<dyn AgentMiddleware>);
+        }
+        if !cfg.tools.is_enabled("read") {
+            opts.compaction.include_transcript_path = false;
+        } else if cfg.restore_files_after_compaction {
+            opts = opts.with_post_compact_restorer(Arc::new(WorkspaceFileRestorer::new(
+                cwd.to_path_buf(),
+            )));
         }
 
         opts.enable_deferred_gateway = should_enable_deferred_gateway(

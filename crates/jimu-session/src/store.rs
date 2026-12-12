@@ -44,6 +44,11 @@ pub trait SessionStore: Send + Sync {
         false
     }
 
+    /// Optional on-disk transcript file path (for post-compaction lookup hints).
+    fn transcript_path(&self) -> Option<&Path> {
+        None
+    }
+
     /// Load existing header (if initialized) and all appended entries in write order.
     fn load(&self) -> Result<(Option<SessionHeader>, Vec<SessionEntry>), SessionError>;
 
@@ -265,6 +270,10 @@ impl SessionStore for JsonlSessionStore {
     ) -> Result<Option<EntryLocation>, SessionError> {
         self.append_record_ref(&SessionRecordRef::Entry(entry))
             .map(Some)
+    }
+
+    fn transcript_path(&self) -> Option<&Path> {
+        Some(&self.path)
     }
 
     fn read_entry_at(&self, location: EntryLocation) -> Result<SessionEntry, SessionError> {
